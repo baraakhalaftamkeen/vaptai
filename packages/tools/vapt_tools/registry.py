@@ -17,6 +17,44 @@ from vapt_domain.enums import AgentRole, PolicyClass
 
 _HOST_RE = re.compile(r"^[a-zA-Z0-9.-]{1,253}$")
 
+# User-Agent rotation pool — realistic browser UAs to avoid trivial bot fingerprinting
+# behind WAFs. When WAF is detected, web tools cycle through these instead of their
+# default scanner UA. Static pool (no dynamic fetch) so the build is deterministic.
+_UA_POOL = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36 Edg/119.0.0.0",
+    "Mozilla/5.0 (X11; Linux x86_64; rv:121.0) Gecko/20100101 Firefox/121.0",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1",
+]
+_ua_counter = 0
+
+
+def _rotating_ua() -> str:
+    """Return a rotating User-Agent from the pool."""
+    global _ua_counter
+    ua = _UA_POOL[_ua_counter % len(_UA_POOL)]
+    _ua_counter += 1
+    return ua
+
+
+def _waf_detected_for_target(target: str) -> bool:
+    """Check Redis for WAF detection flag on this target host. Used at argv-build time
+    to inject WAF-evasion flags (payload encoding, UA rotation, lower rate limits).
+    Fail-open: returns False if Redis is unreachable."""
+    try:
+        import redis as _redis
+        c = _redis.Redis.from_url(
+            os.environ.get("VAPT_REDIS_URL", "redis://localhost:6379/0"),
+            socket_timeout=1,
+        )
+        return bool(c.get("vapt:waf:" + target.lower()))
+    except Exception:
+        return False
+
 
 def _reject_option_like(value: str) -> None:
     if value.startswith("-"):
@@ -184,6 +222,12 @@ def _build_httpx(args: dict) -> list[str]:
             "-server", "-tech-detect", "-u", target]
     if args.get("follow_redirects"):
         argv.append("-follow-redirects")
+    eh = str(args.get("extra_headers", "")).strip()
+    if eh:
+        for hdr in eh.split("\n"):
+            hdr = hdr.strip()
+            if hdr and ":" in hdr:
+                argv += ["-H", hdr]
     return argv
 
 
@@ -299,6 +343,22 @@ def _build_nuclei(args: dict) -> list[str]:
     burst = int(args.get("rate_limit_burst", 0))
     if burst > 0:
         argv += ["-bs", str(burst)]
+    # WAF-evasion: when a WAF is detected, inject payload encoding and UA rotation
+    # to reduce signature-based blocking. nuclei supports -payload-encoding for
+    # URL/base64/hex encoding of payloads, and -H for custom headers.
+    if _waf_detected_for_target(target):
+        if not rps:
+            argv += ["-rl", "5"]
+        if not burst:
+            argv += ["-bs", "3"]
+        argv += ["-H", f"User-Agent: {_rotating_ua()}"]
+    # Extra headers (e.g. Host override for origin-IP-targeted scans)
+    eh = str(args.get("extra_headers", "")).strip()
+    if eh:
+        for hdr in eh.split("\n"):
+            hdr = hdr.strip()
+            if hdr and ":" in hdr:
+                argv += ["-H", hdr]
     _c = _web_login_cookie()
     if _c:
         argv += ["-H", f"Cookie: {_c}"]
@@ -354,6 +414,19 @@ def _build_nuclei_dast(args: dict) -> list[str]:
     burst = int(args.get("rate_limit_burst", 0))
     if burst > 0:
         argv += ["-bs", str(burst)]
+    # WAF-evasion: same as _build_nuclei — lower rate + rotate UA when WAF is detected
+    if _waf_detected_for_target(target):
+        if not rps:
+            argv += ["-rl", "5"]
+        if not burst:
+            argv += ["-bs", "3"]
+        argv += ["-H", f"User-Agent: {_rotating_ua()}"]
+    eh = str(args.get("extra_headers", "")).strip()
+    if eh:
+        for hdr in eh.split("\n"):
+            hdr = hdr.strip()
+            if hdr and ":" in hdr:
+                argv += ["-H", hdr]
     _c = _web_login_cookie()
     if _c:
         argv += ["-H", f"Cookie: {_c}"]

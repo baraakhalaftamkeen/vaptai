@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""Origin IP discovery behind WAF/CDN.
+
+When a WAF (Cloudflare, Akamai, etc.) fronts the target, the real server IP is hidden.
+This tool tries multiple passive and low-impact methods to uncover the origin:
+
+  1. Certificate Transparency (crt.sh) — find IPs in historical cert issuances
+  2. DNS misconfiguration — common subdomains that bypass the CDN proxy
+     (direct., origin., mail., dev., staging., ftp., cpanel., webmail., etc.)
+  3. MX records — mail servers often resolve to the origin IP
+  4. SecurityTrails API — historical DNS A records (requires VAPT_SECURITYTRAILS_KEY)
+  5. Censys API — certificate-to-host mapping (requires VAPT_CENSYS_API_ID + SECRET)
+  6. Shodan API — search by hostname/SSL cert (requires VAPT_SHODAN_KEY)
+
+Output: JSON to stdout for the VAPT-AI normalizer:
+    {"origin_ips": [...], "methods": {...}, "domain": "..."}
+
+Each discovered IP includes the method that found it and a confidence indicator.
+All methods are passive (DNS/HTTP lookups against third-party services) except the
+DNS subdomain check which does standard A-record resolution — both P0 safe.
+
+Environment:
+  VAPT_SECURITYTRAILS_KEY  — SecurityTrails API key (optional)
+  VAPT_CENSYS_API_ID       — Censys API ID (optional)
+  VAPT_CENSYS_API_SECRET   — Censys API secret (optional)
+  VAPT_SHODAN_KEY          — Shodan API key (optional)
+"""
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import os
+import socket
+import sys
+import time
+from urllib.parse import quote_plus
+
+try:
+    import requests
+except ImportError:
+    print(json.dumps({"error": "requests not available", "origin_ips": []}))
+    sys.exit(0)
+
+_TIMEOUT = 10
+_UA = "vapt-origin-ip-discover/1.0 (authorized assessment)"
+
+# Subdomains that commonly bypass CDN proxying
+_BYPASS_SUBDOMAINS = [
+    "direct", "origin", "origin-www", "real", "backend",
+    "mail", "webmail", "smtp", "pop", "imap", "mx",
+    "ftp", "sftp", "ssh",
+    "dev", "staging", "stage", "test", "uat", "qa",
+    "admin", "panel", "cpanel", "whm",
+    "api", "api-v1", "api-v2",
+    "old", "legacy", "backup", "bak",
+    "ns1", "ns2", "dns",
+    "vpn", "remote", "gateway",
+    "media", "cdn", "static", "assets",
+    "db", "database", "mysql", "postgres",
+]
+
+
+def _is_cloudflare_ip(ip: str) -> bool:
+    """Check if an IP belongs to Cloudflare's published ranges."""
+    CF_RANGES = [
+        "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22",
+        "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18",
+        "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22",
+        "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+        "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+    ]
+    try:
+        addr = ipaddress.ip_address(ip)
+        return any(addr in ipaddress.ip_network(r) for r in CF_RANGES)
+    except ValueError:
+        return False
+
+
+def _is_cdn_ip(ip: str) -> bool:
+    """Check if IP belongs to known CDN/WAF ranges (Cloudflare, Akamai, Fastly, etc.)."""
+    if _is_cloudflare_ip(ip):
+        return True
+    AKAMAI_PREFIXES = ["23.32.", "23.33.", "23.34.", "23.35.", "23.36.",
+                       "23.37.", "23.38.", "23.39.", "23.40.", "23.41.",
+                       "23.42.", "23.43.", "23.44.", "23.45.", "23.46.",
+                       "23.47.", "23.48.", "23.49.", "23.50.", "23.51.",
+                       "104.64.", "104.65.", "104.66.", "104.67.",
+                       "184.24.", "184.25.", "184.26.", "184.27.",
+                       "184.28.", "184.29.", "184.30.", "184.31."]
+    if any(ip.startswith(p) for p in AKAMAI_PREFIXES):
+        return True
+    return False
+
+
+def _resolve_a(hostname: str) -> list[str]:
+    """Resolve hostname to A records."""
+    try:
+        answers = socket.getaddrinfo(hostname, None, socket.AF_INET, socket.SOCK_STREAM)
+        return list({a[4][0] for a in answers})
+    except (socket.gaierror, OSError):
+        return []
+
+
+def _valid_origin(ip: str) -> bool:
+    """An origin IP must be a public, non-CDN address."""
+    try:
+        addr = ipaddress.ip_address(ip)
+        if addr.is_private or addr.is_loopback or addr.is_reserved:
+            return False
+    except ValueError:
+        return False
+    return not _is_cdn_ip(ip)
+
+
+def method_crtsh(domain: str) -> list[dict]:
+    """Certificate Transparency via crt.sh — find IPs in cert SANs."""
+    results = []
+    try:
+        r = requests.get(
+            f"https://crt.sh/?q=%.{quote_plus(domain)}&output=json",
+            timeout=_TIMEOUT, headers={"User-Agent": _UA},
+        )
+        if r.status_code != 200:
+            return results
+        entries = r.json()
+        seen_names: set[str] = set()
+        for entry in entries[:200]:
+            name = str(entry.get("name_value", "")).strip().lower()
+            for n in name.split("\n"):
+                n = n.strip().lstrip("*.")
+                if n and n not in seen_names and domain in n:
+                    seen_names.add(n)
+        for name in list(seen_names)[:50]:
+            for ip in _resolve_a(name):
+                if _valid_origin(ip):
+                    results.append({
+                        "ip": ip, "method": "crt.sh",
+                        "detail": f"cert SAN {name} resolved to {ip}",
+                        "confidence": "medium",
+                    })
+    except Exception as e:
+        results.append({"error": f"crt.sh: {e}"})
+    return results
+
+
+def method_dns_subdomains(domain: str) -> list[dict]:
+    """Check common subdomains that often bypass CDN proxy."""
+    results = []
+    for sub in _BYPASS_SUBDOMAINS:
+        hostname = f"{sub}.{domain}"
+        ips = _resolve_a(hostname)
+        for ip in ips:
+            if _valid_origin(ip):
+                results.append({
+                    "ip": ip, "method": "dns_subdomain",
+                    "detail": f"{hostname} -> {ip}",
+                    "confidence": "high" if sub in ("direct", "origin", "real", "backend") else "medium",
+                })
+    return results
+
+
+def method_mx_records(domain: str) -> list[dict]:
+    """MX records often point to the origin server."""
+    results = []
+    try:
+        import subprocess
+        proc = subprocess.run(
+            ["dig", "+short", "MX", domain],
+            capture_output=True, text=True, timeout=10,
+            stdin=subprocess.DEVNULL,
+        )
+        for line in proc.stdout.strip().splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2:
+                mx_host = parts[-1].rstrip(".")
+                if domain in mx_host:
+                    for ip in _resolve_a(mx_host):
+                        if _valid_origin(ip):
+                            results.append({
+                                "ip": ip, "method": "mx_record",
+                                "detail": f"MX {mx_host} -> {ip}",
+                                "confidence": "medium",
+                            })
+    except Exception as e:
+        results.append({"error": f"mx: {e}"})
+    return results
+
+
+def method_securitytrails(domain: str) -> list[dict]:
+    """Historical DNS via SecurityTrails API."""
+    api_key = os.environ.get("VAPT_SECURITYTRAILS_KEY", "").strip()
+    if not api_key:
+        return []
+    results = []
+    try:
+        r = requests.get(
+            f"https://api.securitytrails.com/v1/history/{quote_plus(domain)}/dns/a",
+            headers={"APIKEY": api_key, "User-Agent": _UA},
+            timeout=_TIMEOUT,
+        )
+        if r.status_code != 200:
+            return [{"error": f"securitytrails: HTTP {r.status_code}"}]
+        data = r.json()
+        for record in (data.get("records") or [])[:50]:
+            for val in (record.get("values") or []):
+                ip = str(val.get("ip", "")).strip()
+                if ip and _valid_origin(ip):
+                    results.append({
+                        "ip": ip, "method": "securitytrails",
+                        "detail": f"historical A record: {ip}",
+                        "confidence": "high",
+                    })
+    except Exception as e:
+        results.append({"error": f"securitytrails: {e}"})
+    return results
+
+
+def method_censys(domain: str) -> list[dict]:
+    """Certificate-to-host mapping via Censys API."""
+    api_id = os.environ.get("VAPT_CENSYS_API_ID", "").strip()
+    api_secret = os.environ.get("VAPT_CENSYS_API_SECRET", "").strip()
+    if not api_id or not api_secret:
+        return []
+    results = []
+    try:
+        r = requests.get(
+            "https://search.censys.io/api/v2/hosts/search",
+            params={"q": f"services.tls.certificates.leaf.names: {domain}", "per_page": "25"},
+            auth=(api_id, api_secret),
+            headers={"User-Agent": _UA},
+            timeout=_TIMEOUT,
+        )
+        if r.status_code != 200:
+            return [{"error": f"censys: HTTP {r.status_code}"}]
+        data = r.json()
+        for hit in (data.get("result", {}).get("hits") or [])[:25]:
+            ip = str(hit.get("ip", "")).strip()
+            if ip and _valid_origin(ip):
+                results.append({
+                    "ip": ip, "method": "censys",
+                    "detail": f"cert match for {domain}: {ip}",
+                    "confidence": "high",
+                })
+    except Exception as e:
+        results.append({"error": f"censys: {e}"})
+    return results
+
+
+def method_shodan(domain: str) -> list[dict]:
+    """Shodan search for the domain's SSL cert or hostname."""
+    api_key = os.environ.get("VAPT_SHODAN_KEY", "").strip()
+    if not api_key:
+        return []
+    results = []
+    try:
+        r = requests.get(
+            f"https://api.shodan.io/dns/resolve?hostnames={quote_plus(domain)}&key={api_key}",
+            headers={"User-Agent": _UA},
+            timeout=_TIMEOUT,
+        )
+        if r.status_code == 200:
+            data = r.json()
+            ip = str(data.get(domain, "")).strip()
+            if ip and _valid_origin(ip):
+                results.append({
+                    "ip": ip, "method": "shodan_resolve",
+                    "detail": f"shodan resolve: {domain} -> {ip}",
+                    "confidence": "medium",
+                })
+        r2 = requests.get(
+            f"https://api.shodan.io/shodan/host/search?key={api_key}"
+            f"&query=ssl.cert.subject.cn:{quote_plus(domain)}&minify=true",
+            headers={"User-Agent": _UA},
+            timeout=_TIMEOUT,
+        )
+        if r2.status_code == 200:
+            data = r2.json()
+            for match in (data.get("matches") or [])[:20]:
+                ip = str(match.get("ip_str", "")).strip()
+                if ip and _valid_origin(ip):
+                    results.append({
+                        "ip": ip, "method": "shodan_ssl",
+                        "detail": f"SSL cert match: {ip}",
+                        "confidence": "high",
+                    })
+    except Exception as e:
+        results.append({"error": f"shodan: {e}"})
+    return results
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Origin IP discovery behind WAF/CDN")
+    parser.add_argument("--domain", required=True, help="Target domain")
+    args = parser.parse_args()
+
+    domain = args.domain.strip().lower()
+    if not domain or domain.startswith("-"):
+        print(json.dumps({"error": "invalid domain", "origin_ips": []}))
+        sys.exit(1)
+
+    all_results: list[dict] = []
+    methods_summary: dict[str, int] = {}
+
+    for name, fn in [
+        ("dns_subdomains", method_dns_subdomains),
+        ("mx_records", method_mx_records),
+        ("crt.sh", method_crtsh),
+        ("securitytrails", method_securitytrails),
+        ("censys", method_censys),
+        ("shodan", method_shodan),
+    ]:
+        try:
+            hits = fn(domain)
+            valid = [h for h in hits if "ip" in h]
+            methods_summary[name] = len(valid)
+            all_results.extend(hits)
+        except Exception as e:
+            methods_summary[name] = 0
+            all_results.append({"error": f"{name}: {e}"})
+
+    # Deduplicate by IP, keep the highest-confidence entry
+    _CONF_RANK = {"high": 2, "medium": 1, "low": 0}
+    seen: dict[str, dict] = {}
+    for r in all_results:
+        ip = r.get("ip")
+        if not ip:
+            continue
+        existing = seen.get(ip)
+        if existing is None or _CONF_RANK.get(r.get("confidence", "low"), 0) > \
+                _CONF_RANK.get(existing.get("confidence", "low"), 0):
+            seen[ip] = r
+
+    # Sort by confidence (high first), then by number of methods that found each IP
+    ip_counts: dict[str, int] = {}
+    for r in all_results:
+        ip = r.get("ip")
+        if ip:
+            ip_counts[ip] = ip_counts.get(ip, 0) + 1
+
+    origin_ips = sorted(
+        seen.values(),
+        key=lambda x: (-_CONF_RANK.get(x.get("confidence", "low"), 0),
+                       -ip_counts.get(x.get("ip", ""), 0)),
+    )
+
+    output = {
+        "domain": domain,
+        "origin_ips": origin_ips[:20],
+        "methods": methods_summary,
+        "total_unique": len(seen),
+    }
+    print(json.dumps(output, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -275,6 +275,8 @@ def normalize(tool_id: str, result_observations: list[dict]) -> list[Observation
         return _json_findings_probe(text, tool_id)
     if tool_id == "wafw00f":
         return _wafw00f_scan(text)
+    if tool_id == "origin_ip_discover":
+        return _origin_ip_discover(text)
     if tool_id == "smbmap":
         return _smbmap(text)
     if tool_id == "cmseek":
@@ -1625,6 +1627,31 @@ def _wafw00f_scan(text: str) -> list[Observation]:
     if "no waf" in low or "not behind" in low:
         return [Observation("wafw00f", "No WAF/IDS detected", "info", {})]
     return []
+
+
+def _origin_ip_discover(text: str) -> list[Observation]:
+    """Parse origin_ip_discover JSON output into observations."""
+    data = _first_json(text)
+    if not data or not isinstance(data, dict):
+        return []
+    ips = data.get("origin_ips") or []
+    if not ips:
+        return [Observation("origin_ip_discover", "No origin IPs found behind WAF", "info",
+                            {"methods": data.get("methods", {})})]
+    obs: list[Observation] = []
+    for entry in ips[:20]:
+        ip = entry.get("ip", "")
+        method = entry.get("method", "unknown")
+        confidence = entry.get("confidence", "low")
+        detail = entry.get("detail", "")
+        obs.append(Observation(
+            "origin_ip_discover",
+            f"Origin IP behind WAF: {ip} (via {method}, confidence: {confidence})",
+            "info",
+            {"ip": ip, "method": method, "confidence": confidence, "detail": detail,
+             "domain": data.get("domain", "")},
+        ))
+    return obs
 
 
 def _cmseek(text: str) -> list[Observation]:

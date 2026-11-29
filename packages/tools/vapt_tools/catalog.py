@@ -311,6 +311,9 @@ CATALOG: list[tuple] = [
     ("katana",      ["katana"],       ["-silent", "-u", "{url}", "-d", "5", "-jc", "-kf", "all"], _P1, [_RE, _SC], "network"),  # -d 5: crawl deeper than default 3; -jc: parse JS for endpoints (finds app/API routes like /api/debug, /order not present as plain links); -kf all: robots.txt + sitemap.xml
     ("whatweb",     ["whatweb"],      ["--quiet", "--no-errors", "{url}"],           _P1, [_RE, _SC], "network"),
     ("wafw00f",     ["wafw00f"],      ["{url}"],                                     _P1, [_RE, _SC], "network"),
+    # Origin IP discovery behind WAF/CDN — tries crt.sh, DNS misconfig subdomains,
+    # MX records, SecurityTrails, Censys, Shodan. Passive (no payloads), P0.
+    ("origin_ip_discover", ["vapt-origin-ip-discover"], ["--domain", "{domain}"],    _P0, [_RE, _SC], "network", (0,), 120),
 
     # --- 2. Scanning & enumeration ----------------------------------------------------
     ("naabu",       ["naabu"],        ["-silent", "-host", "{target}"],              _P1, [_SC], "network"),
@@ -513,6 +516,7 @@ _PURPOSE: dict[str, str] = {
     "katana": "Active web crawler — discovers endpoints/links on a live HTTP(S) site. Use when a web service is open.",
     "whatweb": "Web technology fingerprint (server, CMS, frameworks) for an HTTP(S) URL. First step on any web service.",
     "wafw00f": "Detects whether a WAF fronts an HTTP(S) site. Use before active web testing.",
+    "origin_ip_discover": "Discovers the origin server IP behind a WAF/CDN using crt.sh certificate transparency, DNS misconfiguration subdomains (direct/origin/mail/dev/staging), MX records, SecurityTrails historical DNS, Censys cert-to-host mapping, and Shodan. P0 passive — only queries third-party APIs and DNS, never probes the target. Run after wafw00f detects a WAF.",
     # scan / enum
     "naabu": "Fast TCP port discovery for a host. Complements nmap.",
     "masscan": "Very high-rate port sweep (noisy) — gated; use only for authorized wide ranges.",

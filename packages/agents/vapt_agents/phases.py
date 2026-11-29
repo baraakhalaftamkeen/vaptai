@@ -1279,8 +1279,8 @@ def probe_live_hosts(
 # WAF-aware rate limiting — applied to every tool dispatched through scan_action.
 # --------------------------------------------------------------------------- #
 _WAF_DETECTED_CACHE: dict[str, bool] = {}
-_WAF_DEFAULT_RPS = 20
-_WAF_DEFAULT_BURST = 5
+_WAF_DEFAULT_RPS = 5
+_WAF_DEFAULT_BURST = 3
 
 
 def _waf_detected(db: Session, run_id: str) -> bool:
@@ -1325,6 +1325,48 @@ def inject_rate_limit(args: dict, scope: "RunScope", db: Session | None = None) 
         except Exception:
             pass
     return args
+
+
+# --------------------------------------------------------------------------- #
+# WAF info + origin IP discovery
+# --------------------------------------------------------------------------- #
+def waf_info(db: Session, run_id: str) -> dict:
+    """Return WAF vendor name and any discovered origin IPs from findings."""
+    waf_vendor: str | None = None
+    origin_ips: list[dict] = []
+    for fid in db.execute(select(Finding.id).where(Finding.run_id == run_id)).scalars().all():
+        for o in db.execute(
+            select(FindingObservation).where(FindingObservation.finding_id == fid)
+        ).scalars().all():
+            detail = o.detail or {}
+            if o.source_tool == "wafw00f" and detail.get("waf"):
+                waf_vendor = detail["waf"]
+            if o.source_tool == "origin_ip_discover" and detail.get("ip"):
+                origin_ips.append({
+                    "ip": detail["ip"],
+                    "method": detail.get("method", ""),
+                    "confidence": detail.get("confidence", "low"),
+                })
+    return {"waf_vendor": waf_vendor, "origin_ips": origin_ips}
+
+
+def origin_ip_discovery(
+    db: Session, scope: RunScope, harness: GovernedHarness,
+) -> list[str]:
+    """Run origin_ip_discover tool and return discovered origin IPs.
+    Only runs when a WAF was detected and the tool hasn't already run."""
+    if not _waf_detected(db, scope.run_id):
+        return []
+    args = {"target": scope.target, "domain": scope.target}
+    if already_executed(db, scope, task_id="origin-ip", tool_id="origin_ip_discover", args=args):
+        info = waf_info(db, scope.run_id)
+        return [e["ip"] for e in info.get("origin_ips", [])]
+    step = scan_action(db, scope, harness,
+                       tool_id="origin_ip_discover", args=args, task_id="origin-ip")
+    if step.outcome.executed:
+        info = waf_info(db, scope.run_id)
+        return [e["ip"] for e in info.get("origin_ips", [])]
+    return []
 
 
 # --------------------------------------------------------------------------- #

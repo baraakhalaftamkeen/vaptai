@@ -1056,6 +1056,25 @@ def build_engagement_graph(
             except Exception:
                 pass  # best-effort; don't block the scan
 
+        # WAF-aware app-logic focus: when a WAF is blocking signature-based CVE
+        # templates, inject tools that test application-logic vulnerabilities
+        # (IDOR, auth bypass, business logic) which bypass WAF filtering because
+        # they use legitimate-looking requests.
+        if phases._waf_detected(db, scope.run_id):
+            _waf_app_tools = {
+                "idor_probe", "auth_bypass_probe", "session_probe",
+                "csrf_probe", "weak_cred_probe", "stored_xss_probe",
+            }
+            existing_tools = {p.get("tool_id") for p in plan_items}
+            for atool in sorted(_waf_app_tools - existing_tools):
+                plan_items.append({
+                    "tool_id": atool,
+                    "args": {},
+                    "rationale": "auto-injected: WAF detected — focus on app-logic vulns "
+                                 "that bypass signature-based WAF filtering",
+                    "source": "waf_app_logic_injection",
+                })
+
         # Wildcard: expand plan to cover all discovered hosts. Each plan item is
         # replicated per host with a target override so the scan covers every live
         # subdomain. Done once on the first visit (iters==0 means not yet expanded).
@@ -1240,6 +1259,30 @@ def build_engagement_graph(
                 db, scope, harness, nessus_path=getattr(scope, "nessus_path", None))
             if intel:
                 ledger.record_event(db, scope.run_id, "intel.ingested", {"findings": intel})
+        except Exception:
+            pass
+
+        # Origin IP discovery: when a WAF was detected during the scan phase,
+        # attempt to uncover the real server IP via passive methods (crt.sh,
+        # DNS misconfig, MX, SecurityTrails, Censys, Shodan). If found, store
+        # the origin IP in Redis so subsequent nuclei/httpx runs can optionally
+        # target it with the correct Host header, bypassing WAF filtering.
+        origin_ips: list[str] = []
+        try:
+            origin_ips = phases.origin_ip_discovery(db, scope, harness)
+            if origin_ips:
+                ledger.record_event(db, scope.run_id, "waf.origin_ips",
+                                    {"ips": origin_ips[:10]})
+                try:
+                    import redis as _redis
+                    rc = _redis.Redis.from_url(
+                        os.environ.get("VAPT_REDIS_URL", "redis://localhost:6379/0"),
+                        socket_timeout=1,
+                    )
+                    rc.set(f"vapt:origin_ip:{scope.target.lower()}",
+                           origin_ips[0], ex=86400)
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -1546,6 +1589,40 @@ def build_engagement_graph(
                  "sample": _arjun_urls[:8]})
         except Exception:
             pass
+
+        # Origin-IP-targeted scanning: when origin IPs were discovered earlier
+        # in this probe phase, re-run key scans directly against the origin
+        # server with the correct Host header to bypass WAF filtering.
+        origin_new = 0
+        if origin_ips:
+            best_origin = origin_ips[0]
+            host_header = scope.target
+            origin_tools = [
+                ("nuclei_safe", {"severity": "info,low,medium,high,critical",
+                                 "target": best_origin,
+                                 "extra_headers": f"Host: {host_header}"}),
+                ("http_probe", {"target": best_origin,
+                                "extra_headers": f"Host: {host_header}"}),
+            ]
+            for ot_id, ot_args in origin_tools:
+                try:
+                    guard.step()
+                except ManifestError:
+                    break
+                ot_task = f"origin-{ot_id}"
+                if phases.already_executed(db, scope, task_id=ot_task,
+                                           tool_id=ot_id, args=ot_args):
+                    continue
+                step = phases.scan_action(db, scope, harness, tool_id=ot_id,
+                                          args=ot_args, task_id=ot_task)
+                if step.outcome.approval_id:
+                    gaps.append(f"{ot_id} on origin IP requires approval; skipped")
+                    continue
+                origin_new += len(step.candidate_ids)
+                new += len(step.candidate_ids)
+            if origin_new:
+                ledger.record_event(db, scope.run_id, "probe.origin_ip_scan",
+                                    {"origin_ip": best_origin, "findings": origin_new})
 
         return {
             "phase": "validate",
