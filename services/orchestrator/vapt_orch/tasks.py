@@ -227,7 +227,7 @@ def _graph_for_run(db, run: Run, eng: Engagement):
     return None, None
 
 
-def _drive_graph(graph, inputs, config, db) -> dict:
+def _drive_graph(graph, inputs, config, db, *, run_id: str | None = None) -> dict:
     """Run the graph while committing after each super-step, so the execution ledger fills
     in LIVE — phase by phase, as each node finishes — instead of all at once when the whole
     run completes. Without this, the entire graph.invoke() sits inside one transaction that
@@ -239,26 +239,30 @@ def _drive_graph(graph, inputs, config, db) -> dict:
     completed node). Returns an invoke-compatible final state: '__interrupt__' is set when
     the graph paused for approval, detected via the checkpoint's pending `next` nodes;
     '__cancelled__' is set when a mid-flight operator cancel was observed between super-
-    steps, so finalize marks the run cancelled instead of paused."""
+    steps, so finalize marks the run cancelled instead of paused; '__paused__' is set when
+    an operator pause was observed."""
     from vapt_persistence.models import Run
 
-    run_id = inputs.get("run_id") if isinstance(inputs, dict) else None
+    if run_id is None:
+        run_id = inputs.get("run_id") if isinstance(inputs, dict) else None
     last: dict = {}
     for chunk in graph.stream(inputs, config, stream_mode="values"):
         if isinstance(chunk, dict):
             last = chunk
         db.commit()   # publish this super-step's ledger events to live readers
-        # Fresh DB check for cancellation — the LangGraph state's cached flag is a snapshot
-        # from task start, so the only way to observe an operator cancel issued AFTER the
-        # task started is to re-read the Run row at every super-step boundary. Breaking out
-        # here stops the graph from proposing a fresh approval the operator will have to
-        # dismiss by hand.
+        # Fresh DB check for cancellation/pause — the LangGraph state's cached flag is a
+        # snapshot from task start, so the only way to observe an operator cancel or pause
+        # issued AFTER the task started is to re-read the Run row at every super-step
+        # boundary. Breaking out here stops the graph from proposing a fresh approval the
+        # operator will have to dismiss by hand.
         if run_id:
             try:
                 db.expire_all()                    # drop stale snapshots
                 r = db.get(Run, run_id)
                 if r is not None and (r.cancellation_requested or r.status == "cancelled"):
                     return {**last, "__cancelled__": True}
+                if r is not None and r.status == "paused":
+                    return {**last, "__paused__": True}
             except Exception:
                 pass
     snap = graph.get_state(config)
@@ -284,6 +288,10 @@ def _finalize(db, run: Run, final_state: dict) -> dict:
                         kind="run.cancelled",
                         payload={"reason": "operator cancelled mid-run"}))
         return {"status": "cancelled", "run_id": run.id}
+    if final_state.get("__paused__"):
+        run.status = "paused"
+        run.phase = final_state.get("phase", run.phase or "scan")
+        return {"status": "paused", "run_id": run.id}
     if "__interrupt__" in final_state:
         run.status = "awaiting_approval"
         run.phase = final_state.get("phase", "scan")
@@ -429,9 +437,10 @@ def start_run(self, run_id: str) -> dict:
 @celery_app.task(name="runs.resume", bind=True, max_retries=3)
 def resume_run(self, run_id: str, decision: str = "approve",
                otp_code: str = "") -> dict:
-    """Resume a run paused for approval. `decision` is the human verdict
-    ('approve' | 'approve_batch' | 'reject'). Marks the pending approval(s) decided
-    and resumes the graph on the same thread via Command(resume=...)."""
+    """Resume a run paused for approval OR by an operator pause. For approval
+    resumes the graph is at an interrupt() and needs Command(resume=...); for
+    operator-pause resumes the graph stopped between super-steps and continues
+    from its last checkpoint with None input."""
     from langgraph.types import Command
 
     _ensure_engine()
@@ -448,28 +457,35 @@ def resume_run(self, run_id: str, decision: str = "approve",
         graph, _target = _graph_for_run(db, run, eng)
         config = {"configurable": {"thread_id": run.thread_id}}
 
-        # Only resume if the graph is actually paused at an interrupt. A stale or duplicate
-        # resume (e.g. an approval decided after the run already finished, or two resume
-        # messages racing) finds no pending work and is a no-op — this is what prevents the
-        # graph from being re-invoked to completion twice and colliding on the event seq.
         try:
             snap = graph.get_state(config)
             has_pending = bool(getattr(snap, "next", None))
         except Exception:
             has_pending = True   # can't tell → fall through and let invoke decide
-        if not has_pending:
-            return {"status": "noop_no_interrupt", "run_id": run_id}
 
-        # The approval decision is recorded authoritatively by the API decide endpoint:
-        # it sets Approval.state and logs approval.decided (with the approval_id + reviewer)
-        # in the same transaction that enqueues this resume. resume_run must NOT also flip
-        # approvals here — the old bulk "mark every pending approval approved" (a) double-
-        # logged the decision and (b) could approve an unrelated action on a duplicate
-        # resume. The graph nodes read the recorded per-action decision via
-        # phases.prior_decision, so here we only drive the graph forward.
         run.status = "running"
-        resume_payload: dict = {"decision": decision}
-        if otp_code:
-            resume_payload["otp_code"] = otp_code
-        final_state = _drive_graph(graph, Command(resume=resume_payload), config, db)
+
+        if has_pending:
+            # Approval-gate resume: graph is paused at an interrupt().
+            # The approval decision is recorded authoritatively by the API decide
+            # endpoint in the same transaction that enqueues this resume — we only
+            # drive the graph forward here.
+            resume_payload: dict = {"decision": decision}
+            if otp_code:
+                resume_payload["otp_code"] = otp_code
+            final_state = _drive_graph(
+                graph, Command(resume=resume_payload), config, db, run_id=run_id)
+        else:
+            # Operator-pause resume (or stale duplicate): continue from the last
+            # checkpoint. If the graph has no work left stream() yields nothing and
+            # final_state stays empty → mark completed.
+            final_state = _drive_graph(graph, None, config, db, run_id=run_id)
+            if not final_state:
+                run.status = "completed"
+                run.phase = run.phase or "report"
+                db.add(RunEvent(run_id=run.id, seq=_next_seq(db, run.id),
+                                kind="run.completed",
+                                payload={"resumed_noop": True}))
+                return {"status": "completed", "run_id": run.id}
+
         return _finalize(db, run, final_state)
