@@ -490,6 +490,27 @@ def pause_run(
     return run
 
 
+@router.post("/{run_id}/resume", response_model=RunOut)
+def resume_run(
+    run_id: str,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> Run:
+    """Resume a paused run. Sets it back to queued and writes a run.resume
+    message to the outbox so the orchestrator picks it up."""
+    run = _owned_run(db, user, run_id, Role.ANALYST, Role.LEAD)
+    if run.status != RunStatus.PAUSED.value:
+        raise HTTPException(status.HTTP_409_CONFLICT, "run is not paused")
+    run.status = RunStatus.QUEUED.value
+    db.add(Outbox(run_id=run.id, topic="run.resume",
+                  payload={"run_id": run.id, "decision": "resume"}))
+    db.add(RunEvent(run_id=run.id, seq=_next_seq(db, run.id),
+                    kind="run.resumed", payload={"by": user.id}))
+    db.commit()
+    db.refresh(run)
+    return run
+
+
 _TERMINAL_STATUSES = {RunStatus.COMPLETED.value, RunStatus.CANCELLED.value, RunStatus.FAILED.value}
 
 

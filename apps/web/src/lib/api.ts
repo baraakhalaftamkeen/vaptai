@@ -397,6 +397,7 @@ export const api = {
       }),
     }),
   pauseRun: (runId: string) => req<Run>(`/api/v2/runs/${runId}/pause`, { method: "POST" }),
+  resumeRun: (runId: string) => req<Run>(`/api/v2/runs/${runId}/resume`, { method: "POST" }),
   cancelRun: (runId: string) => req<Run>(`/api/v2/runs/${runId}/cancel`, { method: "POST" }),
   submitOtp: (runId: string, otpCode: string) =>
     req<Run>(`/api/v2/runs/${runId}/otp`, {

@@ -28,7 +28,7 @@ import {
 /* -------------------------------------------------------------------------- */
 
 const PHASE_EVENTS = new Set([
-  "run.started", "run.completed", "run.paused", "run.cancelling",
+  "run.started", "run.completed", "run.paused", "run.resumed", "run.cancelling",
   "phase.intake", "plan.proposed", "phase.recon", "phase.scan",
   "phase.validate", "phase.attack", "phase.analyze",
   "remediation.drafted", "report.generated", "phase.report",
@@ -1285,11 +1285,13 @@ export default function RunPage({ params }: { params: Promise<{ id: string }> })
     return () => clearInterval(t);
   }, [runActive]);
 
-  async function control(action: "pause" | "cancel") {
+  async function control(action: "pause" | "resume" | "cancel") {
     setBusy(true);
     setError(null);
     try {
-      await (action === "pause" ? api.pauseRun(id) : api.cancelRun(id));
+      if (action === "pause") await api.pauseRun(id);
+      else if (action === "resume") await api.resumeRun(id);
+      else await api.cancelRun(id);
       await poll();
     } catch (e) {
       setError(String(e));
@@ -1313,6 +1315,7 @@ export default function RunPage({ params }: { params: Promise<{ id: string }> })
   const confirmed = findings.filter((f) => f.status === "confirmed").length;
   const status = run?.status ?? "";
   const canPause = PAUSABLE.has(status);
+  const canResume = status === "paused";
   const canCancel = status !== "" && !TERMINAL.has(status);
   const canRetest = TERMINAL.has(status);
   const active = status !== "" && !TERMINAL.has(status);
@@ -1346,6 +1349,9 @@ export default function RunPage({ params }: { params: Promise<{ id: string }> })
         <div className="flex gap-2 shrink-0">
           <Button onClick={() => control("pause")} disabled={busy || !canPause}>
             Pause
+          </Button>
+          <Button onClick={() => control("resume")} disabled={busy || !canResume}>
+            Resume
           </Button>
           <Button variant="danger" onClick={() => control("cancel")} disabled={busy || !canCancel}>
             Cancel
