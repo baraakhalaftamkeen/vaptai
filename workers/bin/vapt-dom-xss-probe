@@ -96,7 +96,10 @@ def _session(cookie: str):
     s = requests.Session()
     s.headers.update({"User-Agent": _UA, "Accept": "*/*"})
     if cookie:
-        s.headers["Cookie"] = cookie
+        if cookie.startswith("Authorization=Bearer "):
+            s.headers["Authorization"] = cookie.split("=", 1)[1]
+        else:
+            s.headers["Cookie"] = cookie
     return s
 
 

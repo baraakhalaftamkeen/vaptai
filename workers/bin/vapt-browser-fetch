@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Headless browser fetch for JS-rendered content.
+
+Uses Playwright (Chromium) to load a URL, wait for JS execution, and return
+the fully rendered DOM. This captures content that curl/requests miss on SPAs
+and JS-heavy targets.
+
+Output: JSON to stdout:
+  {"ok": true,  "url": "...", "final_url": "...", "status": 200,
+   "title": "...", "html": "<truncated>", "elapsed_s": 2.1}
+  {"ok": false, "error": "...", "elapsed_s": 0.5}
+
+Safety:
+  - Only in-scope URLs accepted (validated by the registry builder)
+  - Read-only: no form submissions, no clicks, no mutations
+  - 20s navigation timeout, configurable JS settle wait
+  - HTML output capped at 1MB
+  - No downloads, no popups, no dialogs accepted
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+
+_NAV_TIMEOUT_MS = 20_000
+_MAX_HTML = 1 * 1024 * 1024  # 1 MB
+
+
+def _fetch(url: str, wait_ms: int) -> dict:
+    """Launch headless Chromium, navigate, wait, return rendered content."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return {"ok": False, "error": "playwright not installed — run: pip install playwright && playwright install chromium"}
+
+    t0 = time.monotonic()
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True,
+            args=[
+                "--no-sandbox",
+                "--disable-gpu",
+                "--disable-dev-shm-usage",
+                "--disable-extensions",
+                "--disable-background-networking",
+            ],
+        )
+        try:
+            context = browser.new_context(
+                user_agent="vapt-browser-fetch/1.0 (authorized assessment)",
+                ignore_https_errors=True,
+                java_script_enabled=True,
+                accept_downloads=False,
+            )
+            page = context.new_page()
+
+            page.on("dialog", lambda d: d.dismiss())
+
+            response = page.goto(url, timeout=_NAV_TIMEOUT_MS, wait_until="networkidle")
+            if response is None:
+                return {
+                    "ok": False,
+                    "error": "navigation returned no response",
+                    "elapsed_s": round(time.monotonic() - t0, 3),
+                }
+
+            if wait_ms > 0:
+                page.wait_for_timeout(wait_ms)
+
+            status = response.status
+            final_url = page.url
+            title = page.title()
+            html = page.content()[:_MAX_HTML]
+
+            elapsed = round(time.monotonic() - t0, 3)
+            return {
+                "ok": True,
+                "url": url,
+                "final_url": final_url,
+                "status": status,
+                "title": title,
+                "html": html,
+                "elapsed_s": elapsed,
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": str(exc),
+                "elapsed_s": round(time.monotonic() - t0, 3),
+            }
+        finally:
+            browser.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Headless browser fetch")
+    parser.add_argument("--url", required=True, help="URL to fetch")
+    parser.add_argument("--wait-ms", type=int, default=2000,
+                        help="ms to wait after load for JS to settle")
+    args = parser.parse_args()
+
+    url = args.url.strip()
+    if not url:
+        print(json.dumps({"ok": False, "error": "empty url"}))
+        sys.exit(0)
+
+    wait_ms = max(0, min(args.wait_ms, 10_000))
+    result = _fetch(url, wait_ms)
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()

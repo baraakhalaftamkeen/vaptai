@@ -183,7 +183,8 @@ def build_endpoint_map(urls: list[str], cookie: str | None,
         "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
     })
     if cookie:
-        sess.headers["Cookie"] = cookie
+        from vapt_agents.web_login import inject_auth_header
+        inject_auth_header(sess.headers, cookie)
 
     out: list[EndpointMap] = []
     seen: set[str] = set()

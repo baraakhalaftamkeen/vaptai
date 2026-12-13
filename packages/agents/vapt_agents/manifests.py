@@ -117,6 +117,8 @@ RECON = AgentManifest(
     prompt_version="recon-v1",
     description="Establishes that an approved asset is reachable (passive, bounded).",
     allowed_tool_ids=("dns_resolve", "http_probe", "nmap_service_scan",
+                      "vapt_page_fetch", "vapt_knowledge_lookup",
+                      "vapt_browser_fetch",
                       *_cat_ids(AgentRole.RECON)),
     risk_ceiling=PolicyClass.P1_LOW_IMPACT,
     state_reads=("scope_ref", "testing_mode"),
@@ -194,12 +196,47 @@ SCAN = AgentManifest(
         # Auth bypass probe — tests login forms for PHP type juggling
         # (magic hashes), tautology bypasses, and forced browsing. P2.
         "auth_bypass_probe",
+        # Auth lifecycle probe — signup URL auto-discovery, rate limiting,
+        # logout, token invalidation, email enumeration, weak password policy,
+        # JWT analysis, password change/reset, framework error disclosure.
+        "auth_lifecycle_probe",
+        # Webhook security probe — discovers webhook endpoints and tests
+        # for missing signature verification.
+        "webhook_probe",
+        # API surface audit — headers, framework fingerprint, API key
+        # expiration, AI model disclosure, settings data exposure.
+        "api_audit_probe",
+        # SSRF probe — discovers URL input points (AI knowledge base,
+        # webhooks) and tests for server-side request forgery + origin IP.
+        "ssrf_probe",
+        # Access control probe — unauthenticated access, admin endpoints,
+        # role enumeration, privilege escalation, settings data exposure.
+        "access_control_probe",
+        # NoSQLi probe — injection payloads against NoSQL-backed endpoints.
+        "nosqli_probe",
+        # Session probe — session management analysis.
+        "session_probe",
+        # CSRF probe — cross-site request forgery tests.
+        "csrf_probe",
+        # PII probe — personal data exposure in API responses.
+        "pii_probe",
+        # Phase 2 ARTEX integration: enhanced HTTP probe, passive page fetch,
+        # and knowledge lookup for MITRE/CWE/OWASP cross-reference.
+        "vapt_http_probe",
+        "vapt_page_fetch",
+        "vapt_knowledge_lookup",
+        # Phase 4 ARTEX integration: sandboxed Python probe for security
+        # computations (JWT decode, hash cracking, payload gen) and headless
+        # browser fetch for JS-rendered content.
+        "vapt_python_probe",
+        "vapt_browser_fetch",
         *_cat_ids(AgentRole.SCAN),
     ),
     risk_ceiling=PolicyClass.P2_INTRUSIVE,   # may PROPOSE intrusive; policy + human still gate it
     state_reads=("scope_ref", "plan", "testing_mode"),
     state_writes=("candidate_finding_refs", "pending_action_refs", "approval_refs",
-                  "phase", "log", "coverage_gaps"),
+                  "phase", "log", "coverage_gaps", "exploration_facts",
+                  "replan_count", "stagnation_score"),
     model_profile=None,
     # The probe phase runs MANY deterministic sub-steps under one SCAN guard: per-port httpx,
     # host scripts, Windows vuln checks, service→CVE, the service-driven tool router (up to ~16
@@ -257,7 +294,8 @@ ATTACK = AgentManifest(
     role=AgentRole.ATTACK,
     prompt_version="attack-v1",
     description="Runs only narrow, pre-approved PoC playbooks. Every action is P2+ and human-gated.",
-    allowed_tool_ids=("burp_request", "poc_screenshot", *_cat_ids(AgentRole.ATTACK)),
+    allowed_tool_ids=("burp_request", "poc_screenshot", "vapt_python_probe",
+                      *_cat_ids(AgentRole.ATTACK)),
     risk_ceiling=PolicyClass.P2_INTRUSIVE,
     state_reads=("scope_ref", "validated_finding_refs"),
     state_writes=("evidence_refs", "phase", "log"),
@@ -273,7 +311,7 @@ ANALYSIS = AgentManifest(
     prompt_version="analysis-v1",
     description="LLM-driven deep analysis: reviews findings, proposes follow-up tools, "
                 "chains results into attack paths. Runs P0/P1 tools via the governed harness.",
-    allowed_tool_ids=(*_cat_ids(AgentRole.ANALYSIS),),
+    allowed_tool_ids=("vapt_python_probe", *_cat_ids(AgentRole.ANALYSIS)),
     risk_ceiling=PolicyClass.P2_INTRUSIVE,
     state_reads=("scope_ref", "validated_finding_refs", "candidate_finding_refs"),
     state_writes=("phase", "log"),

@@ -293,14 +293,18 @@ def _finalize(db, run: Run, final_state: dict) -> dict:
         run.phase = final_state.get("phase", run.phase or "scan")
         return {"status": "paused", "run_id": run.id}
     if "__interrupt__" in final_state:
-        run.status = "awaiting_approval"
         run.phase = final_state.get("phase", "scan")
+        if getattr(run, "auto_approve", False):
+            run.status = "queued"
+            db.add(RunEvent(run_id=run.id, seq=_next_seq(db, run.id),
+                            kind="run.auto_resumed",
+                            payload={"reason": "auto_approve enabled"}))
+            db.add(Outbox(run_id=run.id, topic="run.resume",
+                          payload={"run_id": run.id, "decision": "approve"}))
+            return {"status": "auto_resumed", "run_id": run.id}
+        run.status = "awaiting_approval"
         db.add(RunEvent(run_id=run.id, seq=_next_seq(db, run.id),
                         kind="run.paused", payload={"reason": "approval_required"}))
-        # NOTE: auto-resume is handled by the harness's _enqueue_resume() inside
-        # require_approval() — it writes an Outbox run.resume in the SAME transaction
-        # that records the auto-approve decision, BEFORE interrupt() pauses the graph.
-        # Do NOT also enqueue here; that creates a duplicate resume → race → double PoC.
         return {"status": "awaiting_approval", "run_id": run.id}
 
     if final_state.get("phase") == "failed":
@@ -342,6 +346,18 @@ def enqueue_run(db, engagement_id: str, *, retest_of: str | None = None) -> Run:
                     payload={"scheduled": retest_of is None, "retest_of": retest_of}))
     db.add(Outbox(run_id=run.id, topic="run.start", payload={"run_id": run.id}))
     return run
+
+
+@celery_app.task(name="runs.recover_stale")
+def recover_stale_runs() -> dict:
+    """Beat task: periodically sweep runs stuck in ``running`` with no recent
+    events and re-enqueue them. Complements the worker_ready sweep in watchdog.py
+    — this catches runs that stall mid-operation (e.g. a subtask hangs), not just
+    those orphaned by a full worker restart."""
+    _ensure_engine()
+    from .watchdog import recover_orphaned_runs
+    n = recover_orphaned_runs()
+    return {"recovered": n}
 
 
 @celery_app.task(name="schedules.tick")

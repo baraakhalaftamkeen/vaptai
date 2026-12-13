@@ -131,7 +131,10 @@ def main() -> int:
 
     headers = {"User-Agent": _UA, "Accept": "text/html,*/*"}
     if cookie:
-        headers["Cookie"] = cookie
+        if cookie.startswith("Authorization=Bearer "):
+            headers["Authorization"] = cookie.split("=", 1)[1]
+        else:
+            headers["Cookie"] = cookie
 
     found_types: set[str] = set()
 

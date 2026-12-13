@@ -181,7 +181,10 @@ def main() -> int:
     sess = requests.Session()
     sess.headers.update({"User-Agent": _UA, "Accept": "*/*"})
     if cookie:
-        sess.headers["Cookie"] = cookie
+        if cookie.startswith("Authorization=Bearer "):
+            sess.headers["Authorization"] = cookie.split("=", 1)[1]
+        else:
+            sess.headers["Cookie"] = cookie
     try:
         if args.method == "post":
             # Reuse the http_fetch body-shape validator for safety.

@@ -480,3 +480,42 @@ class GraphCheckpointWrite(Base):
     type: Mapped[str] = mapped_column(String(40), nullable=False)
     blob: Mapped[bytes] = mapped_column(LargeBinary(length=16_000_000), nullable=False)
     task_path: Mapped[str] = mapped_column(String(255), default="")
+
+
+# --------------------------------------------------------------------------- #
+# Exploration graph (ARTEX-inspired cross-phase knowledge store)
+# --------------------------------------------------------------------------- #
+class ExplorationFact(Base):
+    __tablename__ = "exploration_facts"
+
+    id: Mapped[str] = pk_column()
+    run_id: Mapped[str] = mapped_column(
+        CHAR(36), ForeignKey("runs.id"), nullable=False, index=True
+    )
+    phase: Mapped[str] = mapped_column(String(30), nullable=False)
+    kind: Mapped[str] = mapped_column(String(30), nullable=False, default="fact")
+    summary: Mapped[str] = mapped_column(String(1000), nullable=False)
+    detail: Mapped[str] = mapped_column(Text, default="")
+    evidence: Mapped[str] = mapped_column(Text, default="")
+    confidence: Mapped[str] = mapped_column(String(30), default="observed")
+    source: Mapped[str] = mapped_column(String(30), default="tool_output")
+    source_tool: Mapped[str | None] = mapped_column(String(100))
+    tags: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = created_column()
+
+
+# --------------------------------------------------------------------------- #
+# Skill usage tracking (ARTEX integration Phase 3)
+# --------------------------------------------------------------------------- #
+class SkillUsage(Base):
+    __tablename__ = "skill_usage"
+
+    id: Mapped[str] = pk_column()
+    run_id: Mapped[str] = mapped_column(
+        CHAR(36), ForeignKey("runs.id"), nullable=False, index=True
+    )
+    skill_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    phase: Mapped[str] = mapped_column(String(30), nullable=False)
+    tool_ids: Mapped[str] = mapped_column(Text, default="")
+    influence: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = created_column()

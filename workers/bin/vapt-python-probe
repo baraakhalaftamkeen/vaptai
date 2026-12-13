@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Sandboxed Python executor for security assessment probes.
+
+Executes a small, LLM-authored Python snippet in a restricted sandbox.
+Designed for security-relevant computations the LLM agent needs during an
+assessment — JWT decode, hash computation, payload generation, encoding
+conversions — that would be awkward or impossible as shell-tool argv.
+
+The sandbox restricts:
+  - Imports: only an explicit allowlist (json, base64, hashlib, etc.)
+  - No filesystem access (builtins open/exec/eval removed)
+  - No subprocess, no os.system, no ctypes
+  - 30s wall-clock timeout, 256MB memory cap (via resource limits)
+  - stdout+stderr captured, capped at 64KB
+
+Output: JSON to stdout:
+  {"ok": true,  "output": "<captured stdout>", "elapsed_s": 1.23}
+  {"ok": false, "error": "<message>",           "elapsed_s": 0.01}
+"""
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import resource
+import signal
+import sys
+import time
+import traceback
+
+_TIMEOUT_S = 30
+_MAX_MEM_BYTES = 256 * 1024 * 1024  # 256 MB
+_MAX_OUTPUT = 64 * 1024              # 64 KB
+
+# Modules the sandboxed snippet may import. Carefully chosen:
+# security-relevant + data processing, no I/O beyond what we provide.
+_ALLOWED_MODULES = frozenset({
+    "json", "base64", "hashlib", "hmac",
+    "urllib.parse",
+    "re", "math", "struct", "binascii",
+    "datetime", "time", "uuid",
+    "html", "xml.etree.ElementTree",
+    "collections", "itertools", "functools",
+    "string", "textwrap",
+    "ipaddress",
+})
+
+
+def _make_safe_builtins() -> dict:
+    """Build a builtins dict that removes dangerous functions."""
+    import builtins
+    safe = dict(vars(builtins))
+    for name in (
+        "open", "exec", "eval", "compile", "__import__",
+        "breakpoint", "exit", "quit", "input",
+        "globals", "locals", "vars",
+        "memoryview",
+    ):
+        safe.pop(name, None)
+    return safe
+
+
+def _restricted_import(name, *args, **kwargs):
+    """Import hook that only allows modules on the allowlist."""
+    top = name.split(".")[0]
+    if name in _ALLOWED_MODULES or top in {m.split(".")[0] for m in _ALLOWED_MODULES}:
+        return __builtins__.__import__(name, *args, **kwargs) if callable(getattr(__builtins__, '__import__', None)) else __import__(name, *args, **kwargs)
+    raise ImportError(f"module {name!r} is not available in the sandbox")
+
+
+def _apply_resource_limits():
+    """Set memory and CPU limits via POSIX resource module."""
+    try:
+        resource.setrlimit(resource.RLIMIT_AS, (_MAX_MEM_BYTES, _MAX_MEM_BYTES))
+    except (ValueError, resource.error):
+        pass
+    try:
+        resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))
+    except (ValueError, resource.error):
+        pass
+
+
+def _run_snippet(code: str) -> dict:
+    """Execute the code string in the sandbox and return the result dict."""
+    _apply_resource_limits()
+
+    stdout_capture = io.StringIO()
+    stderr_capture = io.StringIO()
+
+    safe_builtins = _make_safe_builtins()
+    safe_builtins["__import__"] = _restricted_import
+    safe_builtins["print"] = lambda *a, **kw: print(*a, **{**kw, "file": stdout_capture})
+
+    sandbox_globals = {"__builtins__": safe_builtins, "__name__": "__sandbox__"}
+
+    def _timeout_handler(signum, frame):
+        raise TimeoutError(f"execution exceeded {_TIMEOUT_S}s limit")
+
+    old_handler = signal.signal(signal.SIGALRM, _timeout_handler)
+    signal.alarm(_TIMEOUT_S)
+    t0 = time.monotonic()
+
+    try:
+        compiled = compile(code, "<probe>", "exec")
+        old_stdout, old_stderr = sys.stdout, sys.stderr
+        sys.stdout, sys.stderr = stdout_capture, stderr_capture
+        try:
+            exec(compiled, sandbox_globals)  # noqa: S102
+        finally:
+            sys.stdout, sys.stderr = old_stdout, old_stderr
+
+        output = stdout_capture.getvalue()[:_MAX_OUTPUT]
+        elapsed = round(time.monotonic() - t0, 3)
+        return {"ok": True, "output": output, "elapsed_s": elapsed}
+
+    except TimeoutError as exc:
+        return {"ok": False, "error": str(exc), "elapsed_s": round(time.monotonic() - t0, 3)}
+    except MemoryError:
+        return {"ok": False, "error": "memory limit exceeded", "elapsed_s": round(time.monotonic() - t0, 3)}
+    except Exception as exc:
+        tb = traceback.format_exception_only(type(exc), exc)
+        return {"ok": False, "error": "".join(tb).strip(), "elapsed_s": round(time.monotonic() - t0, 3)}
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old_handler)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Sandboxed Python probe")
+    parser.add_argument("--code", required=True, help="Python code to execute")
+    args = parser.parse_args()
+
+    code = args.code.strip()
+    if not code:
+        print(json.dumps({"ok": False, "error": "empty code"}))
+        sys.exit(0)
+
+    if len(code) > 10_000:
+        print(json.dumps({"ok": False, "error": "code too large (max 10KB)"}))
+        sys.exit(0)
+
+    result = _run_snippet(code)
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()

@@ -43,6 +43,10 @@ _VALID_PHASES: frozenset[str] = frozenset(r.value for r in AgentRole)
 _VALID_TARGET_KINDS: frozenset[str] = frozenset({"web", "network", "host", "local"})
 
 _VALID_CONFIDENCE: frozenset[str] = frozenset({"low", "medium", "high"})
+_VALID_PARAM_TYPES: frozenset[str] = frozenset({
+    "str", "string", "int", "integer", "float", "bool", "boolean",
+    "url", "list", "enum",
+})
 
 _ID_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
 
@@ -77,6 +81,7 @@ class SkillSpec:
     owasp: tuple[str, ...] = ()
     confidence: str = "medium"
     version: int = 1
+    parameters: dict = field(default_factory=dict)  # typed params from frontmatter
     body: str = ""                               # markdown body AFTER the second '---'
     source_path: str = ""                        # repo-relative path, for error messages
 
@@ -106,6 +111,12 @@ class SkillRegistry:
 
     def __len__(self) -> int:
         return len(self._skills)
+
+    def unregister(self, skill_id: str) -> None:
+        self._skills.pop(skill_id, None)
+
+    def replace(self, spec: SkillSpec) -> None:
+        self._skills[spec.id] = spec
 
     @classmethod
     def load(cls, library_dir: Path) -> SkillRegistry:
@@ -188,6 +199,41 @@ def _as_str_tuple(value, *, field_name: str, rel: str) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _parse_parameters(raw, rel: str) -> dict:
+    """Parse optional typed parameters from SKILL.md frontmatter.
+
+    Expected shape: ``parameters: {name: {type: str, required: bool, default: ...}}``.
+    Returns the dict as-is after light validation (type must be recognized).
+    Missing or null → empty dict. This is lenient on purpose: skills without
+    typed parameters are valid and common."""
+    if not raw:
+        return {}
+    if not isinstance(raw, dict):
+        raise SkillLoadError(f"{rel}: 'parameters' must be a mapping, got {type(raw).__name__}")
+    result: dict = {}
+    for name, spec in raw.items():
+        if not isinstance(name, str) or not name.strip():
+            raise SkillLoadError(f"{rel}: parameter name must be a non-empty string")
+        if isinstance(spec, dict):
+            ptype = str(spec.get("type", "string")).strip().lower()
+            if ptype not in _VALID_PARAM_TYPES:
+                raise SkillLoadError(
+                    f"{rel}: parameter {name!r} has unknown type {ptype!r} "
+                    f"(allowed: {sorted(_VALID_PARAM_TYPES)})"
+                )
+            result[name] = {
+                "type": ptype,
+                "required": bool(spec.get("required", False)),
+            }
+            if "default" in spec:
+                result[name]["default"] = spec["default"]
+            if "description" in spec:
+                result[name]["description"] = str(spec["description"])
+        else:
+            result[name] = {"type": "string", "required": False}
+    return result
+
+
 def _build_spec(data: dict, body: str, rel: str) -> SkillSpec:
     required = ("id", "title", "phase", "when_to_use", "tools_available")
     missing = [k for k in required if k not in data]
@@ -237,6 +283,8 @@ def _build_spec(data: dict, body: str, rel: str) -> SkillSpec:
     except (TypeError, ValueError) as e:
         raise SkillLoadError(f"{rel}: version must be an integer: {version_raw!r}") from e
 
+    parameters = _parse_parameters(data.get("parameters"), rel)
+
     return SkillSpec(
         id=skill_id,
         title=str(data["title"]).strip(),
@@ -250,6 +298,7 @@ def _build_spec(data: dict, body: str, rel: str) -> SkillSpec:
         owasp=_as_str_tuple(data.get("owasp"), field_name="owasp", rel=rel),
         confidence=confidence,
         version=version,
+        parameters=parameters,
         body=body,
         source_path=rel,
     )

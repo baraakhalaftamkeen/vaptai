@@ -14,6 +14,7 @@ const LINKS = [
   { href: "/findings", label: "Findings", icon: "alert" },
   { href: "/approvals", label: "Approvals", icon: "check" },
   { href: "/tools", label: "Tools", icon: "wrench" },
+  { href: "/skills", label: "Skills", icon: "book" },
   { href: "/cves", label: "CVEs", icon: "shield" },
   { href: "/tenable", label: "VA Management", icon: "radar" },
 ];
@@ -52,6 +53,11 @@ const ICONS: Record<string, React.ReactElement> = {
   shield: (
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
       <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+    </svg>
+  ),
+  book: (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" /><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
     </svg>
   ),
   radar: (

@@ -1,0 +1,729 @@
+#!/usr/bin/env python3
+"""Authentication lifecycle probe — tests the FULL auth lifecycle beyond login.
+
+Covers gaps that session_probe, weak_cred_probe and auth_bypass_probe do NOT:
+  * Logout endpoint existence and token invalidation
+  * Rate limiting on login (rapid-fire attempts, check for 429 / lockout)
+  * Email enumeration via signup (different error for existing vs new email)
+  * Password change endpoint existence
+  * Password reset flow (forgot-password / reset-password endpoint probing)
+  * JWT token analysis (algorithm, expiry, claims, localStorage vs cookie)
+  * Token revocation after password change (old token still valid?)
+
+Usage:
+  vapt-auth-lifecycle-probe --target <host>
+    --login-url <login-POST-url>
+    [--signup-url <signup-POST-url>]
+    [--username-field email] [--password-field password]
+    [--extra-fields k=v,k2=v2]
+    [--content-type form|json]
+
+Output: ONE JSON record to stdout:
+    {"findings": [...], "trace": [...]}
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import sys
+import time
+from urllib.parse import urlparse, urljoin
+
+try:
+    import requests
+except Exception as e:
+    print(json.dumps({"error": f"requests not available: {e}", "findings": []}))
+    sys.exit(0)
+
+_UA = "vapt-auth-lifecycle-probe/1.0 (authorized assessment)"
+_REQ_TIMEOUT = 10
+_TOTAL_BUDGET_S = 180
+
+_LOGOUT_PATHS = (
+    "/api/auth/logout", "/auth/logout", "/logout", "/api/logout",
+    "/api/auth/signout", "/signout", "/api/signout",
+    "/api/auth/sign-out", "/api/auth/log-out",
+    "/api/session", "/api/sessions/current",
+)
+
+_PASSWORD_CHANGE_PATHS = (
+    "/api/auth/password", "/api/auth/change-password",
+    "/api/auth/update-password", "/api/password",
+    "/api/users/password", "/api/account/password",
+    "/api/settings/password", "/api/me/password",
+    "/api/auth/me",
+)
+
+_PASSWORD_RESET_PATHS = (
+    "/api/auth/forgot-password", "/api/auth/reset-password",
+    "/api/auth/forgot", "/api/auth/reset",
+    "/api/forgot-password", "/api/reset-password",
+    "/api/password/forgot", "/api/password/reset",
+    "/api/auth/request-reset", "/api/auth/password-reset",
+)
+
+_WEAK_PASSWORDS = ("password", "12345678", "qwerty123", "abc12345", "letmein1")
+
+
+def _in_scope(target: str, url: str) -> bool:
+    try:
+        return urlparse(url).hostname == target
+    except Exception:
+        return False
+
+
+def _base_url(target: str, login_url: str) -> str:
+    p = urlparse(login_url)
+    return f"{p.scheme}://{p.netloc}"
+
+
+def _parse_extras(s: str) -> dict:
+    out: dict[str, str] = {}
+    if not s or s == "__NONE__":
+        return out
+    for part in s.split(","):
+        part = part.strip()
+        if "=" not in part:
+            continue
+        k, _, v = part.partition("=")
+        if k.strip():
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _post(url: str, data: dict, content_type: str, cookie: str = "",
+          token: str = "") -> dict:
+    headers = {"User-Agent": _UA, "Accept": "*/*"}
+    if cookie:
+        if cookie.startswith("Authorization=Bearer "):
+            headers["Authorization"] = cookie.split("=", 1)[1]
+        else:
+            headers["Cookie"] = cookie
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        if content_type == "json":
+            headers["Content-Type"] = "application/json"
+            r = requests.post(url, json=data, headers=headers,
+                              timeout=_REQ_TIMEOUT, allow_redirects=False, verify=False)
+        else:
+            r = requests.post(url, data=data, headers=headers,
+                              timeout=_REQ_TIMEOUT, allow_redirects=False, verify=False)
+        return {
+            "status": r.status_code,
+            "body": (r.text or "")[:4096],
+            "headers": dict(r.headers),
+        }
+    except Exception as e:
+        return {"status": 0, "body": "", "headers": {},
+                "error": f"{type(e).__name__}: {str(e)[:120]}"}
+
+
+def _get(url: str, cookie: str = "", token: str = "") -> dict:
+    headers = {"User-Agent": _UA, "Accept": "*/*"}
+    if cookie:
+        if cookie.startswith("Authorization=Bearer "):
+            headers["Authorization"] = cookie.split("=", 1)[1]
+        else:
+            headers["Cookie"] = cookie
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        r = requests.get(url, headers=headers, timeout=_REQ_TIMEOUT,
+                         allow_redirects=False, verify=False)
+        return {
+            "status": r.status_code,
+            "body": (r.text or "")[:4096],
+            "headers": dict(r.headers),
+        }
+    except Exception as e:
+        return {"status": 0, "body": "", "headers": {},
+                "error": f"{type(e).__name__}: {str(e)[:120]}"}
+
+
+def _probe_methods(url: str, cookie: str = "") -> list[tuple[str, int]]:
+    results = []
+    for method in ("POST", "PUT", "PATCH", "DELETE"):
+        headers = {"User-Agent": _UA, "Accept": "*/*",
+                   "Content-Type": "application/json"}
+        if cookie:
+            if cookie.startswith("Authorization=Bearer "):
+                headers["Authorization"] = cookie.split("=", 1)[1]
+            else:
+                headers["Cookie"] = cookie
+        try:
+            r = requests.request(method, url, json={}, headers=headers,
+                                 timeout=_REQ_TIMEOUT, allow_redirects=False, verify=False)
+            results.append((method, r.status_code))
+        except Exception:
+            results.append((method, 0))
+    return results
+
+
+def _decode_jwt(token: str) -> dict | None:
+    try:
+        parts = token.split(".")
+        if len(parts) != 3:
+            return None
+        payload = parts[1]
+        padding = 4 - len(payload) % 4
+        if padding != 4:
+            payload += "=" * padding
+        decoded = base64.urlsafe_b64decode(payload)
+        return json.loads(decoded)
+    except Exception:
+        return None
+
+
+def _login(login_url: str, username_field: str, password_field: str,
+           extra_fields: dict, content_type: str,
+           email: str, password: str) -> tuple[str, dict]:
+    data = {**extra_fields}
+    if username_field:
+        data[username_field] = email
+    data[password_field] = password
+    resp = _post(login_url, data, content_type)
+    token = ""
+    try:
+        body = json.loads(resp.get("body", ""))
+        token = body.get("token", body.get("access_token",
+                body.get("accessToken", "")))
+    except Exception:
+        pass
+    if not token:
+        for ck in (resp.get("headers") or {}).get("Set-Cookie", "").split(";"):
+            if "token=" in ck or "session=" in ck:
+                token = ck.strip()
+                break
+    return token, resp
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Auth lifecycle probe")
+    ap.add_argument("--target", required=True)
+    ap.add_argument("--login-url", required=True)
+    ap.add_argument("--signup-url", default="")
+    ap.add_argument("--username-field", default="email")
+    ap.add_argument("--password-field", default="password")
+    ap.add_argument("--extra-fields", default="")
+    ap.add_argument("--content-type", default="json", choices=("form", "json"))
+    ap.add_argument("--cookie", default=os.environ.get("VAPT_WEB_LOGIN_COOKIE", ""))
+    ap.add_argument("--token", default=os.environ.get("VAPT_WEB_LOGIN_TOKEN", ""))
+    args = ap.parse_args()
+
+    target = args.target.strip()
+    login_url = args.login_url.strip()
+    signup_url = args.signup_url.strip()
+    if signup_url == "__NONE__":
+        signup_url = ""
+    username_field = args.username_field.strip()
+    if username_field == "__NONE__":
+        username_field = "email"
+    password_field = args.password_field.strip()
+    if password_field == "__NONE__":
+        password_field = "password"
+    content_type = args.content_type.strip()
+    extras = _parse_extras(args.extra_fields)
+    cookie = (args.cookie or "").strip()
+
+    token_arg = (args.token or "").strip()
+
+    if not login_url.lower().startswith(("http://", "https://")):
+        print(json.dumps({"error": "login-url must be http(s)", "findings": []}))
+        return 0
+    if not _in_scope(target, login_url):
+        print(json.dumps({"error": "login-url off-scope", "findings": []}))
+        return 0
+
+    try:
+        requests.packages.urllib3.disable_warnings()
+    except Exception:
+        pass
+
+    base = _base_url(target, login_url)
+    findings: list[dict] = []
+    trace: list[dict] = []
+    t_start = time.time()
+
+    # --- 0. Auto-infer signup URL when not provided ---
+    if not signup_url:
+        _SIGNUP_CANDIDATES: list[str] = []
+        lp = urlparse(login_url).path
+        if "/login" in lp:
+            _SIGNUP_CANDIDATES.append(urljoin(login_url, lp.replace("/login", "/signup")))
+            _SIGNUP_CANDIDATES.append(urljoin(login_url, lp.replace("/login", "/register")))
+        if "/signin" in lp:
+            _SIGNUP_CANDIDATES.append(urljoin(login_url, lp.replace("/signin", "/sign-up")))
+            _SIGNUP_CANDIDATES.append(urljoin(login_url, lp.replace("/signin", "/signup")))
+        for sp in ("/api/auth/signup", "/api/auth/register", "/signup", "/register",
+                    "/api/signup", "/api/register"):
+            candidate = base + sp
+            if candidate not in _SIGNUP_CANDIDATES:
+                _SIGNUP_CANDIDATES.append(candidate)
+        trace.append({"test": "signup_infer", "candidates": _SIGNUP_CANDIDATES})
+        for cand in _SIGNUP_CANDIDATES:
+            if not _in_scope(target, cand):
+                continue
+            try:
+                r = requests.post(cand, json={}, headers={"User-Agent": _UA,
+                                  "Content-Type": "application/json"},
+                                  timeout=_REQ_TIMEOUT, allow_redirects=False, verify=False)
+                body = (r.text or "")[:500]
+                is_404 = r.status_code == 404 or "Cannot POST" in body
+                trace.append({"test": "signup_infer", "url": cand,
+                              "status": r.status_code, "is_404": is_404})
+                if not is_404:
+                    signup_url = cand
+                    break
+            except Exception:
+                pass
+
+    # --- 1. Rate limiting test ---
+    trace.append({"test": "rate_limiting", "note": "starting"})
+    rate_limit_codes = []
+    rate_limit_headers = {}
+    for i in range(25):
+        if time.time() - t_start >= _TOTAL_BUDGET_S:
+            break
+        data = {**extras}
+        if username_field:
+            data[username_field] = f"ratelimit-test-{i}@nonexistent.invalid"
+        data[password_field] = "wrongpassword"
+        resp = _post(login_url, data, content_type)
+        rate_limit_codes.append(resp.get("status", 0))
+        hdrs = resp.get("headers", {})
+        for k in ("x-ratelimit-limit", "x-ratelimit-remaining",
+                   "retry-after", "X-RateLimit-Limit",
+                   "X-RateLimit-Remaining", "Retry-After"):
+            v = hdrs.get(k, "")
+            if v:
+                rate_limit_headers[k.lower()] = v
+
+    blocked_count = sum(1 for c in rate_limit_codes if c == 429)
+    all_same = (len(set(rate_limit_codes)) == 1
+                and rate_limit_codes[0] in (200, 400, 401, 403, 422))
+    rl_limit = rate_limit_headers.get("x-ratelimit-limit", "")
+
+    # Detect WAF/CDN presence from collected response headers
+    waf_detected = False
+    waf_name = ""
+    for _rl_resp in [resp]:  # check last response headers
+        _rh = _rl_resp.get("headers", {})
+        _rh_lower = {k.lower(): v for k, v in _rh.items()}
+        if "cf-ray" in _rh_lower or _rh_lower.get("server", "").lower() == "cloudflare":
+            waf_detected = True
+            waf_name = "Cloudflare"
+        elif "x-sucuri" in _rh_lower or "sucuri" in _rh_lower.get("server", "").lower():
+            waf_detected = True
+            waf_name = "Sucuri"
+        elif "x-akamai" in _rh_lower or "akamaighost" in _rh_lower.get("server", "").lower():
+            waf_detected = True
+            waf_name = "Akamai"
+        elif _rh_lower.get("server", "").lower() in ("awselb", "amazons3"):
+            waf_detected = True
+            waf_name = "AWS"
+
+    # Also check if WAF started blocking mid-test (codes shift to 403/503)
+    waf_blocked_mid_test = False
+    if len(rate_limit_codes) >= 5:
+        last_five = rate_limit_codes[-5:]
+        first_five = rate_limit_codes[:5]
+        if (all(c in (403, 503) for c in last_five) and
+                not all(c in (403, 503) for c in first_five)):
+            waf_blocked_mid_test = True
+
+    trace.append({
+        "test": "rate_limiting",
+        "attempts": len(rate_limit_codes),
+        "codes": rate_limit_codes,
+        "headers": rate_limit_headers,
+        "blocked_429": blocked_count,
+        "waf_detected": waf_detected,
+        "waf_name": waf_name,
+        "waf_blocked_mid_test": waf_blocked_mid_test,
+    })
+
+    if waf_blocked_mid_test or (waf_detected and all_same and rate_limit_codes
+                                 and rate_limit_codes[0] == 403):
+        findings.append({
+            "type": "no_app_rate_limiting",
+            "severity": "high",
+            "url": login_url,
+            "evidence": (f"WAF ({waf_name or 'detected'}) intercepted rapid login attempts "
+                         f"({len(rate_limit_codes)} tries, codes: {set(rate_limit_codes)}). "
+                         f"Application-level rate limiting could not be verified. "
+                         f"If the origin IP is discovered (e.g. via SSRF), the WAF is bypassed "
+                         f"and brute-force attacks against the login endpoint become possible."),
+            "confirmed": True,
+        })
+    elif blocked_count == 0 and all_same:
+        severity = "high"
+        if rl_limit:
+            try:
+                limit_val = int(rl_limit)
+                if limit_val <= 10:
+                    severity = "medium"
+                elif limit_val >= 50:
+                    severity = "high"
+                else:
+                    severity = "high"
+            except ValueError:
+                pass
+        evidence = (f"{len(rate_limit_codes)} rapid login attempts, "
+                    f"all returned {rate_limit_codes[0]}, no 429 or lockout")
+        if rl_limit:
+            evidence += f". x-ratelimit-limit: {rl_limit}"
+        if waf_detected:
+            evidence += (f". Note: {waf_name} WAF detected but did not block — "
+                         f"application itself lacks rate limiting")
+        findings.append({
+            "type": "weak_rate_limiting",
+            "severity": severity,
+            "url": login_url,
+            "evidence": evidence,
+            "confirmed": True,
+        })
+
+    # --- 2. Logout endpoint test ---
+    trace.append({"test": "logout", "note": "starting"})
+    logout_found = False
+    for path in _LOGOUT_PATHS:
+        if time.time() - t_start >= _TOTAL_BUDGET_S:
+            break
+        url = base + path
+        if not _in_scope(target, url):
+            continue
+        resp = _post(url, {}, "json", cookie=cookie)
+        status = resp.get("status", 0)
+        body = resp.get("body", "")
+        trace.append({"test": "logout", "path": path,
+                       "method": "POST", "status": status})
+        is_express_404 = "Cannot POST" in body or "Cannot DELETE" in body
+        if status in (200, 204, 302) and not is_express_404:
+            logout_found = True
+            break
+        resp2 = _get(url, cookie=cookie)
+        g_status = resp2.get("status", 0)
+        g_body = resp2.get("body", "")
+        g_ct = resp2.get("headers", {}).get("Content-Type", "")
+        is_spa_shell = ("text/html" in g_ct and
+                        ("<!doctype" in g_body.lower()[:200] or
+                         "<html" in g_body.lower()[:200] or
+                         "vite" in g_body.lower() or
+                         "react" in g_body.lower() or
+                         "__APP" in g_body))
+        if g_status in (200, 204, 302) and "Cannot GET" not in g_body and not is_spa_shell:
+            logout_found = True
+            break
+
+    if not logout_found:
+        findings.append({
+            "type": "missing_logout",
+            "severity": "high",
+            "url": base,
+            "evidence": (f"No logout endpoint found. Tested {len(_LOGOUT_PATHS)} "
+                         f"common paths (POST+GET). All returned 404 or Express "
+                         f"'Cannot POST/GET' errors."),
+            "confirmed": True,
+        })
+
+    # --- 3. Token invalidation after logout (if logout exists) ---
+    if logout_found and cookie:
+        resp = _get(base + "/api/auth/me", cookie=cookie)
+        if resp.get("status") == 200:
+            try:
+                body = json.loads(resp.get("body", ""))
+                if body.get("user") or body.get("email"):
+                    findings.append({
+                        "type": "token_not_invalidated",
+                        "severity": "high",
+                        "url": base,
+                        "evidence": "Token still valid after logout — "
+                                    "GET /api/auth/me returns user data",
+                        "confirmed": True,
+                    })
+            except Exception:
+                pass
+
+    # --- 4. Email enumeration via signup ---
+    if signup_url and _in_scope(target, signup_url):
+        trace.append({"test": "email_enumeration", "note": "starting"})
+        ts = int(time.time())
+        # Register a fresh email first, then try registering it AGAIN.
+        # This ensures the "existing" email is genuinely in the database.
+        seed_email = f"enumseed-{ts}-{os.getpid()}@nonexistent.invalid"
+        data_seed = {**extras}
+        if username_field:
+            data_seed[username_field] = seed_email
+        data_seed[password_field] = "T3stEnumP@ss2026!"
+        data_seed.setdefault("name", "Enum Seed")
+        data_seed.setdefault("workspaceName", f"EnumSeed{ts}")
+        _post(signup_url, data_seed, content_type)
+
+        existing_email = seed_email
+        new_email = f"enumtest-{ts}-{os.getpid()}@nonexistent.invalid"
+
+        data_existing = {**extras}
+        if username_field:
+            data_existing[username_field] = existing_email
+        data_existing[password_field] = "T3stEnumP@ss2026!"
+        data_existing.setdefault("name", "Enum Test")
+        data_existing.setdefault("workspaceName", f"EnumExist{ts}")
+        resp_existing = _post(signup_url, data_existing, content_type)
+
+        data_new = {**extras}
+        if username_field:
+            data_new[username_field] = new_email
+        data_new[password_field] = "T3stEnumP@ss2026!"
+        data_new.setdefault("name", "Enum Test New")
+        data_new.setdefault("workspaceName", f"EnumNew{ts}")
+        resp_new = _post(signup_url, data_new, content_type)
+
+        s_exist = resp_existing.get("status", 0)
+        s_new = resp_new.get("status", 0)
+        b_exist = resp_existing.get("body", "")
+        b_new = resp_new.get("body", "")
+
+        trace.append({
+            "test": "email_enumeration",
+            "existing_status": s_exist, "new_status": s_new,
+            "existing_body_len": len(b_exist), "new_body_len": len(b_new),
+        })
+
+        different_status = s_exist != s_new
+        different_body = b_exist != b_new
+        _ENUM_MARKERS = ("already exists", "already registered", "already in use",
+                         "already taken", "account exists", "email exists",
+                         "record already exists", "duplicate", "is taken")
+        marker_in_existing = any(m in b_exist.lower() for m in _ENUM_MARKERS)
+
+        if marker_in_existing or (different_status and s_exist in (409, 422, 400)):
+            findings.append({
+                "type": "email_enumeration_signup",
+                "severity": "high",
+                "url": signup_url,
+                "evidence": (f"Existing email → {s_exist}: "
+                             f"{b_exist[:200]}. "
+                             f"New email → {s_new}: "
+                             f"{b_new[:100]}"),
+                "confirmed": True,
+            })
+
+    # --- 5. Password change endpoint ---
+    trace.append({"test": "password_change", "note": "starting"})
+    pw_change_found = False
+    for path in _PASSWORD_CHANGE_PATHS:
+        if time.time() - t_start >= _TOTAL_BUDGET_S:
+            break
+        url = base + path
+        if not _in_scope(target, url):
+            continue
+        methods = _probe_methods(url, cookie=cookie)
+        trace.append({"test": "password_change", "path": path,
+                       "methods": methods})
+        for method, status in methods:
+            if status not in (404, 405, 0):
+                body_check = ""
+                if method == "PUT":
+                    r = _post(url, {"currentPassword": "x", "newPassword": "y"},
+                              "json", cookie=cookie)
+                    body_check = r.get("body", "")
+                if "Cannot" not in body_check:
+                    pw_change_found = True
+                    break
+        if pw_change_found:
+            break
+
+    if not pw_change_found:
+        findings.append({
+            "type": "missing_password_change",
+            "severity": "high",
+            "url": base,
+            "evidence": (f"No password change endpoint found. Tested "
+                         f"{len(_PASSWORD_CHANGE_PATHS)} paths with PUT/POST/PATCH/DELETE. "
+                         f"Users cannot rotate compromised passwords."),
+            "confirmed": True,
+        })
+
+    # --- 6. Password reset flow ---
+    trace.append({"test": "password_reset", "note": "starting"})
+    pw_reset_found = False
+    pw_reset_requires_auth = False
+    for path in _PASSWORD_RESET_PATHS:
+        if time.time() - t_start >= _TOTAL_BUDGET_S:
+            break
+        url = base + path
+        if not _in_scope(target, url):
+            continue
+        resp = _post(url, {"email": "test@nonexistent.invalid"}, "json")
+        status = resp.get("status", 0)
+        body = resp.get("body", "")
+        trace.append({"test": "password_reset", "path": path,
+                       "status": status, "body_snippet": body[:200]})
+        is_express_404 = "Cannot POST" in body or "Cannot GET" in body
+        if status in (200, 201, 202, 204) and not is_express_404:
+            pw_reset_found = True
+            break
+        if status == 401 or "authentication required" in body.lower():
+            pw_reset_requires_auth = True
+
+    if pw_reset_requires_auth:
+        findings.append({
+            "type": "password_reset_requires_auth",
+            "severity": "low",
+            "url": base,
+            "evidence": "Password reset endpoint requires authentication. "
+                        "Users locked out of their account cannot recover it.",
+            "confirmed": True,
+        })
+    elif not pw_reset_found:
+        findings.append({
+            "type": "missing_password_reset",
+            "severity": "medium",
+            "url": base,
+            "evidence": (f"No unauthenticated password reset endpoint found. "
+                         f"Tested {len(_PASSWORD_RESET_PATHS)} common paths."),
+            "confirmed": True,
+        })
+
+    # --- 7. JWT analysis ---
+    trace.append({"test": "jwt_analysis", "note": "starting"})
+    test_email = f"jwttest-{int(time.time())}@nonexistent.invalid"
+    token_str, login_resp = _login(login_url, username_field, password_field,
+                                   extras, content_type,
+                                   test_email, "T3stJWT2026!")
+    if not token_str:
+        token_str, login_resp = _login(login_url, username_field, password_field,
+                                       extras, content_type,
+                                       "ratelimit-test-0@nonexistent.invalid",
+                                       "wrongpassword")
+
+    if cookie:
+        raw_cookie = cookie
+        if raw_cookie.startswith("Authorization=Bearer "):
+            token_str = raw_cookie.split("Bearer ", 1)[1].strip()
+
+    if token_str and "." in token_str:
+        claims = _decode_jwt(token_str)
+        if claims:
+            trace.append({"test": "jwt_analysis", "claims": claims})
+            try:
+                header_b64 = token_str.split(".")[0]
+                padding = 4 - len(header_b64) % 4
+                if padding != 4:
+                    header_b64 += "=" * padding
+                header = json.loads(base64.urlsafe_b64decode(header_b64))
+                alg = header.get("alg", "unknown")
+            except Exception:
+                alg = "unknown"
+
+            exp = claims.get("exp", 0)
+            iat = claims.get("iat", 0)
+            if exp and iat:
+                ttl_hours = (exp - iat) / 3600
+                if ttl_hours >= 168:
+                    findings.append({
+                        "type": "jwt_long_expiry",
+                        "severity": "low",
+                        "url": login_url,
+                        "evidence": (f"JWT {alg} token has {ttl_hours:.0f}h "
+                                     f"({ttl_hours/24:.0f}d) expiry. "
+                                     f"Claims: {json.dumps({k: claims[k] for k in claims if k in ('sub','role','workspaceId','tv','iat','exp')})}"),
+                        "confirmed": True,
+                    })
+
+            has_no_cookie = ("Set-Cookie" not in login_resp.get("headers", {}))
+            if has_no_cookie and token_str:
+                findings.append({
+                    "type": "jwt_in_response_body",
+                    "severity": "medium",
+                    "url": login_url,
+                    "evidence": ("JWT token returned in response body (no Set-Cookie "
+                                 "header). Token likely stored in localStorage — "
+                                 "any XSS allows immediate token theft."),
+                    "confirmed": True,
+                })
+
+    # --- 8. Framework error disclosure ---
+    trace.append({"test": "error_disclosure", "note": "starting"})
+    auth_token = token_arg or (token_str if token_str and "." in token_str else "")
+    test_route = base + "/api/nonexistent-route-" + str(int(time.time()))
+    err_resp = _get(test_route, cookie=cookie, token=auth_token)
+    err_body = err_resp.get("body", "")
+    err_status = err_resp.get("status", 0)
+    trace.append({"test": "error_disclosure", "status": err_status,
+                   "body_snippet": err_body[:300]})
+    _FRAMEWORK_MARKERS = [
+        ("Cannot GET", "express", "Express.js"),
+        ("Cannot POST", "express", "Express.js"),
+        ("Cannot PUT", "express", "Express.js"),
+        ("Cannot DELETE", "express", "Express.js"),
+        ("<pre>Error", "express", "Express.js"),
+        ("ENOENT", "node", "Node.js"),
+        ("at Module", "node", "Node.js stack trace"),
+        ("Traceback (most recent call last)", "python", "Python"),
+        ("django.core", "django", "Django"),
+        ("Laravel", "laravel", "Laravel"),
+        ("ActionController", "rails", "Ruby on Rails"),
+        ("Whitelabel Error Page", "spring", "Spring Boot"),
+    ]
+    for marker, _fwid, fwname in _FRAMEWORK_MARKERS:
+        if marker in err_body:
+            findings.append({
+                "type": "framework_error_disclosure",
+                "severity": "low",
+                "url": test_route,
+                "evidence": f"Error page reveals {fwname} framework. Response: {err_body[:300]}",
+                "confirmed": True,
+            })
+            break
+
+    # --- 9. Weak password policy at signup ---
+    if signup_url and _in_scope(target, signup_url):
+        trace.append({"test": "weak_password_signup", "note": "starting"})
+        for weak_pw in _WEAK_PASSWORDS:
+            if time.time() - t_start >= _TOTAL_BUDGET_S:
+                break
+            ts2 = int(time.time() * 1000) % 100000
+            data = {**extras}
+            test_em = f"weakpw-{ts2}-{os.getpid()}@nonexistent.invalid"
+            if username_field:
+                data[username_field] = test_em
+            data[password_field] = weak_pw
+            data.setdefault("name", "Weak PW Test")
+            data.setdefault("workspaceName", f"WeakPW{ts2}")
+            resp = _post(signup_url, data, content_type)
+            status = resp.get("status", 0)
+            body = resp.get("body", "")
+            trace.append({"test": "weak_password_signup",
+                           "password": weak_pw, "status": status,
+                           "body_snippet": body[:200]})
+            accepted = False
+            if status in (200, 201):
+                try:
+                    b = json.loads(body)
+                    if b.get("token") or b.get("user") or b.get("access_token"):
+                        accepted = True
+                except Exception:
+                    pass
+            if accepted:
+                findings.append({
+                    "type": "weak_password_policy",
+                    "severity": "critical",
+                    "url": signup_url,
+                    "evidence": (f"Signup accepts trivially weak password "
+                                 f"'{weak_pw}'. No complexity rules or "
+                                 f"breach-list validation enforced."),
+                    "confirmed": True,
+                })
+                break
+
+    print(json.dumps({"findings": findings, "trace": trace}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

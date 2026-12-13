@@ -149,7 +149,10 @@ def _try_payload(url: str, method: str, body: str, content_type: str,
         "Accept": "*/*",
     }
     if cookie:
-        headers["Cookie"] = cookie
+        if cookie.startswith("Authorization=Bearer "):
+            headers["Authorization"] = cookie.split("=", 1)[1]
+        else:
+            headers["Cookie"] = cookie
     try:
         if method.lower() == "get":
             # Rare but seen: XML passed as a query-string value. The caller

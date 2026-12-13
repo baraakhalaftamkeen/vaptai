@@ -89,6 +89,9 @@ def main() -> int:
     p.add_argument("--target", required=True)
     p.add_argument("--urls", required=True, help="comma-separated POST endpoint URLs to test")
     p.add_argument("--run-id", default=os.environ.get("VAPT_RUN_ID", ""))
+    p.add_argument("--content-type", default="form",
+                   choices=["form", "json"],
+                   help="Send payloads as form-encoded (default) or JSON.")
     args = p.parse_args()
 
     target = args.target.strip()
@@ -102,7 +105,10 @@ def main() -> int:
 
     headers = {"User-Agent": _UA}
     if cookie:
-        headers["Cookie"] = cookie
+        if cookie.startswith("Authorization=Bearer "):
+            headers["Authorization"] = cookie.split("=", 1)[1]
+        else:
+            headers["Cookie"] = cookie
 
     for url in test_urls[:8]:
         sess = requests.Session()
@@ -141,10 +147,16 @@ def main() -> int:
 
         # Step 2: POST WITHOUT the CSRF token
         try:
-            r_no_csrf = sess.post(
-                url, data=dummy_data,
-                timeout=_TIMEOUT, allow_redirects=True,
-            )
+            if args.content_type == "json":
+                r_no_csrf = sess.post(
+                    url, json=dummy_data,
+                    timeout=_TIMEOUT, allow_redirects=True,
+                )
+            else:
+                r_no_csrf = sess.post(
+                    url, data=dummy_data,
+                    timeout=_TIMEOUT, allow_redirects=True,
+                )
             no_csrf_ok = (r_no_csrf.status_code in (200, 302, 303, 307)
                           and not _ERROR_RE.search(r_no_csrf.text or ""))
             out["trace"].append({
@@ -158,10 +170,16 @@ def main() -> int:
         # Step 3: POST with TAMPERED CSRF token
         tampered_data = {**dummy_data, csrf_name: f"tampered_{uuid.uuid4().hex[:16]}"}
         try:
-            r_tampered = sess.post(
-                url, data=tampered_data,
-                timeout=_TIMEOUT, allow_redirects=True,
-            )
+            if args.content_type == "json":
+                r_tampered = sess.post(
+                    url, json=tampered_data,
+                    timeout=_TIMEOUT, allow_redirects=True,
+                )
+            else:
+                r_tampered = sess.post(
+                    url, data=tampered_data,
+                    timeout=_TIMEOUT, allow_redirects=True,
+                )
             tampered_ok = (r_tampered.status_code in (200, 302, 303, 307)
                            and not _ERROR_RE.search(r_tampered.text or ""))
             out["trace"].append({

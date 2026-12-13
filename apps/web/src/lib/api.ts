@@ -275,6 +275,87 @@ export interface SourceBundle {
   created_at: string;
 }
 
+export interface SkillOut {
+  id: string;
+  title: string;
+  phase: string;
+  when_to_use: string;
+  tools_available: string[];
+  target_kinds: string[];
+  auth_sensitive: boolean;
+  mitre_attack: string[];
+  cwe: string[];
+  owasp: string[];
+  confidence: string;
+  version: number;
+  parameters: Record<string, unknown>;
+  usage_count: number;
+}
+
+export interface SkillDetailOut extends SkillOut {
+  body: string;
+}
+
+export interface SkillUsageOut {
+  id: string;
+  skill_id: string;
+  phase: string;
+  tool_ids: string[];
+  influence: string;
+  created_at: string;
+}
+
+export interface SkillCreateIn {
+  id: string;
+  title: string;
+  phase: string;
+  when_to_use: string;
+  tools_available: string[];
+  target_kinds?: string[];
+  auth_sensitive?: boolean;
+  mitre_attack?: string[];
+  cwe?: string[];
+  owasp?: string[];
+  confidence?: string;
+  version?: number;
+  parameters?: Record<string, unknown>;
+  body?: string;
+}
+
+export interface SkillUpdateIn {
+  title?: string;
+  when_to_use?: string;
+  tools_available?: string[];
+  target_kinds?: string[];
+  auth_sensitive?: boolean;
+  mitre_attack?: string[];
+  cwe?: string[];
+  owasp?: string[];
+  confidence?: string;
+  version?: number;
+  parameters?: Record<string, unknown>;
+  body?: string;
+}
+
+export interface ExplorationFact {
+  id: string;
+  phase: string;
+  kind: string;
+  summary: string;
+  detail: string;
+  evidence: string;
+  confidence: string;
+  source: string;
+  source_tool: string | null;
+  tags: string[];
+  created_at: string;
+}
+
+export interface ExplorationGraph {
+  nodes: ExplorationFact[];
+  edges: { src: string; dst: string; rel: string }[];
+}
+
 export interface Dashboard {
   run_counts: Record<string, number>;
   severity_counts: Record<string, number>;
@@ -520,6 +601,20 @@ export const api = {
     req<DNSResult>("/api/v2/tools/dns", {
       method: "POST", body: JSON.stringify({ target }),
     }),
+  listSkills: () => req<SkillOut[]>("/api/v2/skills"),
+  getSkill: (skillId: string) => req<SkillDetailOut>(`/api/v2/skills/${skillId}`),
+  getSkillUsage: (runId: string) =>
+    req<SkillUsageOut[]>(`/api/v2/skills/runs/${runId}/skill-usage`),
+  createSkill: (data: SkillCreateIn) =>
+    req<SkillDetailOut>("/api/v2/skills", { method: "POST", body: JSON.stringify(data), headers: { "Content-Type": "application/json" } }),
+  updateSkill: (skillId: string, data: SkillUpdateIn) =>
+    req<SkillDetailOut>(`/api/v2/skills/${skillId}`, { method: "PUT", body: JSON.stringify(data), headers: { "Content-Type": "application/json" } }),
+  deleteSkill: (skillId: string) =>
+    req<void>(`/api/v2/skills/${skillId}`, { method: "DELETE" }),
+  explorationFacts: (runId: string) =>
+    req<ExplorationFact[]>(`/api/v2/runs/${runId}/exploration-facts`),
+  explorationGraph: (runId: string) =>
+    req<ExplorationGraph>(`/api/v2/runs/${runId}/exploration-graph`),
   listSource: (engagementId: string) =>
     req<SourceBundle[]>(`/api/v2/engagements/${engagementId}/source`),
   // Multipart upload: don't set Content-Type — the browser adds the boundary.

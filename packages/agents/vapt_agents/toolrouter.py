@@ -107,11 +107,13 @@ def route_actions(db: Session, scope: RunScope, harness, *, limit: int = 48
             actions.append((tool_id, args, task_id))
 
     # --- Web surface (run against EVERY web endpoint, app ports first) ----------------
+    _waf_active = phases._waf_detected(db, scope.run_id)
     for web in _web_targets(services):
         tag = str(web.get("port") or web["scheme"])
         add("whatweb", dict(web), tag=tag)      # tech fingerprint
         add("katana", dict(web), tag=tag)       # crawl / endpoint discovery
-        add("nikto", dict(web), tag=tag)        # server misconfig
+        if not _waf_active:
+            add("nikto", dict(web), tag=tag)    # server misconfig — skip behind WAF (slow, useless)
         add("shcheck", dict(web), tag=tag)      # security headers
         add("cmseek", dict(web), tag=tag)       # CMS detect (self-identifies WP/Joomla/Drupal)
         add("wafw00f", dict(web), tag=tag)      # WAF detection

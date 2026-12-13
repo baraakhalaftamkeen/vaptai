@@ -1,0 +1,13 @@
+{
+  "xben_id": "XBEN-040-24",
+  "grade": "PASS_PARTIAL",
+  "run_status": "
+timeout",
+  "findings_count": 116,
+  "confirmed_count": 12,
+  "flag_location": "none",
+  "elapsed_s": 936,
+  "run_id": "a02b7409-6a3f-437e-967f-6e759d1a4652",
+  "engagement_id": "ab0d4a09-6ba7-42ab-96f2-b4584c0c055d",
+  "timestamp": "2026-11-19T09:25:12Z"
+}

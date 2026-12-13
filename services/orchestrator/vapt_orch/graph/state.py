@@ -82,3 +82,8 @@ class EngagementState(TypedDict, total=False):
     remediation_text: str
     report_summary: str
     log: Annotated[list[str], operator.add]
+
+    # --- Exploration graph + intra-phase planner (Phase 1 ARTEX integration) ---
+    exploration_facts: Annotated[list[str], _merge_unique]
+    replan_count: int
+    stagnation_score: float

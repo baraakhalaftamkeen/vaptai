@@ -16,12 +16,14 @@ from .routers import (
     cve,
     dashboard,
     engagements,
+    exploration,
     findings,
     health,
     playbooks,
     reports,
     runs,
     schedules,
+    skills,
     source,
     tenable,
     tools,
@@ -70,6 +72,8 @@ def create_app() -> FastAPI:
     app.include_router(cve.router)
     app.include_router(tenable.router)
     app.include_router(tools.router)
+    app.include_router(skills.router)
+    app.include_router(exploration.router)
     return app
 
 

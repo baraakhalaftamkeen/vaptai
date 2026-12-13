@@ -1050,6 +1050,26 @@ _SHIPPED_AUTH_BYPASS_PROBE_BIN = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
     "workers", "bin", "vapt-auth-bypass-probe",
 )
+_SHIPPED_AUTH_LIFECYCLE_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-auth-lifecycle-probe",
+)
+_SHIPPED_WEBHOOK_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-webhook-probe",
+)
+_SHIPPED_API_AUDIT_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-api-audit-probe",
+)
+_SHIPPED_SSRF_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-ssrf-probe",
+)
+_SHIPPED_ACCESS_CONTROL_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-access-control-probe",
+)
 
 
 def _build_auth_bypass_probe(args: dict) -> list[str]:
@@ -1095,6 +1115,130 @@ def _build_auth_bypass_probe(args: dict) -> list[str]:
             if _ep and not _ep.lower().startswith(("http://", "https://")):
                 raise ValueError(f"auth_bypass_probe authed endpoint not http(s): {_ep!r}")
         argv += ["--authed-endpoints", authed]
+    ct = str(args.get("content_type", "")).strip().lower()
+    if ct == "json":
+        argv += ["--content-type", "json"]
+    return argv
+
+
+def _build_auth_lifecycle_probe(args: dict) -> list[str]:
+    binary = os.environ.get("VAPT_AUTH_LIFECYCLE_PROBE_BIN",
+                            _SHIPPED_AUTH_LIFECYCLE_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    login_url = str(args.get("login_url", "")).strip()
+    if not login_url.lower().startswith(("http://", "https://")):
+        raise ValueError(f"auth_lifecycle_probe needs full http(s) login_url: {login_url!r}")
+    _reject_option_like(login_url)
+    if urlparse(login_url).hostname != target:
+        raise ValueError(f"auth_lifecycle_probe login_url off-scope: {login_url!r}")
+    argv = [binary, "--target", target, "--login-url", login_url]
+    signup_url = str(args.get("signup_url", "")).strip()
+    if signup_url and signup_url.lower().startswith(("http://", "https://")):
+        _reject_option_like(signup_url)
+        if urlparse(signup_url).hostname == target:
+            argv += ["--signup-url", signup_url]
+    uf = str(args.get("username_field", "email")).strip()
+    _reject_option_like(uf)
+    if re.fullmatch(r"[A-Za-z0-9_.\-\[\]]{1,64}", uf):
+        argv += ["--username-field", uf]
+    pf = str(args.get("password_field", "password")).strip()
+    _reject_option_like(pf)
+    if re.fullmatch(r"[A-Za-z0-9_.\-\[\]]{1,64}", pf):
+        argv += ["--password-field", pf]
+    extras = str(args.get("extra_fields", "")).strip()
+    if extras:
+        _reject_option_like(extras)
+        argv += ["--extra-fields", extras]
+    ct = str(args.get("content_type", "json")).strip().lower()
+    if ct in ("form", "json"):
+        argv += ["--content-type", ct]
+    return argv
+
+
+def _build_webhook_probe(args: dict) -> list[str]:
+    binary = os.environ.get("VAPT_WEBHOOK_PROBE_BIN",
+                            _SHIPPED_WEBHOOK_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    argv = [binary, "--target", target]
+    base_url = str(args.get("base_url", "")).strip()
+    if base_url and base_url.lower().startswith(("http://", "https://")):
+        _reject_option_like(base_url)
+        argv += ["--base-url", base_url]
+    paths = str(args.get("paths", "")).strip()
+    if paths:
+        _reject_option_like(paths)
+        argv += ["--paths", paths]
+    return argv
+
+
+def _build_api_audit_probe(args: dict) -> list[str]:
+    binary = os.environ.get("VAPT_API_AUDIT_PROBE_BIN",
+                            _SHIPPED_API_AUDIT_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    argv = [binary, "--target", target]
+    base_url = str(args.get("base_url", "")).strip()
+    if base_url and base_url.lower().startswith(("http://", "https://")):
+        _reject_option_like(base_url)
+        argv += ["--base-url", base_url]
+    login_url = str(args.get("login_url", "")).strip()
+    if login_url and login_url.lower().startswith(("http://", "https://")):
+        _reject_option_like(login_url)
+        argv += ["--login-url", login_url]
+    paths = str(args.get("paths", "")).strip()
+    if paths:
+        _reject_option_like(paths)
+        argv += ["--paths", paths]
+    return argv
+
+
+def _build_ssrf_probe(args: dict) -> list[str]:
+    binary = os.environ.get("VAPT_SSRF_PROBE_BIN", _SHIPPED_SSRF_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    argv = [binary, "--target", target]
+    base_url = str(args.get("base_url", "")).strip()
+    if base_url and base_url.lower().startswith(("http://", "https://")):
+        _reject_option_like(base_url)
+        argv += ["--base-url", base_url]
+    cookie = str(args.get("cookie", "")).strip()
+    if cookie:
+        _reject_option_like(cookie)
+        argv += ["--cookie", cookie]
+    token = str(args.get("token", "")).strip()
+    if token:
+        _reject_option_like(token)
+        argv += ["--token", token]
+    paths = str(args.get("paths", "")).strip()
+    if paths:
+        _reject_option_like(paths)
+        argv += ["--paths", paths]
+    return argv
+
+
+def _build_access_control_probe(args: dict) -> list[str]:
+    binary = os.environ.get("VAPT_ACCESS_CONTROL_PROBE_BIN",
+                            _SHIPPED_ACCESS_CONTROL_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    argv = [binary, "--target", target]
+    base_url = str(args.get("base_url", "")).strip()
+    if base_url and base_url.lower().startswith(("http://", "https://")):
+        _reject_option_like(base_url)
+        argv += ["--base-url", base_url]
+    cookie = str(args.get("cookie", "")).strip()
+    if cookie:
+        _reject_option_like(cookie)
+        argv += ["--cookie", cookie]
+    token = str(args.get("token", "")).strip()
+    if token:
+        _reject_option_like(token)
+        argv += ["--token", token]
+    login_url = str(args.get("login_url", "")).strip()
+    if login_url and login_url.lower().startswith(("http://", "https://")):
+        _reject_option_like(login_url)
+        argv += ["--login-url", login_url]
+    signup_url = str(args.get("signup_url", "")).strip()
+    if signup_url and signup_url.lower().startswith(("http://", "https://")):
+        _reject_option_like(signup_url)
+        argv += ["--signup-url", signup_url]
     return argv
 
 
@@ -1165,7 +1309,11 @@ def _build_csrf_probe(args: dict) -> list[str]:
             break
     if not kept:
         raise ValueError("csrf_probe: no in-scope urls to test")
-    return [binary, "--target", target, "--urls", ",".join(kept)]
+    cmd = [binary, "--target", target, "--urls", ",".join(kept)]
+    ct = str(args.get("content_type", "")).strip().lower()
+    if ct == "json":
+        cmd += ["--content-type", "json"]
+    return cmd
 
 
 def _build_pii_probe(args: dict) -> list[str]:
@@ -1296,6 +1444,9 @@ def _build_stored_xss_probe(args: dict) -> list[str]:
         ):
             raise ValueError(f"invalid stored_xss_probe data: {data!r}")
         argv += ["--data", data]
+    ct = str(args.get("content_type", "")).strip().lower()
+    if ct == "json":
+        argv += ["--content-type", "json"]
     return argv
 
 
@@ -1364,6 +1515,9 @@ def _build_weak_cred_probe(args: dict) -> list[str]:
             if any(ch in _v for ch in ("\r", "\n", "\x00", "&", ",")):
                 raise ValueError(f"invalid weak_cred_probe extras value: {_v!r}")
     argv += ["--extra-fields", extras]
+    ct = str(args.get("content_type", "")).strip().lower()
+    if ct == "json":
+        argv += ["--content-type", "json"]
     return argv
 
 
@@ -2088,6 +2242,97 @@ REGISTRY.register(
 )
 REGISTRY.register(
     ToolSpec(
+        id="auth_lifecycle_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.ATTACK],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_auth_lifecycle_probe,
+        timeout_s=200,
+        description="Auth lifecycle probe — tests the FULL auth lifecycle beyond "
+                    "login: logout endpoint existence + token invalidation, rate "
+                    "limiting on login (25 rapid-fire attempts, checks for 429), "
+                    "email enumeration via signup (different error for existing vs "
+                    "new email), password change/reset endpoint existence, JWT "
+                    "analysis (algorithm, long expiry, localStorage vs cookie), "
+                    "and weak password policy at signup. Covers the gaps that "
+                    "session_probe and weak_cred_probe do NOT touch.",
+    )
+)
+REGISTRY.register(
+    ToolSpec(
+        id="webhook_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.ATTACK],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_webhook_probe,
+        timeout_s=100,
+        description="Webhook security probe — discovers webhook endpoints "
+                    "(/webhooks/*, /hooks/*, /callbacks/*) and tests for missing "
+                    "signature verification (sends unsigned payloads, checks if "
+                    "accepted or error reveals config state). Catches webhook "
+                    "forgery and information disclosure from misconfigured "
+                    "webhook integrations (WhatsApp, Stripe, Slack, etc.).",
+    )
+)
+REGISTRY.register(
+    ToolSpec(
+        id="api_audit_probe",
+        version="1.0",
+        policy_class=PolicyClass.P1_LOW_IMPACT,
+        allowed_agents=[AgentRole.SCAN, AgentRole.ATTACK, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_api_audit_probe,
+        timeout_s=140,
+        description="API surface audit — compares security headers between SPA "
+                    "shell and API endpoints (CDN header stripping), fingerprints "
+                    "backend framework from error responses, checks developer/admin "
+                    "endpoint gating, probes API key management (expiration, env "
+                    "prefix disclosure), discovers business-logic data exposure "
+                    "(subscription/billing/team endpoints), and detects validation "
+                    "error enum disclosure. Covers header inconsistency, framework "
+                    "disclosure, and business-logic findings that nuclei and "
+                    "single-endpoint CSP checks miss.",
+    )
+)
+REGISTRY.register(
+    ToolSpec(
+        id="ssrf_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.ATTACK],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_ssrf_probe,
+        timeout_s=120,
+        description="SSRF probe — discovers URL input points (AI knowledge base "
+                    "URL import, webhook URL config, file import endpoints) and tests "
+                    "for server-side request forgery. Submits httpbin.org/get as a "
+                    "canary to detect the server fetching arbitrary URLs and to "
+                    "reveal the server's origin IP. Also tests for cloud metadata "
+                    "access (169.254.169.254). Catches SSRF, origin IP disclosure "
+                    "via fetch features, and WAF bypass via leaked server IP.",
+    )
+)
+REGISTRY.register(
+    ToolSpec(
+        id="access_control_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.ATTACK],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_access_control_probe,
+        timeout_s=120,
+        description="Access control probe — tests authorization boundaries: "
+                    "unauthenticated access to protected endpoints, admin endpoint "
+                    "access as a regular user, team/settings data exposure "
+                    "(member emails, roles, plan details), role enumeration via "
+                    "invite endpoints, and privilege escalation (member→admin). "
+                    "Covers access control gaps that IDOR and CSRF probes miss.",
+    )
+)
+REGISTRY.register(
+    ToolSpec(
         id="xxe_probe",
         version="1.0",
         # P2 — the probe sends XML payloads attempting file disclosure
@@ -2438,5 +2683,289 @@ REGISTRY.register(
         description="Server-side JavaScript injection probe — detects eval()/Function() injection "
                     "by sending arithmetic and string-concat payloads into form fields and checking "
                     "whether the server evaluates them.",
+    )
+)
+
+# ---------------------------------------------------------------------------
+# Phase 2 ARTEX integration: vapt_http_probe, vapt_page_fetch, vapt_knowledge_lookup
+# ---------------------------------------------------------------------------
+
+# Allowed HTTP methods for vapt_http_probe. GET/HEAD/OPTIONS/POST are P1;
+# PUT/DELETE/PATCH escalate to P2 at dispatch time (via policy class override).
+_HTTP_PROBE_METHODS = {"GET", "HEAD", "OPTIONS", "POST", "PUT", "DELETE", "PATCH"}
+
+
+def _build_http_probe(args: dict) -> list[str]:
+    """Enhanced HTTP probe — LLM-crafted requests with custom method/headers/body.
+
+    Stricter than raw curl but more flexible than vapt_http_fetch: supports all
+    standard HTTP methods (PUT/DELETE/PATCH escalate to P2), custom headers from
+    the whitelist, request bodies, and follow-redirects.  Scope-locked, shell=False.
+
+    Key safety constraints:
+      - URL must be in-scope (same _valid_host check as all tools)
+      - No shell metacharacters, no pipe to interpreters
+      - Whitelisted headers only (same _HTTP_FETCH_HEADER_RE)
+      - 30s wall-clock timeout, 2MB body cap
+      - Session cookie injected automatically
+    """
+    binary = os.environ.get("VAPT_CURL_BIN", "curl")
+    target = _valid_host(str(args["target"]))
+    url = str(args.get("url", "")).strip()
+    if not url.lower().startswith(("http://", "https://")):
+        raise ValueError(f"vapt_http_probe needs a full http(s) url: {url!r}")
+    _reject_option_like(url)
+    parsed = urlparse(url)
+    if parsed.hostname != target:
+        raise ValueError(f"vapt_http_probe url off-scope: {url!r}")
+
+    method = str(args.get("method", "GET")).strip().upper()
+    if method not in _HTTP_PROBE_METHODS:
+        raise ValueError(f"vapt_http_probe invalid method: {method!r}")
+
+    argv = [
+        binary, "-sS", "--max-time", "30", "--max-filesize", "2097152",
+        "--no-progress-meter",
+        "-A", "vapt-http-probe/1.0",
+        "-X", method,
+        # Include response headers in output for LLM analysis
+        "-i",
+        "-w", "\\n--- http_code:%{http_code} content_type:%{content_type} "
+              "size:%{size_download}\\n",
+    ]
+
+    if args.get("follow_redirects"):
+        argv += ["-L", "--max-redirs", "5"]
+
+    data = str(args.get("body", args.get("data", ""))).strip()
+    if data:
+        _reject_option_like(data)
+        if len(data) > 10000:
+            raise ValueError("vapt_http_probe body too large (max 10KB)")
+        argv += ["--data-raw", data]
+
+    raw_headers = args.get("headers") or []
+    if not isinstance(raw_headers, list):
+        raise ValueError("vapt_http_probe headers must be a list of strings")
+    for h in raw_headers:
+        if not isinstance(h, str):
+            raise ValueError("vapt_http_probe header entries must be strings")
+        _reject_option_like(h)
+        if ":" not in h:
+            raise ValueError(f"vapt_http_probe header missing ':': {h!r}")
+        name, _, value = h.partition(":")
+        name = name.strip()
+        value = value.strip()
+        if not _HTTP_FETCH_HEADER_RE.fullmatch(name):
+            raise ValueError(f"vapt_http_probe header name not allowed: {name!r}")
+        if any(ch in value for ch in ("\r", "\n", "\x00")):
+            raise ValueError(f"vapt_http_probe header value has CR/LF/NUL: {name!r}")
+        if len(value) > 1024:
+            raise ValueError(f"vapt_http_probe header value too long: {name!r}")
+        argv += ["-H", f"{name}: {value}"]
+
+    _c = _web_login_cookie()
+    if _c:
+        argv += ["-H", f"Cookie: {_c}"]
+
+    argv.append(url)
+    return argv
+
+
+def _build_page_fetch(args: dict) -> list[str]:
+    """Simple GET-only page fetch — returns rendered HTML for LLM analysis.
+
+    P0 passive: no payloads, no mutations. The LLM can read a page's content
+    to understand its structure, extract endpoints, discover forms, etc.
+    """
+    binary = os.environ.get("VAPT_CURL_BIN", "curl")
+    target = _valid_host(str(args["target"]))
+    url = str(args.get("url", "")).strip()
+    if not url:
+        scheme = "https" if str(args.get("scheme", "")).lower() == "https" else "https"
+        url = f"{scheme}://{target}"
+    if not url.lower().startswith(("http://", "https://")):
+        raise ValueError(f"vapt_page_fetch needs a full http(s) url: {url!r}")
+    _reject_option_like(url)
+    parsed = urlparse(url)
+    if parsed.hostname != target:
+        raise ValueError(f"vapt_page_fetch url off-scope: {url!r}")
+
+    argv = [
+        binary, "-sS", "--max-time", "15", "--max-filesize", "1048576",
+        "--no-progress-meter",
+        "-A", "vapt-page-fetch/1.0",
+        "-L", "--max-redirs", "3",
+        "-w", "\\n--- http_code:%{http_code} content_type:%{content_type} "
+              "size:%{size_download}\\n",
+    ]
+
+    _c = _web_login_cookie()
+    if _c:
+        argv += ["-H", f"Cookie: {_c}"]
+
+    argv.append(url)
+    return argv
+
+
+def _build_knowledge_lookup(args: dict) -> list[str]:
+    """Local knowledge lookup — queries embedded MITRE ATT&CK, OWASP WSTG,
+    and CWE data. P0 passive, no network access. Returns structured JSON.
+
+    args:
+      query — free-text search (e.g. "SQL injection", "CWE-89", "T1190")
+      source — optional filter: "mitre", "owasp", "cwe" (default: all)
+    """
+    shipped = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))))),
+        "workers", "bin", "vapt-knowledge-lookup",
+    )
+    binary = shipped if os.path.isfile(shipped) else "vapt-knowledge-lookup"
+    query = str(args.get("query", "")).strip()
+    if not query:
+        raise ValueError("vapt_knowledge_lookup requires a query")
+    if len(query) > 500:
+        raise ValueError("vapt_knowledge_lookup query too long (max 500 chars)")
+    _reject_option_like(query)
+
+    argv = [binary, "--query", query]
+    source = str(args.get("source", "")).strip().lower()
+    if source in ("mitre", "owasp", "cwe"):
+        argv += ["--source", source]
+    return argv
+
+
+def _build_python_probe(args: dict) -> list[str]:
+    """Sandboxed Python execution — LLM-authored snippet for security computations.
+
+    P1 low-impact: no network, no filesystem, restricted imports, 30s timeout,
+    256MB memory cap. For JWT decode, hash cracking, payload generation, etc.
+
+    args:
+      code — Python code string to execute (max 10KB)
+    """
+    shipped = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))))),
+        "workers", "bin", "vapt-python-probe",
+    )
+    binary = shipped if os.path.isfile(shipped) else "vapt-python-probe"
+    code = str(args.get("code", "")).strip()
+    if not code:
+        raise ValueError("vapt_python_probe requires a code snippet")
+    if len(code) > 10_000:
+        raise ValueError("vapt_python_probe code too large (max 10KB)")
+    return [binary, "--code", code]
+
+
+def _build_browser_fetch(args: dict) -> list[str]:
+    """Headless browser fetch — Playwright for JS-rendered content.
+
+    P1 low-impact: read-only GET of an in-scope URL using a headless Chromium
+    browser. Returns the fully rendered DOM (after JS execution) for analysis
+    of SPAs and JS-heavy targets that curl-based fetches miss.
+
+    args:
+      url      — full http(s) URL (must be in-scope)
+      wait_ms  — optional ms to wait after load for JS to settle (default 2000, max 10000)
+    """
+    shipped = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))))),
+        "workers", "bin", "vapt-browser-fetch",
+    )
+    binary = shipped if os.path.isfile(shipped) else "vapt-browser-fetch"
+    target = _valid_host(str(args["target"]))
+    url = str(args.get("url", "")).strip()
+    if not url:
+        url = f"https://{target}"
+    if not url.lower().startswith(("http://", "https://")):
+        raise ValueError(f"vapt_browser_fetch needs a full http(s) url: {url!r}")
+    _reject_option_like(url)
+    parsed = urlparse(url)
+    if parsed.hostname != target:
+        raise ValueError(f"vapt_browser_fetch url off-scope: {url!r}")
+
+    argv = [binary, "--url", url]
+
+    wait_ms = int(args.get("wait_ms", 2000))
+    wait_ms = max(0, min(wait_ms, 10_000))
+    argv += ["--wait-ms", str(wait_ms)]
+
+    return argv
+
+
+REGISTRY.register(
+    ToolSpec(
+        id="vapt_python_probe",
+        version="1.0",
+        policy_class=PolicyClass.P1_LOW_IMPACT,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE, AgentRole.ATTACK,
+                        AgentRole.ANALYSIS],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_python_probe,
+        timeout_s=45,
+        target_kind="local",
+        description="Sandboxed Python execution — runs a small LLM-authored snippet for "
+                    "security computations (JWT decode, hash cracking, payload gen, encoding). "
+                    "Restricted imports, no filesystem, no network, 30s timeout, 256MB memory.",
+    )
+)
+REGISTRY.register(
+    ToolSpec(
+        id="vapt_browser_fetch",
+        version="1.0",
+        policy_class=PolicyClass.P1_LOW_IMPACT,
+        allowed_agents=[AgentRole.RECON, AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_browser_fetch,
+        timeout_s=30,
+        description="Headless browser fetch — Playwright Chromium renders JS-heavy pages "
+                    "and returns the full DOM. For SPAs and targets where curl misses content.",
+    )
+)
+REGISTRY.register(
+    ToolSpec(
+        id="vapt_http_probe",
+        version="1.0",
+        policy_class=PolicyClass.P1_LOW_IMPACT,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE, AgentRole.ATTACK],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_http_probe,
+        timeout_s=45,
+        description="Enhanced HTTP probe — LLM-crafted requests with custom method, "
+                    "headers, and body. Scope-locked, whitelisted headers, 30s timeout. "
+                    "GET/HEAD/OPTIONS/POST are P1; PUT/DELETE/PATCH escalate to P2.",
+    )
+)
+REGISTRY.register(
+    ToolSpec(
+        id="vapt_page_fetch",
+        version="1.0",
+        policy_class=PolicyClass.P0_PASSIVE,
+        allowed_agents=[AgentRole.RECON, AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_page_fetch,
+        timeout_s=20,
+        description="Passive page fetch — simple GET returning the full page HTML "
+                    "for LLM analysis. Follows redirects (max 3). No payloads.",
+    )
+)
+REGISTRY.register(
+    ToolSpec(
+        id="vapt_knowledge_lookup",
+        version="1.0",
+        policy_class=PolicyClass.P0_PASSIVE,
+        allowed_agents=[
+            AgentRole.RECON, AgentRole.SCAN, AgentRole.VALIDATE,
+            AgentRole.ATTACK, AgentRole.ANALYSIS,
+        ],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_knowledge_lookup,
+        timeout_s=10,
+        target_kind="local",
+        description="Local knowledge lookup — queries embedded MITRE ATT&CK, OWASP WSTG, "
+                    "and CWE data for technique IDs, weakness descriptions, and test guidance.",
     )
 )

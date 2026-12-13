@@ -1,5 +1,6 @@
-"""Stale-executing watchdog — cleans orphaned ``tool_actions`` rows on worker boot.
+"""Watchdog — cleans orphaned ``tool_actions`` and recovers stuck runs on worker boot.
 
+**Tool-action sweep** (original)
 A tool action goes `proposed → executing → executed`. The broker's subprocess
 timeout + outer exception handlers normally guarantee the `executed` row lands,
 but a few failure modes leave an executing row stranded forever:
@@ -20,6 +21,19 @@ them ``failed``, and writes a synthetic ``action.executed`` ledger event so
 the UI/report pipeline sees them as "ran but did not complete" instead of
 pretending they are still live.
 
+**Run-level recovery** (added)
+When the worker restarts while a run is mid-graph, the Celery task driving it
+is lost. ``task_acks_late=True`` should redeliver, but a full dev-stack restart
+(or Redis flush) loses the unacked message. The run stays in ``running``
+forever because ``start_run``'s idempotency guard skips ``running`` runs and
+the resume API only accepts ``paused`` / ``awaiting_approval``.
+
+On ``worker_ready`` we now also find runs stuck in ``running`` whose last event
+is older than :data:`_STALE_RUN_MINUTES`, write a ``run.recovered`` event, and
+enqueue a ``run.resume`` via the Outbox so the outbox relay dispatches them.
+``resume_run`` already handles the ``running`` state correctly (it only checks
+for terminal statuses) and continues from the LangGraph checkpoint.
+
 Fail-safe by construction:
   * Runs AFTER the worker is `worker_ready` (not during module import), so a
     broken watchdog can never prevent the worker from booting.
@@ -37,7 +51,7 @@ import os
 from datetime import UTC, datetime, timedelta
 
 from celery.signals import worker_ready
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 
 from vapt_persistence import ledger
 # Lazy-resolve SessionLocal via the module. `vapt_persistence.db.SessionLocal`
@@ -46,7 +60,7 @@ from vapt_persistence import ledger
 # the watchdog see a stale None binding. Looking it up through `dbmod.*` at
 # call time is the standard pattern used elsewhere in the codebase.
 import vapt_persistence.db as dbmod
-from vapt_persistence.models import ToolActionRecord
+from vapt_persistence.models import Outbox, Run, RunEvent, ToolActionRecord
 
 _log = logging.getLogger(__name__)
 
@@ -54,6 +68,12 @@ _log = logging.getLogger(__name__)
 # generous ceiling vs the longest tool timeout in the registry (wapiti 420s,
 # nmap_vuln 900s). Operators who run longer-timeout custom tools can bump this.
 _STALE_AGE_MINUTES = int(os.environ.get("VAPT_WATCHDOG_STALE_MINUTES", "15"))
+
+# Runs stuck in "running" with no events newer than this are recovered.
+# 10 minutes is well past the inter-event gap of any tool in the registry (the
+# longest single tool, nmap_vuln at 900s, still writes proposed/executing events
+# at the start). Operators can tune via VAPT_WATCHDOG_STALE_RUN_MINUTES.
+_STALE_RUN_MINUTES = int(os.environ.get("VAPT_WATCHDOG_STALE_RUN_MINUTES", "10"))
 
 # States the watchdog considers stale when old. The real state machine is
 # `proposed → authorized → executing → executed`; everything else is terminal
@@ -135,9 +155,92 @@ def cleanup_orphaned_actions() -> int:
     return swept
 
 
+def recover_orphaned_runs(stale_minutes: int | None = None) -> int:
+    """Find runs stuck in ``running`` with no recent events and re-enqueue them.
+
+    A run is considered orphaned when:
+      1. Its status is ``running`` (not terminal, not paused).
+      2. Its most recent RunEvent is older than *stale_minutes* (default
+         :data:`_STALE_RUN_MINUTES`).
+
+    Recovery writes a ``run.recovered`` ledger event and an Outbox row with
+    topic ``run.resume`` so the outbox relay dispatches ``resume_run``, which
+    picks up from the LangGraph checkpoint.
+
+    Returns the count of runs recovered."""
+    threshold = stale_minutes if stale_minutes is not None else _STALE_RUN_MINUTES
+    cutoff = datetime.now(UTC) - timedelta(minutes=threshold)
+    recovered = 0
+    try:
+        if dbmod.SessionLocal is None:
+            from vapt_persistence import init_engine as _init_engine
+            _db_url = os.environ.get("VAPT_DATABASE_URL", "")
+            if not _db_url:
+                _log.warning("watchdog: VAPT_DATABASE_URL unset — cannot recover runs")
+                return 0
+            _init_engine(_db_url)
+
+        with dbmod.SessionLocal() as s:
+            # Subquery: latest event timestamp per run
+            latest_event = (
+                select(RunEvent.run_id, func.max(RunEvent.created_at).label("last_event"))
+                .group_by(RunEvent.run_id)
+                .subquery()
+            )
+
+            stuck_runs = (
+                s.query(Run)
+                .outerjoin(latest_event, Run.id == latest_event.c.run_id)
+                .filter(
+                    Run.status == "running",
+                    or_(
+                        latest_event.c.last_event < cutoff,
+                        latest_event.c.last_event.is_(None),
+                    ),
+                )
+                .all()
+            )
+
+            for run in stuck_runs:
+                try:
+                    # Next seq for this run
+                    max_seq = s.query(func.max(RunEvent.seq)).filter(
+                        RunEvent.run_id == run.id
+                    ).scalar() or 0
+
+                    s.add(RunEvent(
+                        run_id=run.id,
+                        seq=max_seq + 1,
+                        kind="run.recovered",
+                        payload={"reason": "worker_restart_orphan",
+                                 "stale_minutes": threshold},
+                    ))
+                    s.add(Outbox(
+                        run_id=run.id,
+                        topic="run.resume",
+                        payload={"run_id": run.id, "decision": "resume"},
+                    ))
+                    s.commit()
+                    recovered += 1
+                    _log.warning(
+                        "watchdog: recovered orphaned run %s (last event older than %d min)",
+                        run.id, threshold,
+                    )
+                except Exception as e:
+                    s.rollback()
+                    _log.warning("watchdog: failed to recover run %s: %s", run.id, e)
+
+        if recovered:
+            _log.warning("watchdog: recovered %d orphaned run(s)", recovered)
+    except Exception as e:
+        _log.warning("watchdog: run recovery failed: %s", e)
+    return recovered
+
+
 @worker_ready.connect
 def _on_worker_ready(sender=None, **_kwargs) -> None:
     """Celery signal handler: runs ONCE when the worker finishes booting and is
     about to start accepting tasks. Subscribed via module import — see
     `vapt_orch.tasks` which imports this module to activate the signal."""
     cleanup_orphaned_actions()
+    recover_orphaned_runs()

@@ -22,6 +22,7 @@ from vapt_persistence import ledger
 from vapt_persistence.models import Approval, Finding, FindingObservation
 from vapt_tools import action_digest, idempotency_key
 
+from .exploration import record_fact_from_scan_step
 from .normalize import Observation, normalize
 from .runscope import RunScope
 
@@ -538,6 +539,10 @@ def arjun_params_for_url(db: Session, run_id: str, url: str) -> list[str]:
 # the authenticated scan can find WHERE to log in without the operator typing a URL. Matched
 # against the end of a discovered URL's path, so "/login" won't match "/mylogin".
 _LOGIN_URL_HINTS = (
+    "/api/auth/login", "/api/auth/signin", "/api/auth/session",
+    "/api/login", "/api/v1/auth/login", "/api/v1/auth/session",
+    "/api/v1/login", "/api/v1/sessions", "/api/v2/auth/login",
+    "/api/v2/auth/session", "/api/sessions",
     "/auth/login", "/account/login", "/accounts/login", "/users/sign_in", "/user/login",
     "/admin/login", "/login", "/signin", "/sign-in", "/session/new", "/auth",
 )
@@ -559,7 +564,10 @@ def detect_login_url(db: Session, scope: RunScope, *, base_url: str) -> str | No
     base = base_url.rstrip("/") + "/"
     _parsed_base = urlparse(base_url)
     base_host = _parsed_base.hostname
-    base_port = _parsed_base.port or (443 if _parsed_base.scheme == "https" else 80)
+    try:
+        base_port = _parsed_base.port or (443 if _parsed_base.scheme == "https" else 80)
+    except ValueError:
+        base_port = 443 if _parsed_base.scheme == "https" else 80
     cands: list[str] = []
     seen: set[str] = set()
     for fid in db.execute(select(Finding.id).where(Finding.run_id == scope.run_id)).scalars().all():
@@ -576,7 +584,10 @@ def detect_login_url(db: Session, scope: RunScope, *, base_url: str) -> str | No
                 url = u if u.lower().startswith(("http://", "https://")) \
                     else urljoin(base, u.lstrip("/"))
                 pu = urlparse(url)
-                cand_port = pu.port or (443 if pu.scheme == "https" else 80)
+                try:
+                    cand_port = pu.port or (443 if pu.scheme == "https" else 80)
+                except ValueError:
+                    continue
                 if pu.hostname != base_host or cand_port != base_port or url in seen:
                     continue
                 seen.add(url)
@@ -1370,6 +1381,160 @@ def origin_ip_discovery(
 
 
 # --------------------------------------------------------------------------- #
+# WAF evasion retry — when WAF is detected, generate smart payload variants
+# that exploit WAF/backend interpretation gaps, then dispatch via vapt_http_probe.
+# --------------------------------------------------------------------------- #
+# Tools whose payloads are most likely to be signature-blocked by a WAF.
+_WAF_EVASION_CANDIDATES = frozenset({
+    "nuclei_safe", "nuclei_intrusive", "nuclei_dast",
+    "web_param_probe", "dalfox", "xxe_probe",
+    "ssti_detect", "sqli_detect",
+})
+
+
+def _blocked_scan_tools(db: Session, run_id: str) -> list[dict]:
+    """Find WAF-candidate tools that need evasion bypass attempts.
+
+    Returns tools that either:
+    1. Executed with 0 findings — likely blocked by WAF signatures.
+    2. Were never executed in the scan phase — the WAF-aware planner
+       skipped them, so their vulnerability classes are entirely untested
+       and need proactive evasion probes.
+    """
+    from .exploration import list_facts
+
+    blocked: list[dict] = []
+    seen: set[str] = set()
+    for fact in list_facts(db, run_id, phase="scan", limit=200):
+        tool = fact.source_tool or ""
+        if tool not in _WAF_EVASION_CANDIDATES:
+            continue
+        seen.add(tool)
+        if "executed, no findings" in (fact.summary or ""):
+            target = ""
+            if " against " in (fact.summary or ""):
+                target = fact.summary.split(" against ")[1].split(":")[0].strip()
+            blocked.append({"tool_id": tool, "target": target})
+
+    # Proactive path: tools the planner skipped entirely behind WAF.
+    # Their vulnerability classes (XSS, SQLi, SSTI, XXE) are untested.
+    # Generate evasion bypass payloads for them via vapt_http_probe.
+    for tool in sorted(_WAF_EVASION_CANDIDATES - seen):
+        if _sample_payload_for(tool):
+            blocked.append({"tool_id": tool, "target": ""})
+
+    return blocked
+
+
+def waf_evasion_retry(
+    db: Session,
+    scope: RunScope,
+    harness: GovernedHarness,
+    gateway,
+    *,
+    max_variants_per_tool: int = 4,
+    max_tools: int = 5,
+) -> dict:
+    """Generate and dispatch WAF evasion variants.
+
+    Called after the main scan completes when a WAF is detected. For each
+    WAF-candidate tool that was either blocked (executed with 0 findings)
+    or skipped by the planner, generates evasion variants (deterministic +
+    LLM-crafted) and dispatches them via vapt_http_probe.
+
+    Returns a dict with keys: candidate_ids, tools_attempted, variants_dispatched,
+    variants_executed, errors.
+    """
+    result = {
+        "candidate_ids": [],
+        "tools_attempted": 0,
+        "variants_dispatched": 0,
+        "variants_executed": 0,
+        "errors": [],
+    }
+
+    if not _waf_detected(db, scope.run_id):
+        return result
+
+    blocked = _blocked_scan_tools(db, scope.run_id)
+    if not blocked:
+        return result
+
+    info = waf_info(db, scope.run_id)
+    waf_vendor = info.get("waf_vendor", "unknown")
+
+    from .waf_evasion import generate_evasion_variants, evasion_variant_to_http_probe_args
+
+    for entry in blocked[:max_tools]:
+        tool_id = entry["tool_id"]
+        target = entry.get("target") or scope.target
+
+        sample_payload = _sample_payload_for(tool_id)
+        if not sample_payload:
+            continue
+
+        base_url = f"https://{target}"
+        try:
+            plan = generate_evasion_variants(
+                gateway,
+                target=target,
+                url=base_url,
+                original_payload=sample_payload,
+                tool_id=tool_id,
+                waf_vendor=waf_vendor,
+            )
+        except Exception as e:
+            result["errors"].append(f"generate({tool_id}): {type(e).__name__}: {e}")
+            continue
+
+        dispatched = 0
+        for variant in plan.variants[:max_variants_per_tool]:
+            try:
+                probe_args = evasion_variant_to_http_probe_args(
+                    variant, target=target)
+                task_id = f"waf-evasion-{tool_id}-{dispatched}"
+
+                if already_executed(db, scope, task_id=task_id,
+                                    tool_id="vapt_http_probe", args=probe_args):
+                    continue
+
+                step = scan_action(
+                    db, scope, harness,
+                    tool_id="vapt_http_probe",
+                    args=probe_args,
+                    task_id=task_id,
+                )
+                result["variants_dispatched"] += 1
+                if step.outcome.executed:
+                    result["candidate_ids"].extend(step.candidate_ids)
+                    result["variants_executed"] += 1
+                dispatched += 1
+            except Exception as e:
+                result["errors"].append(
+                    f"dispatch({tool_id}/{variant.technique}): {type(e).__name__}: {e}")
+                continue
+
+        result["tools_attempted"] += 1
+
+    return result
+
+
+def _sample_payload_for(tool_id: str) -> str:
+    """Return a representative payload for the tool that WAFs typically block."""
+    payloads = {
+        "nuclei_safe": "{{BaseURL}}/..;/admin",
+        "nuclei_intrusive": "' OR 1=1-- -",
+        "nuclei_dast": "<script>alert(1)</script>",
+        "web_param_probe": "1' OR '1'='1",
+        "dalfox": "\"><script>alert(1)</script>",
+        "xxe_probe": '<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><foo>&xxe;</foo>',
+        "ssti_detect": "{{7*7}}",
+        "sqli_detect": "1 UNION SELECT NULL,NULL--",
+    }
+    return payloads.get(tool_id, "")
+
+
+# --------------------------------------------------------------------------- #
 # Scan (one action) — the unit both callers share. The caller decides what to do
 # when the outcome asks for approval (sequential: record+skip; graph: interrupt).
 # --------------------------------------------------------------------------- #
@@ -1408,6 +1573,16 @@ def scan_action(
     step = ScanStep(tool_id=tool_id, task_id=task_id, outcome=outcome)
     if outcome.executed:
         step.candidate_ids = _candidates_from(db, scope.run_id, tool_id, outcome)
+    record_fact_from_scan_step(
+        db,
+        run_id=scope.run_id,
+        phase="scan",
+        tool_id=tool_id,
+        args=args,
+        executed=outcome.executed,
+        outcome_reason=outcome.reason or "",
+        candidate_count=len(step.candidate_ids),
+    )
     return step
 
 
@@ -1433,6 +1608,16 @@ def execute_scan_after_approval(
     step = ScanStep(tool_id=tool_id, task_id=task_id, outcome=outcome)
     if outcome.executed:
         step.candidate_ids = _candidates_from(db, scope.run_id, tool_id, outcome)
+    record_fact_from_scan_step(
+        db,
+        run_id=scope.run_id,
+        phase="scan",
+        tool_id=tool_id,
+        args=args,
+        executed=outcome.executed,
+        outcome_reason=outcome.reason or "",
+        candidate_count=len(step.candidate_ids),
+    )
     return step
 
 
@@ -1475,6 +1660,16 @@ def analysis_action(
     step = ScanStep(tool_id=tool_id, task_id=task_id, outcome=outcome)
     if outcome.executed:
         step.candidate_ids = _candidates_from(db, scope.run_id, tool_id, outcome)
+    record_fact_from_scan_step(
+        db,
+        run_id=scope.run_id,
+        phase="analysis",
+        tool_id=tool_id,
+        args=args,
+        executed=outcome.executed,
+        outcome_reason=outcome.reason or "",
+        candidate_count=len(step.candidate_ids),
+    )
     return step
 
 
@@ -2053,6 +2248,8 @@ _PROOF_SOURCE_TOOLS = {"sstimap", "web_param_probe", "dalfox", "idor_probe",
                        "xxe_probe",
                        "nosqli_probe", "session_probe", "csrf_probe", "pii_probe",
                        "auth_bypass_probe",
+                       "auth_lifecycle_probe", "webhook_probe", "api_audit_probe",
+                       "ssrf_probe", "access_control_probe",
                        "recon_agent.body_scanner"}
 
 # ---------------------------------------------------------------------------
@@ -2112,13 +2309,18 @@ def validate_scanner_candidate(
     tool = _scanner_finding_source(db, finding_id)
     if not tool:
         return False
+    if tool == "nikto" and _waf_detected(db, scope.run_id):
+        return False
     url = _scanner_finding_url(db, finding_id)
     port = _finding_port(db, finding_id)
     if not port and url:
         from urllib.parse import urlparse as _up
         _pp = _up(url)
-        if _pp.port:
-            port = str(_pp.port)
+        try:
+            if _pp.port:
+                port = str(_pp.port)
+        except ValueError:
+            pass
     # The normalizer outputs bare "nuclei" for all nuclei variants, but only
     # specific variants (nuclei_safe, etc.) are registered tools. For findings
     # whose title contains a CVE ID, use nuclei_cve for a fast targeted check;

@@ -81,17 +81,29 @@ def create_run(
         ).scalar_one_or_none()
         if sv and sv.scope:
             wc = sv.scope.get("web_credentials") or {}
+            # Support both legacy {admin, users} and new {accounts} layouts.
+            accounts = wc.get("accounts") or []
             admin = wc.get("admin") or {}
-            if admin.get("username") and admin.get("password"):
+            if accounts:
+                if accounts[0].get("username") and accounts[0].get("password"):
+                    web_username = accounts[0]["username"]
+                    web_password = accounts[0]["password"]
+                if len(accounts) >= 2 and accounts[1].get("username"):
+                    web_username_b = accounts[1]["username"]
+                    web_password_b = accounts[1].get("password", "")
+                if len(accounts) >= 3 and accounts[2].get("username"):
+                    web_username_c = accounts[2]["username"]
+                    web_password_c = accounts[2].get("password", "")
+            elif admin.get("username") and admin.get("password"):
                 web_username = admin["username"]
                 web_password = admin["password"]
-            users = wc.get("users") or []
-            if len(users) >= 1 and users[0].get("username"):
-                web_username_b = users[0]["username"]
-                web_password_b = users[0].get("password", "")
-            if len(users) >= 2 and users[1].get("username"):
-                web_username_c = users[1]["username"]
-                web_password_c = users[1].get("password", "")
+                users = wc.get("users") or []
+                if len(users) >= 1 and users[0].get("username"):
+                    web_username_b = users[0]["username"]
+                    web_password_b = users[0].get("password", "")
+                if len(users) >= 2 and users[1].get("username"):
+                    web_username_c = users[1]["username"]
+                    web_password_c = users[1].get("password", "")
 
     if not is_black_box and web_username and web_password:
         try:
@@ -499,8 +511,9 @@ def resume_run(
     """Resume a paused run. Sets it back to queued and writes a run.resume
     message to the outbox so the orchestrator picks it up."""
     run = _owned_run(db, user, run_id, Role.ANALYST, Role.LEAD)
-    if run.status != RunStatus.PAUSED.value:
-        raise HTTPException(status.HTTP_409_CONFLICT, "run is not paused")
+    _RESUMABLE = (RunStatus.PAUSED.value, RunStatus.AWAITING_APPROVAL.value, RunStatus.RUNNING.value)
+    if run.status not in _RESUMABLE:
+        raise HTTPException(status.HTTP_409_CONFLICT, "run is not paused, awaiting approval, or stuck running")
     run.status = RunStatus.QUEUED.value
     db.add(Outbox(run_id=run.id, topic="run.resume",
                   payload={"run_id": run.id, "decision": "resume"}))

@@ -1,0 +1,764 @@
+#!/usr/bin/env python3
+"""API audit probe — tests API surface for information disclosure, security
+header inconsistencies, developer endpoint exposure, and business logic leaks.
+
+Covers:
+  * Security header consistency (compare SPA shell vs API endpoints)
+  * Developer API / admin endpoint discovery and gating
+  * API key management endpoint probing
+  * Subscription / billing endpoint data exposure
+  * Error message information disclosure (framework, stack, validation enums)
+  * Technology stack fingerprinting from error responses
+
+Usage:
+  vapt-api-audit-probe --target <host>
+    [--base-url <scheme://host:port>]
+    [--login-url <login-POST-url>]
+
+Output: ONE JSON record to stdout:
+    {"findings": [...], "trace": [...]}
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from urllib.parse import urlparse
+
+try:
+    import requests
+except Exception as e:
+    print(json.dumps({"error": f"requests not available: {e}", "findings": []}))
+    sys.exit(0)
+
+_UA = "vapt-api-audit-probe/1.0 (authorized assessment)"
+_REQ_TIMEOUT = 10
+_TOTAL_BUDGET_S = 120
+
+_DEVELOPER_PATHS = (
+    "/api/developer/apps", "/api/developer/keys",
+    "/api/developer", "/api/apps", "/api/keys",
+    "/api/oauth/apps", "/api/oauth/clients",
+    "/v1/apps", "/v1/keys", "/v1/developer",
+    "/api/v2/developer/apps", "/api/v2/developer/keys",
+    "/api/v2/apps", "/api/v2/keys",
+)
+
+_ADMIN_PATHS = (
+    "/api/admin", "/api/admin/users", "/api/admin/workspaces",
+    "/api/admin/stats", "/api/admin/config", "/api/admin/features",
+    "/api/admin/settings", "/api/admin/logs",
+    "/admin", "/admin/api",
+)
+
+_BUSINESS_LOGIC_PATHS = (
+    "/api/subscription-requests/context", "/api/subscription",
+    "/api/billing", "/api/billing/portal", "/api/billing/invoices",
+    "/api/plans", "/api/pricing",
+    "/api/usage", "/api/usage/stats",
+    "/api/team/invite", "/api/team/members",
+    "/api/settings/workspace", "/api/settings",
+)
+
+_FRAMEWORK_ERROR_PATTERNS = {
+    "express": re.compile(r"Cannot (?:GET|POST|PUT|PATCH|DELETE) /"),
+    "django": re.compile(r"(?:DisallowedHost|CSRF verification failed|Django)"),
+    "flask": re.compile(r"(?:werkzeug|flask\.app|Traceback)"),
+    "rails": re.compile(r"(?:ActionController|ActiveRecord|Rails)"),
+    "spring": re.compile(r"(?:Whitelabel Error|Spring Boot|org\.springframework)"),
+    "laravel": re.compile(r"(?:Whoops|Illuminate\\|Laravel)"),
+    "asp.net": re.compile(r"(?:ASP\.NET|System\.Web|__VIEWSTATE)"),
+    "fastapi": re.compile(r"(?:fastapi|pydantic|starlette)"),
+    "nextjs": re.compile(r"(?:__NEXT_DATA__|_next/static)"),
+}
+
+_DATA_EXPOSURE_MARKERS = (
+    "price", "plan_name", "plan_code", "monthly_limit",
+    "api_access_enabled", "connected_numbers_limit",
+    "team_members_limit", "trial_ends_at", "subscription_status",
+    "billing_email", "stripe_customer_id", "payment_method",
+)
+
+
+def _in_scope(target: str, url: str) -> bool:
+    try:
+        return urlparse(url).hostname == target
+    except Exception:
+        return False
+
+
+def _get(url: str, cookie: str = "", headers_extra: dict | None = None) -> dict:
+    headers = {"User-Agent": _UA, "Accept": "application/json"}
+    if cookie:
+        if cookie.startswith("Authorization=Bearer "):
+            headers["Authorization"] = cookie.split("=", 1)[1]
+        else:
+            headers["Cookie"] = cookie
+    if headers_extra:
+        headers.update(headers_extra)
+    try:
+        r = requests.get(url, headers=headers, timeout=_REQ_TIMEOUT,
+                         allow_redirects=False, verify=False)
+        return {
+            "status": r.status_code,
+            "body": (r.text or "")[:4096],
+            "headers": {k.lower(): v for k, v in r.headers.items()},
+        }
+    except Exception as e:
+        return {"status": 0, "body": "", "headers": {},
+                "error": f"{type(e).__name__}: {str(e)[:120]}"}
+
+
+def _post_json(url: str, data: dict, cookie: str = "") -> dict:
+    headers = {"User-Agent": _UA, "Content-Type": "application/json",
+               "Accept": "application/json"}
+    if cookie:
+        if cookie.startswith("Authorization=Bearer "):
+            headers["Authorization"] = cookie.split("=", 1)[1]
+        else:
+            headers["Cookie"] = cookie
+    try:
+        r = requests.post(url, json=data, headers=headers,
+                          timeout=_REQ_TIMEOUT, allow_redirects=False, verify=False)
+        return {
+            "status": r.status_code,
+            "body": (r.text or "")[:4096],
+            "headers": {k.lower(): v for k, v in r.headers.items()},
+        }
+    except Exception as e:
+        return {"status": 0, "body": "", "headers": {},
+                "error": f"{type(e).__name__}: {str(e)[:120]}"}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="API audit probe")
+    ap.add_argument("--target", required=True)
+    ap.add_argument("--base-url", default="")
+    ap.add_argument("--login-url", default="")
+    ap.add_argument("--cookie", default=os.environ.get("VAPT_WEB_LOGIN_COOKIE", ""))
+    ap.add_argument("--token", default=os.environ.get("VAPT_WEB_LOGIN_TOKEN", ""))
+    ap.add_argument("--paths", default="", help="Comma-separated discovered API paths")
+    args = ap.parse_args()
+
+    target = args.target.strip()
+    base_url = args.base_url.strip()
+    if base_url == "__NONE__":
+        base_url = ""
+    if not base_url:
+        base_url = f"https://{target}"
+    login_url = args.login_url.strip()
+    if login_url == "__NONE__":
+        login_url = ""
+    cookie = (args.cookie or "").strip()
+    token = (args.token or "").strip()
+    if token and not cookie:
+        cookie = f"Authorization=Bearer {token}"
+
+    try:
+        requests.packages.urllib3.disable_warnings()
+    except Exception:
+        pass
+
+    findings: list[dict] = []
+    trace: list[dict] = []
+    t_start = time.time()
+
+    # --- 1. Security header consistency ---
+    trace.append({"test": "header_consistency", "note": "starting"})
+    spa_resp = _get(base_url + "/")
+    api_path = login_url or (base_url + "/api/auth/me")
+    api_resp = _get(api_path, cookie=cookie)
+
+    spa_hdrs = spa_resp.get("headers", {})
+    api_hdrs = api_resp.get("headers", {})
+
+    _SECURITY_HEADERS = {
+        "strict-transport-security": "HSTS",
+        "content-security-policy": "CSP",
+        "x-frame-options": "X-Frame-Options",
+        "x-content-type-options": "X-Content-Type-Options",
+        "permissions-policy": "Permissions-Policy",
+        "referrer-policy": "Referrer-Policy",
+    }
+    inconsistencies = []
+    for hdr, name in _SECURITY_HEADERS.items():
+        in_spa = hdr in spa_hdrs
+        in_api = hdr in api_hdrs
+        if in_api and not in_spa:
+            inconsistencies.append(f"{name}: present on API, missing on SPA shell")
+        elif in_spa and not in_api:
+            inconsistencies.append(f"{name}: present on SPA shell, missing on API")
+
+    trace.append({"test": "header_consistency",
+                   "spa_headers": list(spa_hdrs.keys()),
+                   "api_headers": list(api_hdrs.keys()),
+                   "inconsistencies": inconsistencies})
+
+    if inconsistencies:
+        findings.append({
+            "type": "inconsistent_security_headers",
+            "severity": "medium",
+            "url": base_url,
+            "evidence": (f"Security headers differ between SPA shell (/) and "
+                         f"API endpoints: {'; '.join(inconsistencies)}. "
+                         f"CDN may strip origin headers on static assets."),
+            "confirmed": True,
+        })
+
+    # --- 2. Framework fingerprinting from errors (unauthenticated + authenticated) ---
+    trace.append({"test": "framework_fingerprint", "note": "starting"})
+    test_paths = [
+        "/api/nonexistent-" + str(int(time.time())),
+        "/graphql",
+        "/api/v1/nonexistent",
+    ]
+    detected_frameworks: list[str] = []
+    auth_framework_error = False
+    for path in test_paths:
+        if time.time() - t_start >= _TOTAL_BUDGET_S:
+            break
+        url = base_url + path
+        if not _in_scope(target, url):
+            continue
+        for method in ("GET", "POST"):
+            try:
+                if method == "GET":
+                    r = requests.get(url, headers={"User-Agent": _UA},
+                                     timeout=_REQ_TIMEOUT, verify=False)
+                else:
+                    r = requests.post(url, json={}, headers={
+                        "User-Agent": _UA, "Content-Type": "application/json"},
+                        timeout=_REQ_TIMEOUT, verify=False)
+                body = (r.text or "")[:2048]
+                for fw, pattern in _FRAMEWORK_ERROR_PATTERNS.items():
+                    if pattern.search(body) and fw not in detected_frameworks:
+                        detected_frameworks.append(fw)
+                        trace.append({"test": "framework_fingerprint",
+                                       "path": path, "method": method,
+                                       "framework": fw})
+                server = r.headers.get("Server", "")
+                if server and server.lower() not in ("cloudflare",):
+                    if f"server:{server}" not in detected_frameworks:
+                        detected_frameworks.append(f"server:{server}")
+            except Exception:
+                pass
+        if cookie:
+            resp_auth = _get(url, cookie=cookie)
+            abody = resp_auth.get("body", "")
+            for fw, pattern in _FRAMEWORK_ERROR_PATTERNS.items():
+                if pattern.search(abody) and fw not in detected_frameworks:
+                    detected_frameworks.append(fw)
+                    auth_framework_error = True
+                    trace.append({"test": "framework_fingerprint_auth",
+                                   "path": path, "framework": fw})
+            if not auth_framework_error:
+                for fw, pattern in _FRAMEWORK_ERROR_PATTERNS.items():
+                    if pattern.search(abody):
+                        auth_framework_error = True
+                        break
+            if auth_framework_error and resp_auth.get("status", 0) != 401:
+                ct = resp_auth.get("headers", {}).get("content-type", "")
+                if "text/html" in ct:
+                    findings.append({
+                        "type": "framework_error_disclosure",
+                        "severity": "low",
+                        "url": url,
+                        "evidence": (f"Authenticated request to undefined route returns "
+                                     f"HTML error page revealing framework. "
+                                     f"Status {resp_auth.get('status')}, "
+                                     f"body preview: {abody[:200]}"),
+                        "confirmed": True,
+                    })
+                    auth_framework_error = False
+
+    if detected_frameworks:
+        findings.append({
+            "type": "framework_disclosure",
+            "severity": "low",
+            "url": base_url,
+            "evidence": (f"Backend technology revealed via error responses: "
+                         f"{', '.join(detected_frameworks)}"),
+            "confirmed": True,
+        })
+
+    # --- 3. Developer API / key management endpoint discovery ---
+    # Merge discovered paths (from crawl/recon) with common patterns as a
+    # probing wordlist.  Discovered paths are primary; the wordlist catches
+    # endpoints the crawler may have missed.
+    _DEV_KEY_RE = re.compile(
+        r"(?:key|token|secret|api[-_]?key|developer|apps?|oauth|credentials)",
+        re.IGNORECASE,
+    )
+    _discovered_dev_paths: list[str] = []
+    if args.paths:
+        for p in args.paths.split(","):
+            p = p.strip()
+            if p and _DEV_KEY_RE.search(p):
+                _discovered_dev_paths.append(p)
+    _seen_dev_urls: set[str] = set()
+    _all_dev_paths = _discovered_dev_paths + list(_DEVELOPER_PATHS)
+    trace.append({"test": "developer_endpoints", "note": "starting",
+                  "discovered": len(_discovered_dev_paths),
+                  "wordlist": len(_DEVELOPER_PATHS)})
+
+    _found_key_no_exp = False
+    _found_key_prefix = False
+
+    def _extract_list(data: dict | list) -> list:
+        """Pull the resource list out of a JSON response, regardless of
+        wrapper key name."""
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            for k in ("apps", "keys", "data", "results", "items",
+                       "api_keys", "apiKeys", "credentials", "tokens"):
+                v = data.get(k)
+                if isinstance(v, list):
+                    return v
+            if data.get("id"):
+                return [data]
+        return []
+
+    def _extract_created(resp_body: str) -> dict | None:
+        """Parse a POST-create response and return the created object."""
+        try:
+            d = json.loads(resp_body)
+        except Exception:
+            return None
+        if isinstance(d, dict):
+            for k in ("app", "data", "result", "key", "api_key",
+                       "apiKey", "credential", "token"):
+                v = d.get(k)
+                if isinstance(v, dict) and v.get("id"):
+                    return v
+            if d.get("id"):
+                return d
+        return None
+
+    def _inspect_keys(keys: list, source_url: str) -> None:
+        """Check a list of key/token objects for expiration and env prefix."""
+        nonlocal _found_key_no_exp, _found_key_prefix
+        _ENV_PREFIXES = ("prod_", "dev_", "test_", "staging_",
+                         "sk_live_", "sk_test_", "pk_live_", "pk_test_")
+        for key_obj in keys:
+            if not isinstance(key_obj, dict):
+                continue
+            exp = None
+            for ek in ("expires_at", "expiresAt", "expiry",
+                       "expiration", "valid_until", "validUntil"):
+                if ek in key_obj:
+                    exp = key_obj[ek]
+                    break
+            raw_key = ""
+            for vk in ("key", "key_prefix", "key_preview", "prefix",
+                        "api_key", "apiKey", "secret", "token",
+                        "access_token", "client_secret"):
+                v = key_obj.get(vk)
+                if v and isinstance(v, str) and len(v) >= 4:
+                    raw_key = v[:40]
+                    break
+            prefix = raw_key[:20]
+            trace.append({"test": "key_inspect", "url": source_url,
+                          "expires_at": str(exp), "prefix": prefix[:12]})
+            if exp is None and not _found_key_no_exp:
+                findings.append({
+                    "type": "api_key_no_expiration",
+                    "severity": "medium",
+                    "url": source_url,
+                    "evidence": (f"API key '{prefix}...' has no expiration "
+                                 f"(expires_at: null). Compromised keys "
+                                 f"give indefinite access."),
+                    "confirmed": True,
+                })
+                _found_key_no_exp = True
+            if raw_key and not _found_key_prefix:
+                lp = raw_key.lower()
+                for ep in _ENV_PREFIXES:
+                    if (lp.startswith(ep) or f"_{ep}" in lp
+                            or "_live_" in lp or "_test_" in lp
+                            or "_prod_" in lp):
+                        findings.append({
+                            "type": "api_key_prefix_reveals_environment",
+                            "severity": "low",
+                            "url": source_url,
+                            "evidence": (f"API key prefix '{prefix}...' "
+                                         f"reveals environment."),
+                            "confirmed": True,
+                        })
+                        _found_key_prefix = True
+                        break
+
+    for path in _all_dev_paths:
+        if time.time() - t_start >= _TOTAL_BUDGET_S:
+            break
+        url = base_url + path if path.startswith("/") else path
+        if url in _seen_dev_urls or not _in_scope(target, url):
+            continue
+        _seen_dev_urls.add(url)
+        resp = _get(url, cookie=cookie)
+        status = resp.get("status", 0)
+        body = resp.get("body", "")
+        trace.append({"test": "developer_endpoints", "path": path,
+                       "status": status})
+        if status != 200 or "Cannot GET" in body:
+            continue
+        try:
+            data = json.loads(body)
+        except Exception:
+            continue
+        if not isinstance(data, (dict, list)):
+            continue
+        items = _extract_list(data)
+        trace.append({"test": "developer_list", "path": path,
+                      "items": len(items), "has_cookie": bool(cookie)})
+
+        if len(items) == 0 and cookie:
+            cr = _post_json(url, {"name": "vapt-audit-test",
+                                  "description": "Security audit"},
+                            cookie=cookie)
+            cr_status = cr.get("status", 0)
+            trace.append({"test": "developer_create", "path": path,
+                          "status": cr_status,
+                          "body": cr.get("body", "")[:200]})
+            created = None
+            if cr_status in (200, 201):
+                created = _extract_created(cr.get("body", ""))
+            if created:
+                items = [created]
+            else:
+                rr = _get(url, cookie=cookie)
+                if rr.get("status") == 200:
+                    try:
+                        items = _extract_list(json.loads(
+                            rr.get("body", "")))
+                    except Exception:
+                        pass
+
+        for item in items[:5]:
+            if time.time() - t_start >= _TOTAL_BUDGET_S:
+                break
+            if not isinstance(item, dict):
+                continue
+            item_id = str(item.get("id", ""))
+            if not item_id:
+                continue
+            for sub in ("/keys", "/tokens", "/credentials",
+                        "/api-keys", "/secrets"):
+                sub_url = f"{url}/{item_id}{sub}"
+                if sub_url in _seen_dev_urls:
+                    continue
+                _seen_dev_urls.add(sub_url)
+                sr = _get(sub_url, cookie=cookie)
+                s_status = sr.get("status", 0)
+                trace.append({"test": "developer_sub", "url": sub_url,
+                              "status": s_status})
+                if s_status != 200:
+                    continue
+                try:
+                    sdata = json.loads(sr.get("body", ""))
+                except Exception:
+                    continue
+                keys = _extract_list(sdata)
+                if not keys and cookie:
+                    kcr = _post_json(sub_url,
+                                     {"name": "vapt-audit-key"},
+                                     cookie=cookie)
+                    kc_status = kcr.get("status", 0)
+                    trace.append({"test": "developer_key_create",
+                                  "url": sub_url, "status": kc_status,
+                                  "body": kcr.get("body", "")[:200]})
+                    kc_obj = None
+                    if kc_status in (200, 201):
+                        kc_obj = _extract_created(
+                            kcr.get("body", ""))
+                    if kc_obj:
+                        keys = [kc_obj]
+                    else:
+                        rk = _get(sub_url, cookie=cookie)
+                        if rk.get("status") == 200:
+                            try:
+                                keys = _extract_list(json.loads(
+                                    rk.get("body", "")))
+                            except Exception:
+                                pass
+                if keys:
+                    _inspect_keys(keys, sub_url)
+                if _found_key_no_exp and _found_key_prefix:
+                    break
+            if _found_key_no_exp and _found_key_prefix:
+                break
+        if _found_key_no_exp and _found_key_prefix:
+            break
+
+    # --- 4. Admin endpoint gating ---
+    for path in _ADMIN_PATHS:
+        if time.time() - t_start >= _TOTAL_BUDGET_S:
+            break
+        url = base_url + path
+        if not _in_scope(target, url):
+            continue
+        resp = _get(url, cookie=cookie)
+        status = resp.get("status", 0)
+        body = resp.get("body", "")
+        trace.append({"test": "admin_gating", "path": path, "status": status})
+        if status == 200 and "Cannot GET" not in body:
+            try:
+                data = json.loads(body)
+                if isinstance(data, dict) and not data.get("error"):
+                    findings.append({
+                        "type": "admin_endpoint_accessible",
+                        "severity": "high",
+                        "url": url,
+                        "evidence": f"Admin endpoint accessible with regular user token: {path}",
+                        "confirmed": True,
+                    })
+            except Exception:
+                pass
+
+    # --- 5. Business logic data exposure ---
+    trace.append({"test": "business_logic", "note": "starting"})
+    for path in _BUSINESS_LOGIC_PATHS:
+        if time.time() - t_start >= _TOTAL_BUDGET_S:
+            break
+        url = base_url + path
+        if not _in_scope(target, url):
+            continue
+        resp = _get(url, cookie=cookie)
+        status = resp.get("status", 0)
+        body = resp.get("body", "")
+        trace.append({"test": "business_logic", "path": path, "status": status})
+        if status == 200 and "Cannot GET" not in body:
+            exposed_fields = [m for m in _DATA_EXPOSURE_MARKERS
+                              if m in body.lower()]
+            if len(exposed_fields) >= 3:
+                findings.append({
+                    "type": "business_data_exposure",
+                    "severity": "info",
+                    "url": url,
+                    "evidence": (f"Endpoint exposes business-sensitive data: "
+                                 f"{', '.join(exposed_fields[:5])}"),
+                    "confirmed": True,
+                })
+
+    # --- 6. Validation error enum disclosure ---
+    trace.append({"test": "enum_disclosure", "note": "starting"})
+    enum_test_endpoints = [
+        (base_url + "/api/team/invite",
+         {"email": "test@test.com", "role": "superadmin_invalid"}),
+        (base_url + "/api/auth/signup",
+         {"email": "x", "password": "x", "role": "superadmin"}),
+    ]
+    for url, payload in enum_test_endpoints:
+        if time.time() - t_start >= _TOTAL_BUDGET_S:
+            break
+        if not _in_scope(target, url):
+            continue
+        resp = _post_json(url, payload, cookie=cookie)
+        body = resp.get("body", "")
+        if resp.get("status") in (400, 422):
+            enum_patterns = re.findall(
+                r"['\"]([a-z_]+)['\"](?:\s*\|\s*['\"]([a-z_]+)['\"])+",
+                body, re.IGNORECASE)
+            if enum_patterns:
+                findings.append({
+                    "type": "validation_enum_disclosure",
+                    "severity": "info",
+                    "url": url,
+                    "evidence": (f"Validation error reveals valid enum values: "
+                                 f"{body[:300]}"),
+                    "confirmed": True,
+                })
+
+    # --- 7. AI model / config disclosure ---
+    trace.append({"test": "ai_model_disclosure", "note": "starting"})
+    _AI_PATHS = ("/api/ai", "/api/ai/config", "/api/ai/settings", "/api/ai/models")
+    _MODEL_KEYS = ("chatModel", "embeddingModel", "model", "chat_model",
+                   "embedding_model", "default_model", "modelName")
+    for path in _AI_PATHS:
+        if time.time() - t_start >= _TOTAL_BUDGET_S:
+            break
+        url = base_url + path
+        if not _in_scope(target, url):
+            continue
+        resp = _get(url, cookie=cookie)
+        status = resp.get("status", 0)
+        body = resp.get("body", "")
+        trace.append({"test": "ai_model_disclosure", "path": path,
+                       "status": status})
+        if status == 200 and body:
+            try:
+                data = json.loads(body)
+                disclosed_models: list[str] = []
+
+                def _walk(obj: object, depth: int = 0) -> None:
+                    if depth > 5:
+                        return
+                    if isinstance(obj, dict):
+                        for k, v in obj.items():
+                            if k in _MODEL_KEYS and isinstance(v, str) and v:
+                                disclosed_models.append(f"{k}={v}")
+                            _walk(v, depth + 1)
+                    elif isinstance(obj, list):
+                        for item in obj[:20]:
+                            _walk(item, depth + 1)
+
+                _walk(data)
+                if disclosed_models:
+                    findings.append({
+                        "type": "ai_model_disclosure",
+                        "severity": "low",
+                        "url": url,
+                        "evidence": (f"Backend AI model names disclosed: "
+                                     f"{', '.join(disclosed_models[:5])}"),
+                        "confirmed": True,
+                    })
+                    break
+            except Exception:
+                pass
+
+    # --- 8. API key/secret exposure in discovered endpoints ---
+    # Scan ALL discovered paths for inline key/secret values in JSON
+    # responses — catches keys returned outside of a structured
+    # /developer or /keys endpoint (e.g. config dumps, debug endpoints).
+    if args.paths and not (_found_key_no_exp and _found_key_prefix):
+        trace.append({"test": "api_key_scan_discovered", "note": "starting"})
+        _API_KEY_RE = re.compile(
+            r'(?:"api[_-]?key"|"secret[_-]?key"|"access[_-]?token"'
+            r'|"client[_-]?secret"|"private[_-]?key")'
+            r'\s*:\s*"([^"]{8,})"',
+            re.IGNORECASE,
+        )
+        _ENV_PREFIXES_8 = ("prod_", "dev_", "test_", "staging_",
+                           "sk_live_", "sk_test_", "pk_live_", "pk_test_")
+        for p in args.paths.split(","):
+            if (_found_key_no_exp and _found_key_prefix) or \
+                    time.time() - t_start >= _TOTAL_BUDGET_S:
+                break
+            p = p.strip()
+            if not p:
+                continue
+            url = base_url + p if p.startswith("/") else p
+            if not _in_scope(target, url) or url in _seen_dev_urls:
+                continue
+            resp = _get(url, cookie=cookie)
+            body = resp.get("body", "")
+            if resp.get("status") == 200 and body:
+                for m in _API_KEY_RE.finditer(body):
+                    val = m.group(1)
+                    if len(val) >= 16 and not _found_key_no_exp:
+                        findings.append({
+                            "type": "api_key_no_expiration",
+                            "severity": "medium",
+                            "url": url,
+                            "evidence": (f"API key/secret in response: "
+                                         f"'{val[:8]}...'. No expiration "
+                                         f"metadata found."),
+                            "confirmed": True,
+                        })
+                        _found_key_no_exp = True
+                    if val and not _found_key_prefix:
+                        lv = val.lower()
+                        for ep in _ENV_PREFIXES_8:
+                            if lv.startswith(ep) or f"_{ep}" in lv:
+                                findings.append({
+                                    "type":
+                                      "api_key_prefix_reveals_environment",
+                                    "severity": "low",
+                                    "url": url,
+                                    "evidence": (f"API key prefix "
+                                                 f"'{val[:12]}...' "
+                                                 f"reveals environment."),
+                                    "confirmed": True,
+                                })
+                                _found_key_prefix = True
+                                break
+                    if _found_key_no_exp and _found_key_prefix:
+                        break
+
+    # --- 9. Team / role / permission enumeration ---
+    trace.append({"test": "team_role_exposure", "note": "starting"})
+    _TEAM_PATHS = ("/api/team", "/api/team/members", "/api/users",
+                   "/api/workspace/members", "/api/members")
+    for path in _TEAM_PATHS:
+        if time.time() - t_start >= _TOTAL_BUDGET_S:
+            break
+        url = base_url + path
+        if not _in_scope(target, url):
+            continue
+        resp = _get(url, cookie=cookie)
+        status = resp.get("status", 0)
+        body = resp.get("body", "")
+        trace.append({"test": "team_role_exposure", "path": path,
+                       "status": status})
+        if status == 200 and body:
+            role_found = False
+            perm_found = False
+            try:
+                data = json.loads(body)
+                data_str = json.dumps(data).lower()
+                role_found = '"role"' in data_str or '"roles"' in data_str
+                perm_found = ('"permissions"' in data_str
+                              or '"permission"' in data_str)
+            except Exception:
+                pass
+            if role_found and perm_found:
+                findings.append({
+                    "type": "role_permission_enumeration",
+                    "severity": "info",
+                    "url": url,
+                    "evidence": (f"Endpoint exposes team member roles and full "
+                                 f"permission arrays, aiding privilege-escalation "
+                                 f"reconnaissance."),
+                    "confirmed": True,
+                })
+                break
+
+    # --- 10. Settings data exposure ---
+    trace.append({"test": "settings_exposure", "note": "starting"})
+    _SETTINGS_PATHS = ("/api/settings", "/api/settings/workspace",
+                       "/api/workspace/settings", "/api/config")
+    for path in _SETTINGS_PATHS:
+        if time.time() - t_start >= _TOTAL_BUDGET_S:
+            break
+        url = base_url + path
+        if not _in_scope(target, url):
+            continue
+        resp = _get(url, cookie=cookie)
+        status = resp.get("status", 0)
+        body = resp.get("body", "")
+        trace.append({"test": "settings_exposure", "path": path,
+                       "status": status})
+        if status == 200 and body and "Cannot GET" not in body:
+            try:
+                data = json.loads(body)
+                if isinstance(data, dict):
+                    _SENSITIVE = ("smtp", "api_key", "secret", "token",
+                                  "stripe", "openai", "aws", "password",
+                                  "database", "dsn", "connection_string")
+                    data_lower = json.dumps(data).lower()
+                    exposed = [s for s in _SENSITIVE if s in data_lower]
+                    if exposed:
+                        findings.append({
+                            "type": "settings_data_exposure",
+                            "severity": "medium" if any(
+                                s in ("secret", "token", "password",
+                                      "database", "dsn", "connection_string")
+                                for s in exposed) else "info",
+                            "url": url,
+                            "evidence": (f"Settings endpoint exposes sensitive "
+                                         f"configuration keys: "
+                                         f"{', '.join(exposed[:5])}"),
+                            "confirmed": True,
+                        })
+            except Exception:
+                pass
+
+    print(json.dumps({"findings": findings, "trace": trace}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

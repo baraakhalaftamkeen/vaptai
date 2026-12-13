@@ -265,7 +265,10 @@ def main() -> int:
     sess = requests.Session()
     cookie = os.environ.get("VAPT_WEB_LOGIN_COOKIE", "").strip()
     if cookie and all(c not in cookie for c in ("\r", "\n", "\x00")):
-        sess.headers["Cookie"] = cookie
+        if cookie.startswith("Authorization=Bearer "):
+            sess.headers["Authorization"] = cookie.split("=", 1)[1]
+        else:
+            sess.headers["Cookie"] = cookie
     sess.headers["User-Agent"] = ("Mozilla/5.0 (compatible; "
                                    "VAPT-AI/2.0 js-endpoint-miner)")
 

@@ -402,7 +402,10 @@ def main() -> int:
     cookie = os.environ.get("VAPT_WEB_LOGIN_COOKIE", "").strip() \
         or (_cookie_from_redis(args.run_id) if args.run_id else "")
     if cookie:
-        sess.headers["Cookie"] = cookie
+        if cookie.startswith("Authorization=Bearer "):
+            sess.headers["Authorization"] = cookie.split("=", 1)[1]
+        else:
+            sess.headers["Cookie"] = cookie
 
     for url in test_urls[:5]:
         if budget[0] <= 0:

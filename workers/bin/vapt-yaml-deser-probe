@@ -88,7 +88,10 @@ def _submit(url: str, cookie: str, body: str, field: str,
     Any exception → (0, "", 0.0) so the caller can move on."""
     headers = {"User-Agent": _UA, "Accept": "*/*"}
     if cookie:
-        headers["Cookie"] = cookie
+        if cookie.startswith("Authorization=Bearer "):
+            headers["Authorization"] = cookie.split("=", 1)[1]
+        else:
+            headers["Cookie"] = cookie
     try:
         t0 = time.time()
         if content_type:

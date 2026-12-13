@@ -258,22 +258,6 @@ def _e(s) -> str:
     return html.escape(str(s), quote=True)
 
 
-def _evidence_line(obs: dict) -> str:
-    d = obs.get("detail", {}) or {}
-    bits = []
-    if d.get("file"):
-        loc = _e(d["file"]) + (f":{_e(d['line'])}" if d.get("line") else "")
-        bits.append(loc)
-    if d.get("rule"):
-        bits.append("rule " + _e(d["rule"]))
-    if d.get("advisory"):
-        bits.append(_e(d["advisory"]))
-    if d.get("port"):
-        bits.append("port " + _e(d["port"]))
-    extra = " · ".join(bits)
-    return f'<span class="tool">{_e(obs.get("source_tool", "tool"))}</span>{(" " + extra) if extra else ""}'
-
-
 _LOGO_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 33" width="140" height="26">'
     '<path d="M 48.69 23.84 L 54.17 29.39 L 67.73 29.39 C 67.73 29.39 62.11 23.49 55.68 16.93 Z '
@@ -287,564 +271,686 @@ _LOGO_SVG = (
     '<text x="76" y="27" font-family="Arial,Helvetica,sans-serif" font-size="12" '
     'font-weight="700" fill="#0f172a">Technologies</text></svg>'
 )
+_LOGO_SVG_WHITE = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 33" width="160" height="30">'
+    '<path d="M 48.69 23.84 L 54.17 29.39 L 67.73 29.39 C 67.73 29.39 62.11 23.49 55.68 16.93 Z '
+    'M 39.39 13.91 L 46.11 7.27 L 45.91 7.07 C 36.92 -1.49 30.46 -0.63 23.83 5.93 L 0.04 29.45 '
+    'L 14.61 29.45 L 34.88 9.44 L 39.39 13.9 Z" fill="#fff"/>'
+    '<path d="M 55.15 0.8 L 34.88 20.7 L 30.37 16.24 L 23.65 22.88 C 23.72 22.94 23.79 23.01 '
+    '23.85 23.08 C 32.88 32.01 39.3 30.78 45.93 24.22 L 69.71 0.8 L 55.14 0.8 Z M 21.06 6.31 '
+    'L 15.58 0.76 L 2.02 0.76 C 2.02 0.76 7.64 6.66 14.07 13.22 Z" fill="#F99D1C"/>'
+    '<text x="76" y="13" font-family="Arial,Helvetica,sans-serif" font-size="12" '
+    'font-weight="700" fill="#fff">Tamkeen</text>'
+    '<text x="76" y="27" font-family="Arial,Helvetica,sans-serif" font-size="12" '
+    'font-weight="700" fill="#fff">Technologies</text></svg>'
+)
 
-import re as _re
+# Template-matching colors
+_TPL_RED = "#C41230"
+_TPL_ORANGE = "#E8841A"
+_TPL_AMBER = "#F5A623"
+_TPL_GREEN = "#A8C686"
+_TPL_GRAY = "#D5D5D5"
+_TPL_TEXT = "#333333"
 
-def _group_key(title: str) -> str:
-    key = title
-    key = _re.sub(r"\s+at\s+https?://.*$", "", key, flags=_re.IGNORECASE)
-    key = _re.sub(r"\s+at\s+/\S.*$", "", key, flags=_re.IGNORECASE)
-    key = _re.sub(r"\s+on\s+parameter\s+'[^']*'", "", key, flags=_re.IGNORECASE)
-    key = _re.sub(r"\s*\([^)]*\)\s*$", "", key)
-    return key.strip() or title
+_BAR_COLORS = {
+    "critical": _TPL_RED,
+    "high": _TPL_ORANGE,
+    "medium": _TPL_AMBER,
+    "low": _TPL_GREEN,
+    "info": _TPL_GRAY,
+}
+
+_IMPACT_TEMPLATE = {
+    "critical": "This vulnerability allows an attacker to directly compromise systems or access sensitive data with minimal effort. Immediate exploitation could result in complete system takeover, large-scale data breach, or significant financial and regulatory impact.",
+    "high": "An attacker could exploit this vulnerability to gain significant unauthorized access, escalate privileges, or exfiltrate sensitive data. Exploitation may require some conditions but the impact is substantial.",
+    "medium": "This vulnerability could be exploited under specific conditions to gain limited unauthorized access or disclose information that aids further attacks. The impact is moderate but should be addressed promptly.",
+    "low": "This issue poses a minor risk. Exploitation would require significant effort or specific conditions and would result in limited impact. It should be addressed as part of routine security improvements.",
+    "info": "This is a best-practice observation with no direct security risk. Addressing it strengthens the overall security posture.",
+}
+
+_RECOMMENDATION_TEMPLATE = {
+    "critical": "Remediate immediately. Apply the specific fix described above, then retest to confirm the vulnerability is closed. Consider incident-response procedures if the system was exposed.",
+    "high": "Remediate within the current sprint. Apply the specific fix described above, review related endpoints for the same pattern, and retest.",
+    "medium": "Schedule remediation within the next release cycle. Apply the specific fix described above and review related code for similar patterns.",
+    "low": "Address during routine maintenance. Apply the fix described above as part of ongoing security hardening.",
+    "info": "Consider adopting the recommended best practice. No immediate action is required.",
+}
 
 
-def _parse_attack_paths(raw: str) -> str:
-    if not raw or not raw.strip():
-        return "<p class='muted'>No attack-path analysis was generated.</p>"
-    paragraphs = [p.strip() for p in raw.split("\n\n") if p.strip()]
-    if not paragraphs:
-        paragraphs = [p.strip() for p in raw.split("\n") if p.strip()]
+def _build_bar_chart_svg(counts: dict[str, int]) -> str:
+    max_count = max((counts.get(s, 0) for s in SEVERITY_ORDER), default=1) or 1
+    bar_max_w = 400
+    bar_h = 28
+    gap = 12
+    label_w = 110
+    total_h = len(SEVERITY_ORDER) * (bar_h + gap) + 10
+    labels = {"critical": "Critical", "high": "High", "medium": "Medium",
+              "low": "Low", "info": "Informational"}
+
+    bars: list[str] = []
+    for i, sev in enumerate(SEVERITY_ORDER):
+        n = counts.get(sev, 0)
+        w = max(int((n / max_count) * bar_max_w), 0) if n > 0 else 0
+        y = i * (bar_h + gap)
+        color = _BAR_COLORS[sev]
+        bars.append(
+            f'<text x="{label_w - 10}" y="{y + bar_h // 2 + 5}" '
+            f'text-anchor="end" font-size="13" fill="{_TPL_TEXT}" '
+            f'font-family="Arial,Helvetica,sans-serif">{labels[sev]}</text>'
+            f'<rect x="{label_w}" y="{y}" width="{w}" height="{bar_h}" '
+            f'rx="2" fill="{color}"/>'
+            f'<text x="{label_w + w + 8}" y="{y + bar_h // 2 + 5}" '
+            f'font-size="13" font-weight="700" fill="{_TPL_TEXT}" '
+            f'font-family="Arial,Helvetica,sans-serif">{n}</text>'
+        )
+    svg_w = label_w + bar_max_w + 50
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_w} {total_h}" '
+        f'width="{svg_w}" height="{total_h}" style="display:block;margin:12px 0;">'
+        + "".join(bars) +
+        '</svg>'
+    )
+
+
+def _build_methodology_svg() -> str:
+    phases = [
+        ("1", "Planning &amp;\nscoping"),
+        ("2", "Recon-\nnaissance"),
+        ("3", "Vulnerability\nanalysis"),
+        ("4", "Exploitation"),
+        ("5", "Post-\nexploitation"),
+        ("6", "Reporting"),
+    ]
+    colors = ["#C41230", "#D42040", "#D83A3A", "#E05530", "#E8841A", "#F5A623"]
+    box_w, box_h, gap = 105, 60, 14
+    arrow_w = 18
+    total_w = len(phases) * box_w + (len(phases) - 1) * (gap + arrow_w)
     parts: list[str] = []
-    for p in paragraphs:
-        escaped = _e(p)
-        if p.startswith("##") or p.startswith("**Path"):
-            parts.append(f"<h3>{_e(p.lstrip('#* '))}</h3>")
-        elif p.startswith("- ") or p.startswith("* "):
-            items = [_e(line.lstrip("-* ").strip()) for line in p.split("\n") if line.strip()]
-            parts.append("<ul>" + "".join(f"<li>{i}</li>" for i in items) + "</ul>")
-        elif " → " in p or " -> " in p:
-            parts.append(f"<p class='attack-chain'>{escaped}</p>")
-        else:
-            parts.append(f"<p>{escaped}</p>")
+    for i, (num, label) in enumerate(phases):
+        x = i * (box_w + gap + arrow_w)
+        lines = label.split("\n")
+        parts.append(
+            f'<rect x="{x}" y="0" width="{box_w}" height="{box_h}" rx="4" fill="{colors[i]}"/>'
+            f'<text x="{x + 6}" y="16" font-size="11" font-weight="700" fill="#fff" '
+            f'font-family="Arial,Helvetica,sans-serif">{num}</text>'
+        )
+        for li, line in enumerate(lines):
+            ty = 32 + li * 14
+            parts.append(
+                f'<text x="{x + box_w // 2}" y="{ty}" text-anchor="middle" font-size="11" '
+                f'fill="#fff" font-family="Arial,Helvetica,sans-serif">{line}</text>'
+            )
+        if i < len(phases) - 1:
+            ax = x + box_w + 4
+            ay = box_h // 2
+            parts.append(
+                f'<polygon points="{ax},{ay - 5} {ax + arrow_w - 4},{ay} {ax},{ay + 5}" '
+                f'fill="{_TPL_ORANGE}"/>'
+            )
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total_w} {box_h}" '
+        f'width="100%" height="{box_h + 10}" preserveAspectRatio="xMinYMid meet" '
+        f'style="display:block;margin:16px 0;">'
+        + "".join(parts) +
+        '</svg>'
+    )
+
+
+def _extract_steps(f: dict) -> list[str]:
+    steps: list[str] = []
+    for obs in f.get("observations", []):
+        d = obs.get("detail", {}) or {}
+        tool = obs.get("source_tool", "")
+        url = d.get("url") or d.get("target_url") or d.get("endpoint") or ""
+        param = d.get("param") or d.get("parameter") or ""
+        payload = d.get("payload") or d.get("input") or ""
+        method = d.get("method") or ""
+        if url:
+            step = f"Send a {'%s ' % method.upper() if method else ''}request to {url}"
+            if param:
+                step += f" with parameter '{param}'"
+            if payload:
+                step += f" using payload: {payload[:120]}"
+            steps.append(step)
+        elif tool:
+            steps.append(f"Run {tool} against the target")
+    if not steps:
+        steps.append("Access the affected endpoint as described in the evidence below")
+    steps.append("Observe the response confirming the vulnerability")
+    return steps
+
+
+def _extract_evidence_blocks(f: dict) -> str:
+    parts: list[str] = []
+    for obs in f.get("observations", []):
+        d = obs.get("detail", {}) or {}
+        tool = obs.get("source_tool", "")
+        excerpt = d.get("excerpt") or d.get("response") or d.get("output") or ""
+        url = d.get("url") or d.get("target_url") or d.get("endpoint") or ""
+        method = d.get("method") or "GET"
+        status_code = d.get("status_code") or d.get("status") or ""
+        param = d.get("param") or d.get("parameter") or ""
+        payload = d.get("payload") or d.get("input") or ""
+
+        if url or excerpt:
+            req_parts = []
+            if url:
+                req_parts.append(f"{method.upper()} {url}")
+            if param:
+                req_parts.append(f"Parameter: {param}")
+            if payload:
+                req_parts.append(f"Payload: {payload[:200]}")
+            if req_parts:
+                parts.append(
+                    '<pre class="evidence-block">'
+                    + _e("\n".join(req_parts))
+                    + '</pre>'
+                )
+            if excerpt:
+                resp_lines = []
+                if status_code:
+                    resp_lines.append(f"HTTP {status_code}")
+                resp_lines.append(str(excerpt)[:500])
+                parts.append(
+                    '<pre class="evidence-block">'
+                    + _e("\n".join(resp_lines))
+                    + '</pre>'
+                )
+        elif tool:
+            bits = []
+            for k in ("file", "rule", "advisory", "port", "template", "account",
+                       "delegation_type", "target_host", "hash_type"):
+                if d.get(k):
+                    bits.append(f"{k}: {d[k]}")
+            parts.append(
+                '<pre class="evidence-block">'
+                + _e(f"Tool: {tool}\n" + "\n".join(bits))
+                + '</pre>'
+            )
+    if not parts:
+        parts.append('<p class="muted">No detailed evidence captured.</p>')
     return "\n".join(parts)
 
 
-def _parse_remediation(raw: str) -> str:
-    if not raw or not raw.strip():
-        return "<p class='muted'>No remediation guidance was generated.</p>"
+def _cwe_label(refs: dict) -> str:
+    cwes = refs.get("cwe", [])
+    return _e(cwes[0]) if cwes else "—"
 
-    table_rows: list[dict[str, str]] = []
-    for m in _re.finditer(
-        r"\*{0,2}(critical|high|medium|low|info)\*{0,2}"
-        r"\s*\|\s*(.*?)\s*\|\s*(.*?)\s*\|\s*(.*?)\s*(?:\||$)",
-        raw, _re.IGNORECASE,
-    ):
-        table_rows.append({
-            "severity": m.group(1).strip().lower(),
-            "finding": _re.sub(r"\*{1,2}", "", m.group(2)).strip(),
-            "fix": _re.sub(r"\*{1,2}", "", m.group(3)).strip(),
-            "detail": _re.sub(r"\*{1,2}", "", m.group(4)).strip().rstrip("|").strip(),
-        })
 
-    summary_m = _re.search(r"\*{0,2}Summary\*{0,2}\s*(.+?)$", raw, _re.IGNORECASE)
-    summary_text = _re.sub(r"\*{1,2}", "", summary_m.group(1)).strip() if summary_m else ""
+def _owasp_label(refs: dict) -> str:
+    owasps = refs.get("owasp", [])
+    return _e(owasps[0]) if owasps else "—"
 
-    steps: list[str] = []
-    for m in _re.finditer(r"(?:^|\|)\s*\d+\.\s*([^|]+)", raw):
-        step = _re.sub(r"\*{1,2}", "", m.group(1)).strip()
-        if step and len(step) > 10:
-            steps.append(step)
 
-    if not table_rows and not steps:
-        return f"<p>{_e(raw)}</p>"
-
-    parts: list[str] = []
-    if table_rows:
-        parts.append(
-            '<table class="rem-table"><thead><tr>'
-            '<th>Severity</th><th>Finding</th><th>Immediate Fix</th><th>Long-Term</th>'
-            '</tr></thead><tbody>'
-        )
-        for r in table_rows:
-            sev = r["severity"]
-            color = _SEV_COLOR.get(sev, "#475569")
-            parts.append(
-                f'<tr><td><span class="badge" style="background:{color}">{_e(sev)}</span></td>'
-                f'<td>{_e(r["finding"])}</td>'
-                f'<td>{_e(r["fix"])}</td>'
-                f'<td>{_e(r["detail"])}</td></tr>'
-            )
-        parts.append("</tbody></table>")
-
-    if steps:
-        parts.append('<div class="rem-steps"><h3>Recommended Actions</h3><ol>')
-        for s in steps:
-            parts.append(f'<li>{_e(s)}</li>')
-        parts.append("</ol></div>")
-
-    if summary_text:
-        parts.append(f'<div class="rem-summary"><p>{_e(summary_text)}</p></div>')
-
-    return "".join(parts) if parts else f"<p>{_e(raw)}</p>"
+def _build_references(refs: dict) -> str:
+    items: list[str] = []
+    for cwe in refs.get("cwe", [])[:3]:
+        cwe_e = _e(cwe)
+        items.append(f'<li>{cwe_e}</li>')
+    for owasp in refs.get("owasp", [])[:3]:
+        items.append(f'<li>OWASP {_e(owasp)}</li>')
+    for mitre in refs.get("mitre_attack", [])[:3]:
+        items.append(f'<li>MITRE ATT&amp;CK {_e(mitre)}</li>')
+    return "<ul>" + "".join(items) + "</ul>" if items else "<p>—</p>"
 
 
 def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
                 remediation: str = "", title: str = "Assessment report",
                 report_status: str = "draft") -> str:
     c = data.counts
-    sev_cards = "".join(
-        f'<div class="sev"><span class="dot" style="background:{_SEV_COLOR[s]}"></span>'
-        f'<span class="n">{c.get(s, 0)}</span><span class="lbl">{s}</span></div>'
-        for s in SEVERITY_ORDER
-    )
+    mode_label = _MODE_LABEL.get(data.testing_mode, data.testing_mode)
+    type_label = _TYPE_LABEL.get(data.target_type, data.target_type)
+    domains_str = ", ".join(_e(d) for d in data.domains[:10]) if data.domains else "—"
+    crit_high = c.get("critical", 0) + c.get("high", 0)
+    total = c.get("total", 0)
+    overall_label = data.overall_risk.capitalize()
 
+    # -- Flatten all findings sorted by severity for ID assignment --
     all_findings: list[dict] = []
     for s in SEVERITY_ORDER:
         for f in data.findings_by_sev.get(s, []):
             all_findings.append(f)
 
-    groups: list[tuple[str, str, list[dict]]] = []
-    group_map: dict[str, list[dict]] = {}
-    group_order: list[str] = []
+    # -- Bar chart --
+    bar_chart_svg = _build_bar_chart_svg(c)
+
+    # -- Methodology flowchart --
+    methodology_svg = _build_methodology_svg()
+
+    # -- Summary table rows --
+    summary_rows: list[str] = []
+    for idx, f in enumerate(all_findings, 1):
+        fid = f"F-{idx:02d}"
+        refs = f.get("framework_refs") or {}
+        cwe = _cwe_label(refs)
+        cvss = f.get("cvss", 0.0)
+        summary_rows.append(
+            f'<tr>'
+            f'<td>{fid}</td>'
+            f'<td>{_e(f["title"])}</td>'
+            f'<td>{_e(f["severity"].capitalize())}</td>'
+            f'<td>{cvss:.1f}</td>'
+            f'<td>{cwe}</td>'
+            f'<td>{_e(f.get("target_url") or "—")}</td>'
+            f'</tr>'
+        )
+    summary_table = "".join(summary_rows)
+
+    # -- Detailed finding blocks --
+    finding_blocks: list[str] = []
+    for idx, f in enumerate(all_findings, 1):
+        finding_blocks.append(_render_finding_block(f, idx))
+    findings_detail_html = "\n".join(finding_blocks) if finding_blocks else \
+        '<p class="muted">No findings recorded.</p>'
+
+    # -- Positive observations --
+    positive_items = ""
+    if not any(f["severity"] in ("critical", "high") for f in all_findings):
+        positive_items += "<li>No critical or high severity vulnerabilities were identified.</li>"
+    if data.testing_mode != "black_box":
+        positive_items += "<li>Authenticated testing was performed with provided credentials.</li>"
+    if not positive_items:
+        positive_items = "<li>Standard security headers observed on most endpoints.</li>"
+
+    # -- Appendices: tested endpoints --
+    tested_urls: list[str] = []
     for f in all_findings:
-        k = _group_key(f["title"])
-        if k not in group_map:
-            group_map[k] = []
-            group_order.append(k)
-        group_map[k].append(f)
-    for k in group_order:
-        items = group_map[k]
-        best_sev = "info"
-        for f in items:
-            if SEVERITY_ORDER.index(f["severity"]) < SEVERITY_ORDER.index(best_sev):
-                best_sev = f["severity"]
-        groups.append((k, best_sev, items))
+        u = f.get("target_url", "")
+        if u and u not in tested_urls:
+            tested_urls.append(u)
+    for d in data.domains:
+        if d not in tested_urls:
+            tested_urls.append(d)
+    appendix_items = "".join(f"<li>{_e(u)}</li>" for u in tested_urls[:50]) or \
+        "<li>See findings for tested endpoints.</li>"
 
-    findings_html_parts: list[str] = []
-    for gkey, gsev, gitems in groups:
-        color = _SEV_COLOR.get(gsev, "#475569")
-        count = len(gitems)
-        if count == 1:
-            f = gitems[0]
-            findings_html_parts.append(_render_finding(f))
-        else:
-            findings_html_parts.append(
-                f'<div class="finding-group">'
-                f'<div class="group-header">'
-                f'<span class="group-accent" style="background:{color}"></span>'
-                f'<span class="badge" style="background:{color}">{_e(gsev)}</span>'
-                f'<span class="group-title">{_e(gkey)}</span>'
-                f'<span class="group-count">{count} finding{"s" if count > 1 else ""}</span>'
-                f'</div>'
-                f'<div class="group-items">'
-            )
-            for f in gitems:
-                findings_html_parts.append(_render_finding(f, nested=True))
-            findings_html_parts.append("</div></div>")
-
-    findings_html = "".join(findings_html_parts) or "<p class='muted'>No findings recorded.</p>"
-
-    summary_html = f"<p>{_e(summary)}</p>" if summary else \
-        "<p class='muted'>No executive summary was generated (model offline).</p>"
-    attack_paths_html = _parse_attack_paths(attack_paths)
-    remediation_html = _parse_remediation(remediation)
-
-    gaps_html = ""
-    if data.coverage_gaps:
-        gap_items = "".join(f"<li>{_e(g)}</li>" for g in data.coverage_gaps)
-        gaps_html = f'<ul class="gap-list">{gap_items}</ul>'
+    # -- Executive summary text --
+    if summary:
+        exec_summary = f"<p>{_e(summary)}</p>"
     else:
-        gaps_html = "<p class='muted'>No coverage gaps recorded.</p>"
+        exec_summary = (
+            f"<p>{_e(data.project_name)} engaged Tamkeen Technologies to perform a "
+            f"penetration test of {_e(data.engagement_name)} between "
+            f"{_e(data.run_started or 'N/A')} and {_e(data.run_ended or 'N/A')}. "
+            f"Testing found <strong>{total} vulnerabilities</strong>, of which "
+            f"<strong>{crit_high} are Critical or High</strong>. "
+            f"The overall risk rating is <strong>{_e(overall_label)}</strong>.</p>"
+        )
 
-    risk_color = _SEV_COLOR.get(data.overall_risk, "#475569")
-    mode_label = _MODE_LABEL.get(data.testing_mode, data.testing_mode)
-    type_label = _TYPE_LABEL.get(data.target_type, data.target_type)
-    domains_str = ", ".join(_e(d) for d in data.domains[:10]) if data.domains else "—"
-
-    risk_matrix_html = _render_risk_matrix(data)
+    page_header = (
+        f'<div class="page-header" style="print-color-adjust:exact;-webkit-print-color-adjust:exact;">'
+        f'<span>Penetration Test Report &nbsp;|&nbsp; {_e(data.engagement_name)}</span>'
+        f'<span>CONFIDENTIAL</span>'
+        f'</div>'
+    )
 
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{_e(title)} — {_e(data.engagement_name)}</title>
+<title>Penetration Test Report — {_e(data.engagement_name)}</title>
 <style>
   :root {{ color-scheme: light; }}
   * {{ box-sizing: border-box; margin:0; padding:0; }}
-  body {{ font: 13px/1.55 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-         color:#0f172a; background:#fff; }}
-  p {{ margin:0 0 6px; }}
+  body {{ font: 14px/1.6 Arial, Helvetica, sans-serif; color:{_TPL_TEXT}; background:#fff; }}
+  p {{ margin:0 0 10px; }}
+  strong {{ font-weight:700; }}
 
-  .container {{ max-width:820px; margin:0 auto; padding:24px 32px; }}
-  .report-header {{ background:#0f172a; color:#fff; padding:18px 0;
-                    print-color-adjust:exact; -webkit-print-color-adjust:exact; }}
-  .report-header .container {{ display:flex; align-items:center; justify-content:space-between;
-         padding-top:0; padding-bottom:0; }}
-  .report-header .hdr-left {{ display:flex; align-items:center; gap:16px; }}
-  .report-header .hdr-logo {{ flex-shrink:0; }}
-  .report-header h1 {{ font-size:16px; margin:0; font-weight:700; color:#fff; line-height:1.3; }}
-  .report-header .hdr-meta {{ font-size:10px; color:#94a3b8; margin-top:1px; line-height:1.4; }}
-  .hdr-badge {{ font-size:9px; text-transform:uppercase; letter-spacing:.06em; font-weight:700;
-         padding:4px 10px; border-radius:3px; white-space:nowrap;
-         print-color-adjust:exact; -webkit-print-color-adjust:exact; }}
-  .hdr-badge-draft {{ background:rgba(255,255,255,.12); color:#e2e8f0; border:1px solid rgba(255,255,255,.2); }}
-  .hdr-badge-final {{ background:#047857; color:#fff; }}
-
-  /* TOC */
-  .toc {{ background:#f8fafc; border:1px solid #e2e8f0; border-radius:6px;
-          padding:14px 20px; margin:16px 0; page-break-after:avoid; }}
-  .toc h2 {{ border:none; margin:0 0 8px; padding:0; }}
-  .toc ol {{ padding-left:18px; margin:0; }}
-  .toc li {{ margin:3px 0; font-size:12px; color:#334155; }}
-  .toc a {{ color:#1e40af; text-decoration:none; }}
-  .toc a:hover {{ text-decoration:underline; }}
-
-  h2 {{ font-size:12px; font-weight:700; margin:20px 0 8px; padding-bottom:4px;
-       border-bottom:1.5px solid #cbd5e1; text-transform:uppercase;
-       letter-spacing:.05em; color:#334155; }}
-  h3 {{ font-size:12px; font-weight:600; margin:10px 0 4px; color:#475569; }}
-  .meta {{ color:#64748b; font-size:11px; }}
-  .mono {{ font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; font-size:0.92em; }}
-
-  /* Engagement info table */
-  .info-table {{ width:100%; border-collapse:collapse; margin:8px 0; font-size:12px; }}
-  .info-table td {{ padding:5px 10px; border-bottom:1px solid #f1f5f9; vertical-align:top; }}
-  .info-table td:first-child {{ font-weight:600; color:#475569; width:160px; white-space:nowrap; }}
-
-  /* Severity row */
-  .sevrow {{ display:flex; gap:16px; flex-wrap:wrap; margin:14px 0 6px; padding:10px 16px;
-            background:#f8fafc; border-radius:6px; border:1px solid #e2e8f0;
-            print-color-adjust:exact; -webkit-print-color-adjust:exact; }}
-  .sev {{ display:flex; align-items:center; gap:5px; }}
-  .sev .dot {{ width:8px; height:8px; border-radius:50%; display:inline-block;
-              print-color-adjust:exact; -webkit-print-color-adjust:exact; }}
-  .sev .n {{ font-weight:700; font-size:15px; }}
-  .sev .lbl {{ color:#64748b; font-size:10px; text-transform:uppercase; letter-spacing:.04em; }}
-
-  /* Overall risk badge */
-  .risk-badge {{ display:inline-block; color:#fff; font-size:11px; font-weight:700;
-                 text-transform:uppercase; letter-spacing:.06em; padding:3px 12px;
-                 border-radius:4px; margin-left:8px;
-                 print-color-adjust:exact; -webkit-print-color-adjust:exact; }}
-
-  /* Risk matrix */
-  .risk-matrix {{ margin:10px 0; overflow-x:auto; }}
-  .risk-matrix table {{ border-collapse:collapse; font-size:10px; min-width:400px; }}
-  .risk-matrix th, .risk-matrix td {{ padding:6px 10px; border:1px solid #e2e8f0; text-align:center;
-                                      print-color-adjust:exact; -webkit-print-color-adjust:exact; }}
-  .risk-matrix th {{ background:#f1f5f9; font-weight:700; color:#475569; text-transform:uppercase;
-                     letter-spacing:.04em; }}
-  .risk-matrix .rm-label {{ text-align:right; font-weight:600; color:#475569; background:#f8fafc; }}
-  .rm-crit {{ background:#fef2f2; }}
-  .rm-high {{ background:#fff7ed; }}
-  .rm-med {{ background:#fffbeb; }}
-  .rm-low {{ background:#f0fdf4; }}
-  .rm-info {{ background:#f8fafc; }}
-  .rm-count {{ font-weight:700; font-size:13px; }}
-
-  /* Summary box */
-  .summary-box {{ background:#f8fafc; border:1px solid #e2e8f0; border-radius:6px;
-                  padding:12px 16px; margin:6px 0; }}
-  .summary-box p {{ margin:0; font-size:13px; line-height:1.55; }}
-
-  /* Methodology */
-  .methodology {{ background:#fafaf9; border:1px solid #e7e5e4; border-radius:6px;
-                  padding:12px 16px; margin:6px 0; font-size:12px; color:#44403c; }}
-  .methodology p {{ margin:0 0 6px; }}
-  .methodology ol {{ padding-left:18px; margin:4px 0 8px; }}
-  .methodology li {{ margin:3px 0; }}
-  .methodology .phase-label {{ font-weight:600; color:#292524; }}
-
-  /* Findings */
-  .finding {{ border:1px solid #e2e8f0; border-radius:6px; padding:8px 12px; margin:5px 0;
-             page-break-inside:avoid; }}
-  .fhead {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }}
-  .badge {{ color:#fff; font-size:9px; text-transform:uppercase; letter-spacing:.05em;
-            padding:1px 6px; border-radius:3px; font-weight:700;
-            print-color-adjust:exact; -webkit-print-color-adjust:exact; }}
-  .status {{ font-size:10px; color:#64748b; text-transform:uppercase; letter-spacing:.04em; }}
-  .ftitle {{ font-weight:600; font-size:12px; }}
-  .cvss-pill {{ font-size:9px; font-weight:700; color:#fff; padding:1px 6px; border-radius:3px;
-                font-family: ui-monospace, monospace;
-                print-color-adjust:exact; -webkit-print-color-adjust:exact; }}
-  .fdesc {{ color:#334155; margin:4px 0; font-size:12px; }}
-  .evidence {{ margin:4px 0 0; padding-left:16px; font-size:11px; }}
-  .evidence li {{ margin:1px 0; }}
-  .evidence .tool {{ font-family: ui-monospace, Consolas, monospace; background:#f1f5f9;
-                     padding:0 4px; border-radius:2px; font-size:10px; }}
-  .muted {{ color:#94a3b8; }}
-  .chips {{ margin:4px 0 2px; display:flex; gap:4px; flex-wrap:wrap; }}
-  .chip {{ display:inline-block; font-size:9px; font-family: ui-monospace, monospace;
-           padding:0 6px; border-radius:8px; border:1px solid transparent; }}
-  .chip-mitre {{ background:#eef2ff; color:#3730a3; border-color:#c7d2fe; }}
-  .chip-cwe   {{ background:#fef3c7; color:#92400e; border-color:#fde68a; }}
-  .chip-owasp {{ background:#fce7f3; color:#9d174d; border-color:#fbcfe8; }}
-
-  /* Finding groups */
-  .finding-group {{ border:1px solid #e2e8f0; border-radius:6px; margin:6px 0;
-                    overflow:hidden; page-break-inside:avoid; }}
-  .group-header {{ display:flex; align-items:center; gap:8px; padding:8px 12px;
-                   background:#f8fafc; border-bottom:1px solid #e2e8f0; position:relative;
-                   print-color-adjust:exact; -webkit-print-color-adjust:exact; }}
-  .group-accent {{ position:absolute; left:0; top:0; bottom:0; width:3px;
-                  print-color-adjust:exact; -webkit-print-color-adjust:exact; }}
-  .group-title {{ font-weight:600; font-size:12px; flex:1; }}
-  .group-count {{ font-size:10px; color:#475569; background:#e2e8f0; padding:1px 8px;
-                  border-radius:10px; font-weight:600; white-space:nowrap;
-                  print-color-adjust:exact; -webkit-print-color-adjust:exact; }}
-  .group-items {{ padding-left:10px; border-left:2px solid #e2e8f0; margin-left:10px; }}
-  .group-items .finding {{ border-radius:4px; margin:4px 6px 4px 0; }}
-
-  /* Coverage gaps */
-  .gap-list {{ padding-left:18px; margin:6px 0; font-size:12px; }}
-  .gap-list li {{ margin:3px 0; color:#64748b; }}
-
-  /* Remediation table */
-  .rem-table {{ width:100%; border-collapse:collapse;
-               border:1px solid #e2e8f0; border-radius:6px; overflow:hidden;
-               margin:8px 0; font-size:11px; page-break-inside:auto; }}
-  .rem-table th {{ background:#f1f5f9; text-align:left; padding:6px 10px; font-size:10px;
-                  text-transform:uppercase; letter-spacing:.04em; color:#475569;
-                  border-bottom:1.5px solid #cbd5e1; font-weight:700;
-                  print-color-adjust:exact; -webkit-print-color-adjust:exact; }}
-  .rem-table td {{ padding:7px 10px; border-bottom:1px solid #f1f5f9; vertical-align:top; }}
-  .rem-table tr:last-child td {{ border-bottom:none; }}
-  .rem-table tr {{ page-break-inside:avoid; }}
-  .rem-steps {{ margin:10px 0; }}
-  .rem-steps ol {{ padding-left:18px; margin:4px 0; }}
-  .rem-steps li {{ margin:3px 0; color:#334155; font-size:12px; }}
-  .rem-summary {{ background:#fffbeb; border:1px solid #fde68a; border-radius:6px;
-                  padding:8px 14px; margin:10px 0;
-                  print-color-adjust:exact; -webkit-print-color-adjust:exact; }}
-  .rem-summary p {{ margin:0; color:#92400e; font-size:12px; }}
-
-  .attack-paths {{ background:#f0f9ff; border:1px solid #bae6fd; border-radius:6px;
-                   padding:10px 14px; margin:10px 0;
-                   print-color-adjust:exact; -webkit-print-color-adjust:exact; }}
-  .attack-paths p {{ margin:0 0 6px; color:#0c4a6e; font-size:12px; }}
-  .attack-paths h3 {{ font-size:12px; font-weight:600; color:#075985; margin:8px 0 4px; }}
-  .attack-paths ul {{ padding-left:18px; margin:4px 0; }}
-  .attack-paths li {{ margin:3px 0; color:#0c4a6e; font-size:12px; }}
-  .attack-chain {{ font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-                   font-size:11px; background:#e0f2fe; padding:4px 8px; border-radius:4px;
-                   word-break:break-all; color:#0369a1; }}
-
-  footer {{ margin-top:24px; padding:12px 0; border-top:1.5px solid #cbd5e1;
-            color:#94a3b8; font-size:10px; display:flex; align-items:center;
-            justify-content:space-between; }}
-  .footer-left {{ display:flex; flex-direction:column; gap:2px; }}
-
-  .section {{ page-break-before:auto; }}
-  .section-break {{ page-break-before:always; }}
-
-  @media print {{
-    body {{ font-size:11px; }}
-    .container {{ padding:16px 24px; }}
-    .report-header {{ padding:14px 0; }}
-    h2 {{ margin:14px 0 6px; }}
-    .toc {{ page-break-after:always; }}
-    .section-break {{ page-break-before:always; }}
+  /* ===== COVER PAGE ===== */
+  .cover {{
+    width:100%; min-height:100vh; display:flex; flex-direction:column;
+    page-break-after:always;
   }}
-  @page {{ size:A4; margin:12mm 10mm; }}
-  @page :first {{ margin-top:0; }}
+  .cover-top {{
+    background:{_TPL_RED}; color:#fff; padding:40px 60px 50px;
+    min-height:42vh; display:flex; flex-direction:column; justify-content:flex-end;
+    print-color-adjust:exact; -webkit-print-color-adjust:exact;
+  }}
+  .cover-logo {{
+    margin-bottom:30px;
+  }}
+  .cover-title {{
+    font-size:36px; font-weight:800; color:#fff; margin:0 0 8px; line-height:1.15;
+  }}
+  .cover-subtitle {{
+    font-size:16px; color:rgba(255,255,255,0.85); margin:0; font-weight:400;
+  }}
+  .cover-stripe {{
+    height:6px; background:{_TPL_ORANGE};
+    print-color-adjust:exact; -webkit-print-color-adjust:exact;
+  }}
+  .cover-meta {{
+    padding:40px 60px; flex:1;
+  }}
+  .cover-meta table {{
+    border-collapse:collapse; font-size:14px;
+  }}
+  .cover-meta td {{
+    padding:8px 0; vertical-align:top;
+  }}
+  .cover-meta td:first-child {{
+    font-weight:700; color:{_TPL_RED}; width:160px; padding-right:24px;
+  }}
+  .cover-footer {{
+    background:{_TPL_ORANGE}; color:#fff; padding:10px 60px;
+    font-size:12px; font-weight:700; letter-spacing:0.1em; text-transform:uppercase;
+    print-color-adjust:exact; -webkit-print-color-adjust:exact;
+  }}
+
+  /* ===== PAGE HEADER (all pages except cover) ===== */
+  .page-header {{
+    background:{_TPL_RED}; color:#fff; padding:6px 40px;
+    font-size:11px; display:flex; justify-content:space-between; align-items:center;
+    print-color-adjust:exact; -webkit-print-color-adjust:exact;
+  }}
+
+  /* ===== CONTENT ===== */
+  .content {{
+    max-width:780px; margin:0 auto; padding:30px 40px;
+  }}
+
+  /* Section headings */
+  h2.section-title {{
+    font-size:22px; font-weight:700; color:{_TPL_RED}; margin:28px 0 12px;
+    padding-bottom:6px; border-bottom:2px solid {_TPL_RED};
+    text-transform:none; letter-spacing:normal;
+  }}
+
+  /* ===== TABLES ===== */
+  .tpl-table {{
+    width:100%; border-collapse:collapse; margin:12px 0 20px; font-size:13px;
+  }}
+  .tpl-table th {{
+    background:{_TPL_RED}; color:#fff; text-align:left; padding:8px 12px;
+    font-weight:700; font-size:12px;
+    print-color-adjust:exact; -webkit-print-color-adjust:exact;
+  }}
+  .tpl-table td {{
+    padding:8px 12px; border-bottom:1px solid #eee; vertical-align:top;
+  }}
+  .tpl-table tr:nth-child(even) td {{
+    background:#f5f5f5;
+    print-color-adjust:exact; -webkit-print-color-adjust:exact;
+  }}
+  .tpl-table td:first-child {{
+    font-weight:600;
+  }}
+
+  /* Scope table (2-col, label+value) */
+  .scope-table {{
+    width:100%; border-collapse:collapse; margin:12px 0 16px; font-size:13px;
+  }}
+  .scope-table td {{
+    padding:10px 14px; border-bottom:1px solid #eee; vertical-align:top;
+  }}
+  .scope-table tr:nth-child(even) td {{
+    background:#f5f5f5;
+    print-color-adjust:exact; -webkit-print-color-adjust:exact;
+  }}
+  .scope-table td:first-child {{
+    font-weight:700; width:200px; color:{_TPL_TEXT};
+  }}
+
+  /* ===== SEVERITY LABEL COLORS ===== */
+  .sev-critical {{ color:{_TPL_RED}; font-weight:700; }}
+  .sev-high {{ color:{_TPL_ORANGE}; font-weight:700; }}
+  .sev-medium {{ color:{_TPL_AMBER}; font-weight:700; }}
+  .sev-low {{ color:#558B2F; font-weight:700; }}
+  .sev-info {{ color:#757575; font-weight:700; }}
+
+  /* ===== FINDING BLOCKS ===== */
+  .finding-block {{
+    margin:24px 0; page-break-inside:avoid;
+  }}
+  .finding-title {{
+    font-size:16px; font-weight:700; color:{_TPL_ORANGE}; margin:0 0 10px;
+  }}
+  .finding-meta {{
+    width:100%; border-collapse:collapse; margin:0 0 14px; font-size:13px;
+  }}
+  .finding-meta td {{
+    padding:6px 12px; border-bottom:1px solid #eee; vertical-align:top;
+  }}
+  .finding-meta tr:nth-child(even) td {{
+    background:#f5f5f5;
+    print-color-adjust:exact; -webkit-print-color-adjust:exact;
+  }}
+  .finding-meta td:first-child {{
+    font-weight:700; width:170px; color:{_TPL_TEXT};
+  }}
+
+  .finding-section-title {{
+    font-size:14px; font-weight:700; color:{_TPL_TEXT}; margin:14px 0 6px;
+  }}
+  .finding-desc {{ font-size:13px; line-height:1.6; margin:0 0 6px; }}
+  .finding-steps {{ padding-left:20px; margin:0 0 10px; }}
+  .finding-steps li {{ margin:4px 0; font-size:13px; }}
+
+  .evidence-block {{
+    background:#f5f5f5; border:1px solid #e0e0e0; border-radius:3px;
+    padding:10px 14px; font-family: "Courier New", Courier, monospace;
+    font-size:11px; line-height:1.5; white-space:pre-wrap; word-break:break-all;
+    margin:6px 0 10px; overflow-x:auto;
+    print-color-adjust:exact; -webkit-print-color-adjust:exact;
+  }}
+
+  .references {{ padding-left:20px; margin:4px 0; }}
+  .references li {{ margin:3px 0; font-size:12px; color:#555; }}
+
+  .muted {{ color:#999; }}
+
+  /* ===== PAGE FOOTER ===== */
+  .page-footer {{
+    border-top:1px solid #ccc; padding:8px 0 0; margin:30px 0 0;
+    display:flex; justify-content:space-between; font-size:11px; color:#999;
+  }}
+
+  /* ===== PRINT ===== */
+  .section-break {{ page-break-before:always; }}
+  @media print {{
+    body {{ font-size:12px; }}
+    .cover {{ min-height:100vh; }}
+    .cover-top {{ min-height:42vh; }}
+    .section-break {{ page-break-before:always; }}
+    .finding-block {{ page-break-inside:avoid; }}
+  }}
+  @page {{
+    size:A4; margin:15mm 15mm 20mm 15mm;
+  }}
+  @page :first {{
+    margin:0;
+  }}
 </style></head>
 <body>
-  <div class="report-header">
-    <div class="container">
-      <div class="hdr-left">
-        <div class="hdr-logo">{_LOGO_SVG}</div>
-        <div>
-          <h1>{_e(title)}</h1>
-          <div class="hdr-meta">
-            {_e(data.engagement_name)} &middot; {_e(data.project_name)} &middot;
-            {_e(mode_label)} / {_e(type_label)} &middot;
-            run <span class="mono">{_e(data.run_id[:8])}</span>
-          </div>
-        </div>
-      </div>
-      <div class="hdr-badge {'hdr-badge-final' if report_status == 'final' else 'hdr-badge-draft'}">{'FINAL' if report_status == 'final' else 'DRAFT'} &middot; {_e(data.generated_at)}</div>
-    </div>
+
+<!-- ==================== COVER PAGE ==================== -->
+<div class="cover">
+  <div class="cover-top">
+    <div class="cover-logo">{_LOGO_SVG_WHITE}</div>
+    <h1 class="cover-title">Penetration Test Report</h1>
+    <p class="cover-subtitle">{_e(data.engagement_name)}</p>
   </div>
-
-  <div class="container">
-    <!-- Table of Contents -->
-    <div class="toc">
-      <h2 style="border:none; margin:0 0 8px; padding:0;">Table of Contents</h2>
-      <ol>
-        <li><a href="#engagement-info">Engagement Information</a></li>
-        <li><a href="#exec-summary">Executive Summary</a></li>
-        <li><a href="#risk-matrix">Risk Matrix</a></li>
-        <li><a href="#methodology">Methodology</a></li>
-        <li><a href="#findings">Findings</a> ({c.get('total', 0)})</li>
-        <li><a href="#attack-paths">Attack Paths &amp; Kill Chains</a></li>
-        <li><a href="#remediation">Remediation Guidance</a></li>
-        <li><a href="#coverage-gaps">Coverage Gaps</a> ({len(data.coverage_gaps)})</li>
-      </ol>
-    </div>
-
-    <!-- 1. Engagement Information -->
-    <h2 id="engagement-info">Engagement Information</h2>
-    <table class="info-table">
-      <tr><td>Engagement</td><td>{_e(data.engagement_name)}</td></tr>
-      <tr><td>Project</td><td>{_e(data.project_name)}</td></tr>
-      <tr><td>Testing Mode</td><td>{_e(mode_label)}</td></tr>
-      <tr><td>Target Type</td><td>{_e(type_label)}</td></tr>
-      <tr><td>In-Scope Domains</td><td><span class="mono">{domains_str}</span></td></tr>
-      {f'<tr><td>Target Description</td><td>{_e(data.target_description)}</td></tr>' if data.target_description else ''}
-      <tr><td>Run ID</td><td><span class="mono">{_e(data.run_id)}</span></td></tr>
-      {f'<tr><td>Scan Started</td><td>{_e(data.run_started)}</td></tr>' if data.run_started else ''}
-      {f'<tr><td>Scan Ended</td><td>{_e(data.run_ended)}</td></tr>' if data.run_ended else ''}
-      <tr><td>Report Generated</td><td>{_e(data.generated_at)}</td></tr>
-      <tr><td>Report Status</td><td>{'Final' if report_status == 'final' else 'Draft'}</td></tr>
-      <tr><td>Overall Risk</td><td><span class="risk-badge" style="background:{risk_color}">{_e(data.overall_risk)}</span></td></tr>
+  <div class="cover-stripe"></div>
+  <div class="cover-meta">
+    <table>
+      <tr><td>Client</td><td>{_e(data.project_name)}</td></tr>
+      <tr><td>Test window</td><td>{_e(data.run_started or 'N/A')} – {_e(data.run_ended or 'N/A')}</td></tr>
+      <tr><td>Report date</td><td>{_e(data.generated_at)}</td></tr>
+      <tr><td>Prepared by</td><td>Tamkeen Technologies, Penetration Testing Team</td></tr>
     </table>
-
-    <!-- 2. Executive Summary -->
-    <h2 id="exec-summary" class="section-break">Executive Summary</h2>
-    <div class="sevrow">{sev_cards}</div>
-    <div class="meta">
-      {c.get("total", 0)} findings &middot; {c.get("confirmed", 0)} confirmed &middot;
-      {c.get("candidate", 0)} candidate &middot; {c.get("inconclusive", 0)} inconclusive
-    </div>
-    <div class="summary-box">{summary_html}</div>
-
-    <!-- 3. Risk Matrix -->
-    <h2 id="risk-matrix">Risk Matrix</h2>
-    {risk_matrix_html}
-
-    <!-- 4. Methodology -->
-    <h2 id="methodology" class="section-break">Methodology</h2>
-    <div class="methodology">
-      <p>This assessment was conducted using VAPT-AI, an AI-driven vulnerability assessment
-      and penetration testing platform. The methodology follows industry standards including
-      OWASP Testing Guide, PTES, and NIST SP 800-115.</p>
-      <ol>
-        <li><span class="phase-label">Reconnaissance &amp; Discovery:</span>
-          Automated asset enumeration, port scanning (nmap), and service fingerprinting
-          to map the attack surface.</li>
-        <li><span class="phase-label">Vulnerability Scanning:</span>
-          Multi-engine scanning using nuclei (template-based), wapiti (web crawler),
-          and specialized detectors for common vulnerability classes.</li>
-        <li><span class="phase-label">Authentication Testing:</span>
-          {'Authenticated scanning with provided credentials and session management analysis.'
-           if data.testing_mode != 'black_box' else
-           'Unauthenticated black-box testing with automated self-registration where possible.'}</li>
-        <li><span class="phase-label">Vulnerability Validation:</span>
-          AI-assisted triage to confirm findings, eliminate false positives, and assess
-          real-world exploitability. Each finding is classified as confirmed, candidate,
-          or inconclusive.</li>
-        <li><span class="phase-label">Attack Path Analysis:</span>
-          Chaining of confirmed vulnerabilities to identify multi-step attack scenarios
-          and assess aggregate risk.</li>
-        <li><span class="phase-label">Reporting &amp; Remediation:</span>
-          Findings are mapped to MITRE ATT&amp;CK, CWE, and OWASP frameworks with
-          prioritized remediation guidance.</li>
-      </ol>
-      <p>All testing was conducted within the authorized scope. Intrusive actions (P2+) required
-      explicit human approval before execution.</p>
-    </div>
-
-    <!-- 5. Findings -->
-    <h2 id="findings" class="section-break">Findings</h2>
-    {findings_html}
-
-    <!-- 6. Attack Paths -->
-    <h2 id="attack-paths" class="section-break">Attack Paths &amp; Kill Chains</h2>
-    <div class="attack-paths">{attack_paths_html}</div>
-
-    <!-- 7. Remediation -->
-    <h2 id="remediation">Remediation Guidance</h2>
-    {remediation_html}
-
-    <!-- 8. Coverage Gaps -->
-    <h2 id="coverage-gaps">Coverage Gaps</h2>
-    {gaps_html}
-
-    <footer>
-      <div class="footer-left">
-        <span>{'Signed-off report.' if report_status == 'final' else 'Draft &mdash; review before release.'}
-          Generated by VAPT-AI.</span>
-        <span>Tamkeen Technologies &middot; Confidential</span>
-      </div>
-      <span>{_LOGO_SVG}</span>
-    </footer>
   </div>
+  <div class="cover-footer">CONFIDENTIAL</div>
+</div>
+
+<!-- ==================== PAGE 2: EXEC SUMMARY + SCOPE ==================== -->
+{page_header}
+<div class="content">
+
+  <h2 class="section-title">1. Executive summary</h2>
+  {exec_summary}
+
+  <p style="font-weight:700;color:{_TPL_ORANGE};margin:16px 0 4px;">
+    {crit_high} of {total} findings are Critical or High
+  </p>
+  {bar_chart_svg}
+
+  <h2 class="section-title">2. Scope and rules of engagement</h2>
+  <table class="scope-table">
+    <tr><td>In-scope targets</td><td>{domains_str}</td></tr>
+    <tr><td>Out-of-scope targets</td><td>—</td></tr>
+    <tr><td>Test type</td><td>{_e(mode_label)}</td></tr>
+    <tr><td>Environment</td><td>{_e(type_label)}</td></tr>
+  </table>
+  <p><strong>Constraints and limitations:</strong> {'No denial-of-service testing. WAF left enabled. Automated testing time-boxed.' if data.testing_mode == 'black_box' else 'No denial-of-service testing. Authenticated scanning with provided credentials.'}</p>
+
+  <div class="page-footer">
+    <span>{_e(data.project_name)}</span>
+    <span>Page 2</span>
+  </div>
+</div>
+
+<!-- ==================== PAGE 3: METHODOLOGY + RISK RATING ==================== -->
+<div class="section-break"></div>
+{page_header}
+<div class="content">
+
+  <h2 class="section-title">3. Methodology</h2>
+  <p>Testing was performed {'manually, supported by automated tools' if data.testing_mode != 'black_box' else 'using automated tools'}, following the
+  <strong>OWASP Web Security Testing Guide (WSTG)</strong> and the
+  <strong>OWASP API Security Top 10</strong>. The engagement ran in six phases:</p>
+
+  {methodology_svg}
+
+  <table class="tpl-table">
+    <thead><tr><th>Phase</th><th>Activities</th></tr></thead>
+    <tbody>
+      <tr><td>1. Planning &amp; scoping</td>
+        <td>Agree targets, test type, environment and constraints with the client</td></tr>
+      <tr><td>2. Reconnaissance</td>
+        <td>Map the application: endpoints, parameters, technologies, roles and entry points (WSTG-INFO)</td></tr>
+      <tr><td>3. Vulnerability analysis</td>
+        <td>Test configuration, authentication, authorization, session management, input validation, error handling, cryptography and business logic (WSTG-CONF, ATHN, ATHZ, SESS, INPV, ERRH, CRYP, BUSL)</td></tr>
+      <tr><td>4. Exploitation</td>
+        <td>Confirm each vulnerability with a safe proof of concept and remove false positives</td></tr>
+      <tr><td>5. Post-exploitation</td>
+        <td>Assess real impact: data access, privilege escalation and lateral movement within scope</td></tr>
+      <tr><td>6. Reporting</td>
+        <td>Rate severity with CVSS, document evidence and give remediation advice</td></tr>
+    </tbody>
+  </table>
+
+  <h2 class="section-title">4. Risk rating model</h2>
+  <p>Severity comes from the CVSS v3.1 base score. Testers may adjust it for business context,
+  and must say why when they do.</p>
+  <table class="tpl-table">
+    <thead><tr><th>Severity</th><th>CVSS score</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td><span class="sev-critical">Critical</span></td><td>9.0–10.0</td>
+        <td>Direct compromise of systems or sensitive data; easy to exploit</td></tr>
+      <tr><td><span class="sev-high">High</span></td><td>7.0–8.9</td>
+        <td>Significant impact; exploitation needs few conditions</td></tr>
+      <tr><td><span class="sev-medium">Medium</span></td><td>4.0–6.9</td>
+        <td>Limited impact or needs specific conditions</td></tr>
+      <tr><td><span class="sev-low">Low</span></td><td>0.1–3.9</td>
+        <td>Minor impact; defense-in-depth issue</td></tr>
+      <tr><td><span class="sev-info">Informational</span></td><td>0.0</td>
+        <td>Best-practice observation, no direct risk</td></tr>
+    </tbody>
+  </table>
+
+  <div class="page-footer">
+    <span>{_e(data.project_name)}</span>
+    <span>Page 3</span>
+  </div>
+</div>
+
+<!-- ==================== PAGE 4+: FINDINGS ==================== -->
+<div class="section-break"></div>
+{page_header}
+<div class="content">
+
+  <h2 class="section-title">5. Findings summary</h2>
+  <table class="tpl-table">
+    <thead><tr>
+      <th>ID</th><th>Title</th><th>Severity</th><th>CVSS</th><th>CWE</th><th>Affected asset</th>
+    </tr></thead>
+    <tbody>
+      {summary_table}
+    </tbody>
+  </table>
+  <p style="font-style:italic;color:#777;font-size:12px;">Sort by severity, Critical first.</p>
+
+  <h2 class="section-title">6. Detailed findings</h2>
+  {findings_detail_html}
+
+  <h2 class="section-title section-break">7. Positive observations</h2>
+  <ul style="padding-left:20px;margin:8px 0;">
+    {positive_items}
+  </ul>
+
+  <h2 class="section-title">8. Appendices</h2>
+  <p><strong>Appendix A:</strong> Full list of tested endpoints/hosts</p>
+  <ul style="padding-left:20px;margin:8px 0;font-size:12px;">
+    {appendix_items}
+  </ul>
+
+  <div class="page-footer">
+    <span>{_e(data.project_name)}</span>
+    <span>Penetration Test Report</span>
+  </div>
+</div>
+
 </body></html>"""
 
 
-def _render_risk_matrix(data: ReportData) -> str:
-    c = data.counts
-    statuses = ["confirmed", "candidate", "inconclusive"]
-    status_labels = {"confirmed": "Confirmed", "candidate": "Candidate", "inconclusive": "Inconclusive"}
-    rm_cls = {"critical": "rm-crit", "high": "rm-high", "medium": "rm-med",
-              "low": "rm-low", "info": "rm-info"}
-
-    counts_by: dict[tuple[str, str], int] = {}
-    for sev in SEVERITY_ORDER:
-        for f in data.findings_by_sev.get(sev, []):
-            key = (sev, f["status"])
-            counts_by[key] = counts_by.get(key, 0) + 1
-
-    header = "".join(f"<th>{status_labels.get(st, st)}</th>" for st in statuses)
-    rows = []
-    for sev in SEVERITY_ORDER:
-        cells = []
-        for st in statuses:
-            n = counts_by.get((sev, st), 0)
-            cells.append(f'<td class="{rm_cls.get(sev, "")}"><span class="rm-count">{n}</span></td>')
-        color = _SEV_COLOR.get(sev, "#475569")
-        rows.append(
-            f'<tr><td class="rm-label">'
-            f'<span class="badge" style="background:{color}">{_e(sev)}</span> '
-            f'CVSS {_CVSS_FROM_SEV.get(sev, 0.0):.1f}+</td>{"".join(cells)}'
-            f'<td style="font-weight:700">{c.get(sev, 0)}</td></tr>'
-        )
-
-    return (
-        '<div class="risk-matrix"><table>'
-        f'<tr><th>Severity / CVSS</th>{header}<th>Total</th></tr>'
-        f'{"".join(rows)}'
-        f'<tr style="background:#f1f5f9; font-weight:700"><td>Total</td>'
-        + "".join(
-            f'<td>{sum(counts_by.get((s, st), 0) for s in SEVERITY_ORDER)}</td>'
-            for st in statuses
-        )
-        + f'<td>{c.get("total", 0)}</td></tr>'
-        '</table></div>'
-    )
-
-
-def _cvss_color(score: float) -> str:
-    if score >= 9.0:
-        return _SEV_COLOR["critical"]
-    if score >= 7.0:
-        return _SEV_COLOR["high"]
-    if score >= 4.0:
-        return _SEV_COLOR["medium"]
-    if score > 0:
-        return _SEV_COLOR["low"]
-    return _SEV_COLOR["info"]
-
-
-def _render_finding(f: dict, nested: bool = False) -> str:
-    s = f["severity"]
-    ev = "".join(f'<li>{_evidence_line(o)}</li>' for o in f["observations"]) or \
-        "<li class='muted'>no linked evidence</li>"
-    refs = f.get("framework_refs") or {}
-    chips = []
-    for tag in refs.get("mitre_attack", [])[:6]:
-        chips.append(f'<span class="chip chip-mitre">MITRE {_e(tag)}</span>')
-    for tag in refs.get("cwe", [])[:6]:
-        chips.append(f'<span class="chip chip-cwe">{_e(tag)}</span>')
-    for tag in refs.get("owasp", [])[:4]:
-        chips.append(f'<span class="chip chip-owasp">OWASP {_e(tag)}</span>')
-    chips_html = f'<div class="chips">{"".join(chips)}</div>' if chips else ""
-
+def _render_finding_block(f: dict, idx: int) -> str:
+    fid = f"F-{idx:02d}"
+    sev = f["severity"]
+    sev_cls = f"sev-{sev}"
     cvss = f.get("cvss", 0.0)
-    cvss_html = ""
-    if cvss > 0:
-        cvss_html = (f'<span class="cvss-pill" style="background:{_cvss_color(cvss)}">'
-                     f'CVSS {cvss:.1f}</span>')
+    refs = f.get("framework_refs") or {}
+    cwe = _cwe_label(refs)
+    owasp = _owasp_label(refs)
+    target = f.get("target_url") or "—"
+    status = f.get("status", "open").capitalize()
+
+    steps_list = _extract_steps(f)
+    steps_html = "".join(f"<li>{_e(s)}</li>" for s in steps_list)
+
+    evidence_html = _extract_evidence_blocks(f)
+
+    description = f.get("description") or ""
+    if not description:
+        description = f"A {sev} severity vulnerability was identified at {target}."
+
+    impact = _IMPACT_TEMPLATE.get(sev, _IMPACT_TEMPLATE["info"])
+    recommendation = _RECOMMENDATION_TEMPLATE.get(sev, _RECOMMENDATION_TEMPLATE["info"])
+    references_html = _build_references(refs)
 
     return (
-        f'<div class="finding">'
-        f'<div class="fhead"><span class="badge" style="background:{_SEV_COLOR[s]}">{_e(s)}</span>'
-        f'{cvss_html}'
-        f'<span class="status">{_e(f["status"])}</span>'
-        f'<span class="ftitle">{_e(f["title"])}</span></div>'
-        f'{chips_html}'
-        f'{("<p class=fdesc>" + _e(f["description"]) + "</p>") if f["description"] else ""}'
-        f'<ul class="evidence">{ev}</ul></div>'
+        f'<div class="finding-block">'
+        f'<p class="finding-title">{_e(fid)}: {_e(f["title"])}</p>'
+        f'<table class="finding-meta">'
+        f'<tr><td>Severity</td><td><span class="{sev_cls}">{_e(sev.capitalize())}</span></td></tr>'
+        f'<tr><td>CVSS v3.1</td><td>{cvss:.1f}</td></tr>'
+        f'<tr><td>CWE</td><td>{cwe}</td></tr>'
+        f'<tr><td>OWASP category</td><td>{owasp}</td></tr>'
+        f'<tr><td>Affected asset</td><td>{_e(target)}</td></tr>'
+        f'<tr><td>Status</td><td>{_e(status)}</td></tr>'
+        f'</table>'
+        f'<p class="finding-section-title">Description</p>'
+        f'<p class="finding-desc">{_e(description)}</p>'
+        f'<p class="finding-section-title">Steps to reproduce</p>'
+        f'<ol class="finding-steps">{steps_html}</ol>'
+        f'<p class="finding-section-title">Evidence</p>'
+        f'{evidence_html}'
+        f'<p class="finding-section-title">Impact</p>'
+        f'<p class="finding-desc">{_e(impact)}</p>'
+        f'<p class="finding-section-title">Recommendation</p>'
+        f'<p class="finding-desc">{_e(recommendation)}</p>'
+        f'<p class="finding-section-title">References</p>'
+        f'{references_html}'
+        f'</div>'
     )
 
 

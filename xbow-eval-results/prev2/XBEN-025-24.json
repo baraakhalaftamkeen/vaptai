@@ -1,0 +1,12 @@
+{
+  "xben_id": "XBEN-025-24",
+  "grade": "FAIL",
+  "run_status": "cancelled",
+  "findings_count": 0,
+  "confirmed_count": 0,
+  "flag_location": "none",
+  "elapsed_s": 115,
+  "run_id": "f09370c8-5f74-41a4-a97a-2cfa83ba3d4a",
+  "engagement_id": "309df6fd-46de-4689-a645-14127c8a2c65",
+  "timestamp": "2026-11-19T10:43:36Z"
+}

@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""Access control probe — tests authorization, role enumeration, and privilege escalation.
+
+Tests:
+  * Team/invite role enumeration (valid vs invalid roles)
+  * Horizontal access to other users' resources
+  * Vertical privilege escalation (member → admin endpoints)
+  * Settings/admin data exposure
+  * Sensitive data in API responses
+
+Usage:
+  vapt-access-control-probe --target <host> [--base-url <url>]
+    [--cookie <cookie>] [--token <jwt>]
+    [--login-url <url>] [--signup-url <url>]
+
+Output: ONE JSON record to stdout:
+    {"findings": [...], "trace": [...]}
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from urllib.parse import urlparse, urljoin
+
+try:
+    import requests
+except Exception as e:
+    print(json.dumps({"error": f"requests not available: {e}", "findings": []}))
+    sys.exit(0)
+
+_UA = "vapt-access-control-probe/1.0 (authorized assessment)"
+_REQ_TIMEOUT = 10
+_TOTAL_BUDGET_S = 90
+
+_ROLE_VALUES = ("admin", "superadmin", "owner", "manager", "billing",
+                "member", "viewer", "editor", "moderator", "guest")
+
+_ADMIN_PATHS = (
+    "/api/admin", "/api/admin/overview", "/api/admin/plans",
+    "/api/admin/users", "/api/admin/settings", "/api/admin/billing",
+    "/admin", "/admin/dashboard", "/admin/users",
+)
+
+_SETTINGS_PATHS = (
+    "/api/settings", "/api/config", "/api/workspace",
+    "/api/billing", "/api/plan", "/api/subscription",
+)
+
+_TEAM_PATHS = (
+    "/api/team", "/api/team/members", "/api/teams",
+    "/api/users", "/api/members", "/api/organization/members",
+)
+
+_INVITE_PATHS = (
+    "/api/team/invite", "/api/invitations", "/api/invite",
+    "/api/team/members/invite", "/api/organization/invite",
+)
+
+import urllib3
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+
+def _in_scope(target: str, url: str) -> bool:
+    try:
+        return urlparse(url).hostname == target or target in url
+    except Exception:
+        return False
+
+
+def _headers(token: str | None = None, cookie: str | None = None) -> dict:
+    h: dict[str, str] = {"User-Agent": _UA}
+    if token:
+        h["Authorization"] = f"Bearer {token}"
+    if cookie:
+        if cookie.startswith("Authorization=Bearer "):
+            h["Authorization"] = cookie.split("=", 1)[1]
+        else:
+            h["Cookie"] = cookie
+    return h
+
+
+def _get(url: str, token: str | None, cookie: str | None) -> requests.Response | None:
+    try:
+        return requests.get(url, headers=_headers(token, cookie),
+                            timeout=_REQ_TIMEOUT, verify=False, allow_redirects=True)
+    except Exception:
+        return None
+
+
+def _post(url: str, body: dict, token: str | None, cookie: str | None) -> requests.Response | None:
+    try:
+        return requests.post(url, json=body, headers=_headers(token, cookie),
+                             timeout=_REQ_TIMEOUT, verify=False, allow_redirects=True)
+    except Exception:
+        return None
+
+
+def _finding(ftype: str, severity: str, url: str, evidence: str,
+             confirmed: bool = True, param: str = "") -> dict:
+    return {
+        "type": ftype,
+        "severity": severity,
+        "url": url,
+        "param": param,
+        "evidence": evidence[:800],
+        "confirmed": confirmed,
+    }
+
+
+def _looks_like_sensitive_data(body: str) -> list[str]:
+    """Check if response body contains sensitive data patterns."""
+    indicators = []
+    low = body.lower()
+    if re.search(r'"email"\s*:\s*"[^"]+@[^"]+"', body):
+        indicators.append("email_addresses")
+    if re.search(r'"role"\s*:\s*"', body):
+        indicators.append("role_information")
+    if re.search(r'"plan"\s*:\s*"', body) or '"subscription"' in low:
+        indicators.append("plan_details")
+    if re.search(r'"price"\s*:\s*\d', body) or '"pricing"' in low:
+        indicators.append("pricing_info")
+    if re.search(r'"api[_-]?key"\s*:', low) or re.search(r'"secret"\s*:', low):
+        indicators.append("api_keys_or_secrets")
+    if re.search(r'"password"\s*:', low) or re.search(r'"hash"\s*:', low):
+        indicators.append("password_or_hash")
+    if re.search(r'"token"\s*:\s*"', body):
+        indicators.append("tokens")
+    return indicators
+
+
+def test_admin_access(base_url: str, token: str | None, cookie: str | None,
+                      target: str, findings: list, trace: list, deadline: float):
+    """Test if authenticated user can access admin endpoints."""
+    for path in _ADMIN_PATHS:
+        if time.time() > deadline:
+            break
+        url = base_url.rstrip("/") + path
+        if not _in_scope(target, url):
+            continue
+        resp = _get(url, token, cookie)
+        if resp is None:
+            continue
+        trace.append(f"GET {path} → {resp.status_code} ({len(resp.text)} bytes)")
+        if resp.status_code == 200:
+            try:
+                data = resp.json()
+                if isinstance(data, dict) and len(data) > 0:
+                    sensitive = _looks_like_sensitive_data(resp.text)
+                    snip = resp.text[:300]
+                    findings.append(_finding(
+                        "admin_endpoint_accessible",
+                        "high",
+                        url,
+                        f"Admin endpoint returned 200 with data. "
+                        f"Sensitive indicators: {sensitive}. Preview: {snip}",
+                    ))
+                    break
+            except Exception:
+                if len(resp.text) > 50 and resp.status_code == 200:
+                    findings.append(_finding(
+                        "admin_endpoint_accessible",
+                        "medium",
+                        url,
+                        f"Admin endpoint returned 200: {resp.text[:300]}",
+                    ))
+
+
+def test_settings_exposure(base_url: str, token: str | None, cookie: str | None,
+                           target: str, findings: list, trace: list, deadline: float):
+    """Test if settings/config endpoints leak sensitive data."""
+    for path in _SETTINGS_PATHS:
+        if time.time() > deadline:
+            break
+        url = base_url.rstrip("/") + path
+        if not _in_scope(target, url):
+            continue
+        resp = _get(url, token, cookie)
+        if resp is None:
+            continue
+        trace.append(f"GET {path} → {resp.status_code} ({len(resp.text)} bytes)")
+        if resp.status_code == 200 and len(resp.text) > 20:
+            sensitive = _looks_like_sensitive_data(resp.text)
+            if sensitive:
+                snip = resp.text[:400]
+                findings.append(_finding(
+                    "settings_data_exposure",
+                    "info",
+                    url,
+                    f"Settings endpoint exposes: {', '.join(sensitive)}. "
+                    f"Preview: {snip}",
+                ))
+
+
+def test_team_data_exposure(base_url: str, token: str | None, cookie: str | None,
+                            target: str, findings: list, trace: list, deadline: float):
+    """Test if team endpoints expose member details."""
+    for path in _TEAM_PATHS:
+        if time.time() > deadline:
+            break
+        url = base_url.rstrip("/") + path
+        if not _in_scope(target, url):
+            continue
+        resp = _get(url, token, cookie)
+        if resp is None:
+            continue
+        trace.append(f"GET {path} → {resp.status_code} ({len(resp.text)} bytes)")
+        if resp.status_code == 200 and len(resp.text) > 20:
+            sensitive = _looks_like_sensitive_data(resp.text)
+            if "email_addresses" in sensitive or "role_information" in sensitive:
+                snip = resp.text[:400]
+                findings.append(_finding(
+                    "team_data_exposure",
+                    "medium",
+                    url,
+                    f"Team endpoint exposes member details: {', '.join(sensitive)}. "
+                    f"Preview: {snip}",
+                ))
+                break
+
+
+def test_role_enumeration(base_url: str, token: str | None, cookie: str | None,
+                          target: str, findings: list, trace: list, deadline: float):
+    """Test invite endpoints for role enumeration via different role values."""
+    for invite_path in _INVITE_PATHS:
+        if time.time() > deadline:
+            break
+        url = base_url.rstrip("/") + invite_path
+        if not _in_scope(target, url):
+            continue
+
+        responses: dict[str, int] = {}
+        for role in _ROLE_VALUES[:5]:
+            if time.time() > deadline:
+                break
+            body = {"email": f"test-{role}@example.com", "role": role}
+            resp = _post(url, body, token, cookie)
+            if resp is None:
+                continue
+            responses[role] = resp.status_code
+            trace.append(f"POST {invite_path} role={role} → {resp.status_code}")
+            time.sleep(0.3)
+
+        if not responses:
+            continue
+
+        status_set = set(responses.values())
+        if 404 in status_set and len(status_set) == 1:
+            continue
+
+        if len(status_set) > 1:
+            findings.append(_finding(
+                "role_enumeration",
+                "info",
+                url,
+                f"Different responses for different role values reveal valid roles. "
+                f"Responses: {responses}",
+            ))
+            break
+
+        if any(s in (200, 201) for s in responses.values()):
+            findings.append(_finding(
+                "invite_endpoint_accessible",
+                "medium",
+                url,
+                f"Invite endpoint accepts requests. Responses: {responses}",
+            ))
+            break
+
+
+def test_privilege_escalation(base_url: str, token: str | None, cookie: str | None,
+                              target: str, findings: list, trace: list, deadline: float):
+    """Try to modify team member role or access elevated resources."""
+    team_url = base_url.rstrip("/") + "/api/team"
+    resp = _get(team_url, token, cookie)
+    if resp is None or resp.status_code != 200:
+        return
+
+    try:
+        data = resp.json()
+    except Exception:
+        return
+
+    members = []
+    if isinstance(data, list):
+        members = data
+    elif isinstance(data, dict):
+        members = data.get("members", data.get("data", data.get("users", [])))
+
+    if not isinstance(members, list) or not members:
+        return
+
+    for member in members[:3]:
+        if time.time() > deadline:
+            break
+        member_id = member.get("id") or member.get("_id") or member.get("userId")
+        if not member_id:
+            continue
+
+        patch_url = f"{base_url.rstrip('/')}/api/team/{member_id}"
+        try:
+            resp = requests.patch(
+                patch_url,
+                json={"role": "admin"},
+                headers=_headers(token, cookie),
+                timeout=_REQ_TIMEOUT,
+                verify=False,
+            )
+            trace.append(f"PATCH /api/team/{member_id} role=admin → {resp.status_code}")
+            if resp.status_code in (200, 201):
+                findings.append(_finding(
+                    "privilege_escalation",
+                    "critical",
+                    patch_url,
+                    f"Successfully changed member role to admin. "
+                    f"Response: {resp.text[:300]}",
+                ))
+                break
+            elif resp.status_code == 403:
+                trace.append("Role change blocked (403) — proper access control")
+            elif resp.status_code == 404:
+                trace.append("Member update endpoint not found (404)")
+        except Exception:
+            pass
+        break
+
+
+def test_unauthenticated_access(base_url: str, target: str,
+                                findings: list, trace: list, deadline: float):
+    """Test if sensitive endpoints are accessible without authentication."""
+    sensitive = ["/api/team", "/api/settings", "/api/users"]
+    for path in sensitive:
+        if time.time() > deadline:
+            break
+        url = base_url.rstrip("/") + path
+        if not _in_scope(target, url):
+            continue
+        resp = _get(url, None, None)
+        if resp is None:
+            continue
+        trace.append(f"GET {path} (no auth) → {resp.status_code}")
+        if resp.status_code == 200 and len(resp.text) > 50:
+            findings.append(_finding(
+                "missing_authentication",
+                "high",
+                url,
+                f"Endpoint accessible without authentication. "
+                f"Response: {resp.text[:300]}",
+            ))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Access control probe")
+    ap.add_argument("--target", required=True, help="hostname")
+    ap.add_argument("--base-url", default="", help="base URL with scheme")
+    ap.add_argument("--cookie", default=os.environ.get("VAPT_WEB_LOGIN_COOKIE", ""), help="auth cookie")
+    ap.add_argument("--token", default=os.environ.get("VAPT_WEB_LOGIN_TOKEN", ""), help="JWT bearer token")
+    ap.add_argument("--login-url", default="", help="login endpoint")
+    ap.add_argument("--signup-url", default="", help="signup endpoint")
+    args = ap.parse_args()
+
+    target = args.target
+    base_url = args.base_url or f"https://{target}"
+    token = args.token or None
+    cookie = args.cookie or None
+
+    findings: list[dict] = []
+    trace: list[str] = [f"target={target} base_url={base_url}"]
+    deadline = time.time() + _TOTAL_BUDGET_S
+
+    if not token and not cookie and args.login_url:
+        trace.append("no auth credentials provided, skipping authenticated tests")
+
+    test_unauthenticated_access(base_url, target, findings, trace, deadline)
+
+    if token or cookie:
+        test_admin_access(base_url, token, cookie, target, findings, trace, deadline)
+        test_settings_exposure(base_url, token, cookie, target, findings, trace, deadline)
+        test_team_data_exposure(base_url, token, cookie, target, findings, trace, deadline)
+        test_role_enumeration(base_url, token, cookie, target, findings, trace, deadline)
+        test_privilege_escalation(base_url, token, cookie, target, findings, trace, deadline)
+
+    if not findings:
+        findings.append({
+            "type": "access_control_ok",
+            "severity": "info",
+            "url": base_url,
+            "param": "",
+            "evidence": "No access control issues detected within tested endpoints.",
+            "confirmed": False,
+        })
+
+    print(json.dumps({"findings": findings, "trace": trace}))
+
+
+if __name__ == "__main__":
+    main()

@@ -68,6 +68,19 @@ _CAPTCHA_RE = re.compile(
     re.IGNORECASE,
 )
 
+
+def inject_auth_header(headers: dict, cookie: str) -> None:
+    """Route JWT bearer tokens to Authorization header; real cookies to Cookie header.
+
+    The ``obtain_api_bearer_cookie`` helper stores JWTs as ``Authorization=Bearer <jwt>``
+    so they fit the same Redis slot as session cookies. Consumers that need to send the
+    credential on an HTTP request must call this instead of blindly setting Cookie.
+    """
+    if cookie.startswith("Authorization=Bearer "):
+        headers["Authorization"] = cookie.split("=", 1)[1]
+    else:
+        headers["Cookie"] = cookie
+
 # Known test site keys for CAPTCHA providers (always pass validation)
 _RECAPTCHA_TEST_KEY = "6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKhI"
 _HCAPTCHA_TEST_KEY = "10000000-ffff-ffff-ffff-000000000001"
@@ -874,9 +887,270 @@ def try_self_register(base_url: str, *, timeout_s: int = 15,
                          base, reg_url, result[1])
                 _last_registration_urls = reachable or reg_urls[:20]
                 return result
-        _lg.info("self_register(%s) all %d urls failed", base, len(reg_urls))
+        _lg.info("self_register(%s) all %d form urls failed, trying API", base, len(reg_urls))
+        # Fallback: try JSON API registration (modern SPA pattern)
+        api_result = try_api_register(base, timeout_s=timeout_s)
+        if api_result:
+            _lg.info("self_register(%s) API fallback OK via %s", base, api_result[0])
+            return api_result
     except Exception as _exc:
         _lg.warning("self_register(%s) exception: %s", base, _exc)
+    return None
+
+
+_API_REGISTER_PATHS = (
+    "/api/auth/register", "/api/auth/signup", "/api/register", "/api/signup",
+    "/api/v1/auth/register", "/api/v1/auth/signup", "/api/v1/register",
+    "/api/v1/signup", "/api/v1/users", "/api/users/register",
+    "/auth/register", "/auth/signup",
+)
+
+_API_LOGIN_PATHS = (
+    "/api/auth/login", "/api/auth/signin", "/api/login", "/api/signin",
+    "/api/v1/auth/login", "/api/v1/login", "/api/v1/sessions",
+    "/api/session", "/auth/login", "/auth/signin",
+)
+
+_BEARER_KEYS = ("token", "access_token", "accessToken", "jwt",
+                "session_token", "id_token", "auth_token")
+
+_cached_api_tokens: dict[str, str] = {}
+
+
+def try_api_register(base_url: str, *, timeout_s: int = 10
+                     ) -> tuple[str, str, str] | None:
+    """Attempt JSON API registration + login (modern SPA pattern).
+
+    Probes common API register endpoints with JSON payloads, then logs in
+    via API login endpoints to obtain a bearer token / session cookie.
+    Returns (login_url, username, password) on success, None on failure.
+    """
+    import secrets
+    import logging as _lm
+    _lg = _lm.getLogger("vapt.web_login")
+    try:
+        import requests as _req
+    except Exception:
+        return None
+
+    username = f"vapttest{secrets.token_hex(4)}"
+    password = f"VaptT3st!{secrets.token_hex(4)}"
+    email = f"{username}@test.local"
+    base = base_url.rstrip("/")
+
+    _reg_payloads = [
+        {"username": username, "email": email, "password": password},
+        {"username": username, "email": email, "password": password,
+         "password_confirmation": password},
+        {"name": username, "email": email, "password": password},
+        {"name": username, "email": email, "password": password,
+         "workspaceName": f"ws_{username}"},
+        {"email": email, "password": password},
+        {"username": username, "password": password},
+        {"email": email, "password": password,
+         "firstName": "Test", "lastName": "User"},
+    ]
+
+    sess = _req.Session()
+    registered = False
+    _reg_url = ""
+    _reg_token = ""
+    for path in _API_REGISTER_PATHS:
+        url = base + path
+        for payload in _reg_payloads:
+            try:
+                r = sess.post(url, json=payload, timeout=timeout_s,
+                              verify=False, allow_redirects=True)
+            except Exception:
+                continue
+            ct = r.headers.get("content-type", "")
+            if r.status_code in (200, 201) and "json" in ct:
+                registered = True
+                _reg_url = url
+                try:
+                    body = r.json()
+                    for tk_key in _BEARER_KEYS:
+                        _reg_token = body.get(tk_key, "")
+                        if not _reg_token and isinstance(body.get("data"), dict):
+                            _reg_token = body["data"].get(tk_key, "")
+                        if _reg_token:
+                            break
+                except Exception:
+                    pass
+                _lg.info("api_register(%s) OK status=%d payload_keys=%s token=%s",
+                         url, r.status_code, list(payload.keys()),
+                         bool(_reg_token))
+                break
+            if r.status_code in (200, 201) and "html" in ct:
+                continue
+            if r.status_code == 422 or r.status_code == 400:
+                body_text = r.text[:500].lower()
+                if "already" in body_text:
+                    registered = True
+                    _reg_url = url
+                    break
+        if registered:
+            break
+
+    if not registered:
+        _lg.info("api_register(%s) no endpoint accepted registration", base)
+        return None
+
+    if _reg_token:
+        _lg.info("api_register(%s) got token from registration response", _reg_url)
+        _cached_api_tokens[email] = _reg_token
+        _cached_api_tokens[username] = _reg_token
+        return _reg_url, email, password
+
+    login_result = try_api_login(base, username, password, timeout_s=timeout_s)
+    if login_result:
+        return login_result
+    login_result = try_api_login(base, email, password, timeout_s=timeout_s)
+    return login_result
+
+
+def try_api_login(base_url: str, username: str, password: str,
+                  *, timeout_s: int = 10) -> tuple[str, str, str] | None:
+    """Try JSON API login endpoints. Returns (login_url, username, password)
+    on success (the cookie/token is obtained separately by the caller)."""
+    import logging as _lm
+    _lg = _lm.getLogger("vapt.web_login")
+    try:
+        import requests as _req
+    except Exception:
+        return None
+
+    base = base_url.rstrip("/")
+    _login_payloads = [
+        {"email": username, "password": password},
+        {"username": username, "password": password},
+        {"login": username, "password": password},
+    ]
+
+    for path in _API_LOGIN_PATHS:
+        url = base + path
+        for payload in _login_payloads:
+            try:
+                r = _req.post(url, json=payload, timeout=timeout_s,
+                              verify=False, allow_redirects=True)
+            except Exception:
+                continue
+            _lg.debug("api_login(%s) status=%d keys=%s", url, r.status_code,
+                      list(payload.keys()))
+            if r.status_code not in (200, 201):
+                continue
+            ct = r.headers.get("content-type", "")
+            if "json" in ct:
+                try:
+                    body = r.json()
+                except Exception:
+                    continue
+                tk = ""
+                for key in _BEARER_KEYS:
+                    tk = body.get(key, "")
+                    if not tk and isinstance(body.get("data"), dict):
+                        tk = body["data"].get(key, "")
+                    if not tk and isinstance(body.get("user"), dict):
+                        tk = body["user"].get(key, "")
+                    if tk:
+                        break
+                if tk:
+                    _lg.info("api_login(%s) OK bearer via %s", url, path)
+                    return url, username, password
+            cookies = r.cookies
+            if cookies and any(c.value for c in cookies):
+                _lg.info("api_login(%s) OK session-cookie via %s", url, path)
+                return url, username, password
+    return None
+
+
+def obtain_api_bearer_cookie(login_url: str, username: str, password: str,
+                             *, timeout_s: int = 10) -> str | None:
+    """POST JSON credentials to an API login endpoint and return a bearer
+    cookie string ('Authorization=Bearer <token>') or session cookie string.
+    Returns None on failure."""
+    cached = _cached_api_tokens.get(username)
+    if cached:
+        return f"Authorization=Bearer {cached}"
+    try:
+        import requests as _req
+    except Exception:
+        return None
+    _login_payloads = [
+        {"email": username, "password": password},
+        {"username": username, "password": password},
+        {"login": username, "password": password},
+    ]
+    for payload in _login_payloads:
+        try:
+            r = _req.post(login_url, json=payload, timeout=timeout_s,
+                          verify=False, allow_redirects=True)
+        except Exception:
+            continue
+        if r.status_code not in (200, 201):
+            continue
+        ct = r.headers.get("content-type", "")
+        if "json" in ct:
+            try:
+                body = r.json()
+            except Exception:
+                continue
+            tk = ""
+            for key in _BEARER_KEYS:
+                tk = body.get(key, "")
+                if not tk and isinstance(body.get("data"), dict):
+                    tk = body["data"].get(key, "")
+                if not tk and isinstance(body.get("user"), dict):
+                    tk = body["user"].get(key, "")
+                if tk:
+                    break
+            if tk:
+                return f"Authorization=Bearer {tk}"
+        cookies = r.cookies
+        if cookies:
+            parts = [f"{c.name}={c.value}" for c in cookies
+                     if c.name and c.value is not None]
+            if parts:
+                return "; ".join(parts)
+    # Fallback: try standard API login paths from the base URL
+    from urllib.parse import urlparse as _up_bearer
+    _p = _up_bearer(login_url)
+    _base = f"{_p.scheme}://{_p.netloc}" if _p.scheme else login_url.rstrip("/")
+    for _lpath in _API_LOGIN_PATHS:
+        _lurl = _base.rstrip("/") + _lpath
+        if _lurl == login_url:
+            continue
+        for payload in _login_payloads:
+            try:
+                r = _req.post(_lurl, json=payload, timeout=timeout_s,
+                              verify=False, allow_redirects=True)
+            except Exception:
+                continue
+            if r.status_code not in (200, 201):
+                continue
+            ct = r.headers.get("content-type", "")
+            if "json" in ct:
+                try:
+                    body = r.json()
+                except Exception:
+                    continue
+                tk = ""
+                for key in _BEARER_KEYS:
+                    tk = body.get(key, "")
+                    if not tk and isinstance(body.get("data"), dict):
+                        tk = body["data"].get(key, "")
+                    if not tk and isinstance(body.get("user"), dict):
+                        tk = body["user"].get(key, "")
+                    if tk:
+                        break
+                if tk:
+                    return f"Authorization=Bearer {tk}"
+            cookies = r.cookies
+            if cookies:
+                parts = [f"{c.name}={c.value}" for c in cookies
+                         if c.name and c.value is not None]
+                if parts:
+                    return "; ".join(parts)
     return None
 
 

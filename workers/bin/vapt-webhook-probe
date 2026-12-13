@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Webhook security probe — tests webhook endpoints for signature verification,
+information disclosure, and forgery potential.
+
+Covers:
+  * Missing webhook signature verification (send unsigned payload, check if accepted)
+  * Webhook endpoint information disclosure (error messages revealing config state)
+  * Common webhook paths discovery (/webhooks/*, /api/webhooks/*, /hooks/*)
+
+Usage:
+  vapt-webhook-probe --target <host>
+    [--base-url <scheme://host:port>]
+    [--paths /webhooks/whatsapp,/hooks/stripe,...]
+
+Output: ONE JSON record to stdout:
+    {"findings": [...], "trace": [...]}
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from urllib.parse import urlparse
+
+try:
+    import requests
+except Exception as e:
+    print(json.dumps({"error": f"requests not available: {e}", "findings": []}))
+    sys.exit(0)
+
+_UA = "vapt-webhook-probe/1.0 (authorized assessment)"
+_REQ_TIMEOUT = 10
+_TOTAL_BUDGET_S = 90
+
+_COMMON_WEBHOOK_PATHS = (
+    "/webhooks/whatsapp", "/webhooks/stripe", "/webhooks/github",
+    "/webhooks/slack", "/webhooks/twilio", "/webhooks/sendgrid",
+    "/webhooks/paypal", "/webhooks/shopify", "/webhooks/intercom",
+    "/api/webhooks/whatsapp", "/api/webhooks/stripe", "/api/webhooks/github",
+    "/api/webhooks/slack", "/api/webhooks/twilio", "/api/webhooks/payment",
+    "/hooks/whatsapp", "/hooks/stripe", "/hooks/github",
+    "/hooks/slack", "/hooks/twilio",
+    "/webhook", "/api/webhook", "/hook",
+    "/callbacks/whatsapp", "/callbacks/stripe", "/callbacks/payment",
+    "/api/callbacks/whatsapp", "/api/callbacks/payment",
+)
+
+_SIG_DISCLOSURE_MARKERS = (
+    "signature verification is not configured",
+    "signature verification failed",
+    "invalid signature", "missing signature",
+    "webhook secret not configured", "secret not set",
+    "signature mismatch", "hmac verification",
+    "x-hub-signature", "x-whatsapp-signature",
+    "webhook_secret", "signing_secret",
+    "verification not configured", "verification is disabled",
+)
+
+_FORGERY_PAYLOADS = [
+    {"event": "test", "data": {"message": "probe"}},
+    {"object": "event", "type": "test.probe", "data": {}},
+    {"Type": "test", "Message": "probe", "Timestamp": "1234567890"},
+]
+
+
+def _in_scope(target: str, url: str) -> bool:
+    try:
+        return urlparse(url).hostname == target
+    except Exception:
+        return False
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Webhook security probe")
+    ap.add_argument("--target", required=True)
+    ap.add_argument("--base-url", default="")
+    ap.add_argument("--paths", default="")
+    ap.add_argument("--cookie", default=os.environ.get("VAPT_WEB_LOGIN_COOKIE", ""))
+    args = ap.parse_args()
+
+    target = args.target.strip()
+    base_url = args.base_url.strip()
+    if base_url == "__NONE__":
+        base_url = ""
+    if not base_url:
+        base_url = f"https://{target}"
+    extra_paths_raw = args.paths.strip()
+    if extra_paths_raw == "__NONE__":
+        extra_paths_raw = ""
+    extra_paths = [p.strip() for p in extra_paths_raw.split(",") if p.strip()] if extra_paths_raw else []
+    cookie = (args.cookie or "").strip()
+
+    try:
+        requests.packages.urllib3.disable_warnings()
+    except Exception:
+        pass
+
+    all_paths = list(dict.fromkeys(extra_paths + list(_COMMON_WEBHOOK_PATHS)))
+    findings: list[dict] = []
+    trace: list[dict] = []
+    t_start = time.time()
+    discovered_webhooks: list[str] = []
+
+    for path in all_paths:
+        if time.time() - t_start >= _TOTAL_BUDGET_S:
+            break
+        url = base_url + path
+        if not _in_scope(target, url):
+            continue
+
+        headers_base = {"User-Agent": _UA, "Accept": "*/*",
+                        "Content-Type": "application/json"}
+
+        try:
+            r = requests.post(url, json=_FORGERY_PAYLOADS[0],
+                              headers=headers_base, timeout=_REQ_TIMEOUT,
+                              allow_redirects=False, verify=False)
+        except Exception as e:
+            trace.append({"path": path, "status": 0,
+                          "error": str(e)[:120]})
+            continue
+
+        status = r.status_code
+        body = (r.text or "")[:2048]
+        body_lower = body.lower()
+        trace.append({"path": path, "status": status,
+                       "body_len": len(body)})
+
+        is_express_404 = "Cannot POST" in body or "Cannot GET" in body
+        if status == 404 or is_express_404:
+            continue
+
+        discovered_webhooks.append(path)
+
+        for marker in _SIG_DISCLOSURE_MARKERS:
+            if marker in body_lower:
+                findings.append({
+                    "type": "webhook_signature_not_configured",
+                    "severity": "medium",
+                    "url": url,
+                    "evidence": (f"POST {path} → {status}: "
+                                 f"Response contains '{marker}'. "
+                                 f"Attacker can forge webhook callbacks."),
+                    "confirmed": True,
+                })
+                break
+
+        if status in (200, 201, 202, 204):
+            has_signature_header = False
+            for h in ("x-hub-signature", "x-hub-signature-256",
+                      "x-whatsapp-signature", "stripe-signature",
+                      "x-slack-signature", "x-twilio-signature"):
+                if h in [k.lower() for k in (r.request.headers or {}).keys()]:
+                    has_signature_header = True
+                    break
+            if not has_signature_header:
+                already_found = any(f.get("url") == url and
+                                    f.get("type") == "webhook_signature_not_configured"
+                                    for f in findings)
+                if not already_found:
+                    findings.append({
+                        "type": "webhook_accepts_unsigned",
+                        "severity": "medium",
+                        "url": url,
+                        "evidence": (f"POST {path} → {status}: "
+                                     f"Webhook accepted unsigned payload (no "
+                                     f"signature header sent). Forged callbacks "
+                                     f"may be processed."),
+                        "confirmed": True,
+                    })
+
+        server_hdr = r.headers.get("Server", "")
+        if server_hdr and server_hdr.lower() not in ("cloudflare",):
+            already_nginx = any(f.get("type") == "server_disclosure_webhook"
+                                for f in findings)
+            if not already_nginx:
+                findings.append({
+                    "type": "server_disclosure_webhook",
+                    "severity": "low",
+                    "url": url,
+                    "evidence": f"Webhook path reveals server: {server_hdr}",
+                    "confirmed": True,
+                })
+
+    if discovered_webhooks:
+        trace.append({"discovered_webhooks": discovered_webhooks})
+
+    print(json.dumps({"findings": findings, "trace": trace}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

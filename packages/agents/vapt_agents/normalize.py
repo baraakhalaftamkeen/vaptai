@@ -271,7 +271,9 @@ def normalize(tool_id: str, result_observations: list[dict]) -> list[Observation
         return _xxe_probe(text)
     if tool_id == "dom_xss_probe":
         return _dom_xss_probe(text)
-    if tool_id in ("nosqli_probe", "session_probe", "csrf_probe", "pii_probe", "ssjs_probe", "auth_bypass_probe"):
+    if tool_id in ("nosqli_probe", "session_probe", "csrf_probe", "pii_probe", "ssjs_probe", "auth_bypass_probe",
+                    "auth_lifecycle_probe", "webhook_probe", "api_audit_probe",
+                    "ssrf_probe", "access_control_probe"):
         return _json_findings_probe(text, tool_id)
     if tool_id == "wafw00f":
         return _wafw00f_scan(text)
@@ -1222,8 +1224,12 @@ def _json_findings_probe(text: str, tool_id: str) -> list[Observation]:
         url = str(f.get("url", ""))[:300]
         param = str(f.get("param", ""))[:64]
         evidence = str(f.get("evidence", ""))[:500]
-        title = f"{tool_id}: {ftype} at {url} (param {param})" if confirmed \
-            else f"{tool_id}: no issue detected at {url}"
+        if confirmed:
+            title = f"{tool_id}: {ftype} at {url}"
+            if param:
+                title += f" (param {param})"
+        else:
+            title = f"{tool_id}: no issue detected at {url}"
         out.append(Observation(tool_id, title[:300], sev, {
             "class": ftype,
             "url": url,

@@ -6,6 +6,8 @@ import { useRouter } from "next/navigation";
 import {
   api,
   type DiscoveryData,
+  type ExplorationFact,
+  type ExplorationGraph,
   type Finding,
   type FindingEnrichment,
   type Observation,
@@ -13,6 +15,7 @@ import {
   type RetestComparison,
   type Run,
   type RunEvent,
+  type SkillUsageOut,
 } from "@/lib/api";
 import {
   Button,
@@ -111,7 +114,7 @@ const RESOLUTION_OPTIONS = [
   { value: "false_positive", label: "False positive" },
 ];
 
-type Tab = "overview" | "ledger" | "graph" | "discovery";
+type Tab = "overview" | "ledger" | "graph" | "discovery" | "exploration" | "skills";
 
 /* -------------------------------------------------------------------------- */
 /*  Helpers                                                                    */
@@ -170,6 +173,8 @@ function TabBar({ active, onChange, counts }: {
     { id: "overview", label: "Overview", badge: counts.findings },
     { id: "ledger", label: "Ledger", badge: counts.events },
     { id: "graph", label: "Agent graph" },
+    { id: "exploration", label: "Exploration" },
+    { id: "skills", label: "Skills used" },
     { id: "discovery", label: "Discovery" },
   ];
   return (
@@ -1073,6 +1078,417 @@ function DiscoveryPanel({ title, count, slug, data, children }: {
 }
 
 /* -------------------------------------------------------------------------- */
+/*  Exploration tab                                                            */
+/* -------------------------------------------------------------------------- */
+
+const KIND_COLORS: Record<string, string> = {
+  fact: "bg-blue-500/15 text-blue-400 border-blue-500/30",
+  finding: "bg-red-500/15 text-red-400 border-red-500/30",
+  goal: "bg-emerald-500/15 text-emerald-400 border-emerald-500/30",
+  hint: "bg-amber-500/15 text-amber-400 border-amber-500/30",
+  intent: "bg-purple-500/15 text-purple-400 border-purple-500/30",
+  task: "bg-cyan-500/15 text-cyan-400 border-cyan-500/30",
+  digest: "bg-pink-500/15 text-pink-400 border-pink-500/30",
+};
+
+const REL_COLORS: Record<string, string> = {
+  derived_from: "text-indigo-400",
+  related: "text-ink-3",
+  yields: "text-amber-400",
+};
+
+function ExplorationTab({ runId }: { runId: string }) {
+  const [facts, setFacts] = useState<ExplorationFact[]>([]);
+  const [graph, setGraph] = useState<ExplorationGraph | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [view, setView] = useState<"list" | "graph">("list");
+  const [filterPhase, setFilterPhase] = useState("");
+  const [filterKind, setFilterKind] = useState("");
+
+  useEffect(() => {
+    Promise.all([
+      api.explorationFacts(runId),
+      api.explorationGraph(runId),
+    ])
+      .then(([f, g]) => { setFacts(f); setGraph(g); })
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  }, [runId]);
+
+  if (loading) {
+    return (
+      <div className="flex items-center gap-2 text-sm text-ink-2 py-6">
+        <Spinner className="w-4 h-4" /> Loading exploration data…
+      </div>
+    );
+  }
+
+  if (facts.length === 0) {
+    return <Empty>No exploration facts recorded yet. Facts appear as the scan progresses through phases.</Empty>;
+  }
+
+  const phases = [...new Set(facts.map((f) => f.phase))];
+  const kinds = [...new Set(facts.map((f) => f.kind))];
+
+  const filtered = facts
+    .filter((f) => !filterPhase || f.phase === filterPhase)
+    .filter((f) => !filterKind || f.kind === filterKind);
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="flex gap-0.5 bg-surface-2 border border-line rounded-md p-0.5">
+          <button
+            onClick={() => setView("list")}
+            className={`px-3 py-1 text-xs rounded ${view === "list" ? "bg-primary text-white" : "text-ink-3 hover:text-ink"}`}
+          >
+            List
+          </button>
+          <button
+            onClick={() => setView("graph")}
+            className={`px-3 py-1 text-xs rounded ${view === "graph" ? "bg-primary text-white" : "text-ink-3 hover:text-ink"}`}
+          >
+            Graph
+          </button>
+        </div>
+        <select
+          value={filterPhase}
+          onChange={(e) => setFilterPhase(e.target.value)}
+          className="h-7 rounded bg-surface-2 border border-line text-xs text-ink px-2 pr-6 appearance-none focus:outline-none focus:border-primary"
+        >
+          <option value="">All phases</option>
+          {phases.map((p) => <option key={p} value={p}>{p}</option>)}
+        </select>
+        <select
+          value={filterKind}
+          onChange={(e) => setFilterKind(e.target.value)}
+          className="h-7 rounded bg-surface-2 border border-line text-xs text-ink px-2 pr-6 appearance-none focus:outline-none focus:border-primary"
+        >
+          <option value="">All kinds</option>
+          {kinds.map((k) => <option key={k} value={k}>{k}</option>)}
+        </select>
+        <span className="text-2xs text-ink-3 tnum ml-auto">{filtered.length} fact{filtered.length !== 1 ? "s" : ""}</span>
+      </div>
+
+      {view === "list" ? (
+        <Panel title="Exploration facts" meta={`${filtered.length}`}>
+          {filtered.map((fact) => (
+            <ExplorationFactCard key={fact.id} fact={fact} />
+          ))}
+        </Panel>
+      ) : (
+        <Panel title="Exploration graph">
+          <ExplorationGraphView graph={graph} filterPhase={filterPhase} filterKind={filterKind} />
+        </Panel>
+      )}
+    </div>
+  );
+}
+
+function ExplorationFactCard({ fact }: { fact: ExplorationFact }) {
+  const [open, setOpen] = useState(false);
+  const kindCls = KIND_COLORS[fact.kind] ?? "bg-surface-2 text-ink-3 border-line";
+
+  return (
+    <div className="px-4 py-3 border-b border-line last:border-0">
+      <button type="button" onClick={() => setOpen((v) => !v)} className="w-full text-left">
+        <div className="flex items-center gap-2 flex-wrap mb-1">
+          <span className={`inline-block px-2 py-0.5 rounded text-2xs font-medium border ${kindCls}`}>
+            {fact.kind}
+          </span>
+          <span className="inline-block px-2 py-0.5 rounded text-2xs font-medium bg-surface-2 text-ink-3 border border-line">
+            {fact.phase}
+          </span>
+          <span className="text-2xs text-ink-3">{fact.confidence}</span>
+          {fact.source_tool && (
+            <span className="mono text-2xs px-1.5 py-0.5 rounded bg-surface-2 border border-line text-ink-2">
+              {fact.source_tool}
+            </span>
+          )}
+          <span className="ml-auto text-2xs text-ink-3 tnum">
+            {new Date(fact.created_at).toLocaleTimeString()}
+          </span>
+          <span className="text-2xs text-ink-3">{open ? "▴" : "▾"}</span>
+        </div>
+        <div className="text-sm text-ink">{fact.summary}</div>
+      </button>
+      {open && (
+        <div className="mt-2 space-y-2 pl-2 border-l-2 border-line ml-1">
+          {fact.detail && (
+            <div>
+              <div className="text-2xs text-ink-3 uppercase tracking-wider mb-0.5">Detail</div>
+              <div className="text-xs text-ink-2 whitespace-pre-wrap">{fact.detail}</div>
+            </div>
+          )}
+          {fact.evidence && (
+            <div>
+              <div className="text-2xs text-ink-3 uppercase tracking-wider mb-0.5">Evidence</div>
+              <pre className="text-2xs mono text-ink-2 bg-surface-2 border border-line rounded px-2 py-1 overflow-x-auto max-h-48 whitespace-pre-wrap">
+                {fact.evidence}
+              </pre>
+            </div>
+          )}
+          {fact.tags.length > 0 && (
+            <div className="flex flex-wrap gap-1">
+              {fact.tags.map((t) => (
+                <span key={t} className="text-2xs px-1.5 py-0.5 rounded bg-surface-2 border border-line text-ink-3">{t}</span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const KIND_ACCENT: Record<string, string> = {
+  fact: "#3b82f6",
+  finding: "#ef4444",
+  goal: "#10b981",
+  hint: "#f59e0b",
+  intent: "#a855f7",
+  task: "#06b6d4",
+  digest: "#ec4899",
+};
+
+const PHASE_COLORS: Record<string, string> = {
+  intake: "#6366f1",
+  planning: "#8b5cf6",
+  recon: "#0ea5e9",
+  scan: "#f59e0b",
+  probe: "#ef4444",
+  validate: "#10b981",
+  webvuln: "#ec4899",
+  attack: "#ef4444",
+  remediate: "#10b981",
+  analysis: "#8b5cf6",
+  report: "#6366f1",
+};
+
+function ExplorationGraphView({
+  graph,
+  filterPhase,
+  filterKind,
+}: {
+  graph: ExplorationGraph | null;
+  filterPhase: string;
+  filterKind: string;
+}) {
+  if (!graph || graph.nodes.length === 0) {
+    return <div className="px-4 py-6 text-xs text-ink-3 text-center">No graph data available.</div>;
+  }
+
+  const filteredNodes = graph.nodes
+    .filter((n) => !filterPhase || n.phase === filterPhase)
+    .filter((n) => !filterKind || n.kind === filterKind);
+  const nodeIds = new Set(filteredNodes.map((n) => n.id));
+  const filteredEdges = graph.edges.filter((e) => nodeIds.has(e.src) && nodeIds.has(e.dst));
+
+  const phaseGroups: Record<string, ExplorationFact[]> = {};
+  for (const n of filteredNodes) {
+    (phaseGroups[n.phase] ??= []).push(n);
+  }
+
+  const NODE_W = 280;
+  const NODE_H = 56;
+  const COL_W = 320;
+  const ROW_H = 72;
+  const PAD_X = 32;
+  const PAD_Y = 56;
+  const HEADER_H = 32;
+
+  const nodePositions: Record<string, { x: number; y: number; cx: number; cy: number }> = {};
+  const phases = Object.keys(phaseGroups);
+  phases.forEach((phase, col) => {
+    phaseGroups[phase].forEach((node, row) => {
+      const x = PAD_X + col * COL_W;
+      const y = PAD_Y + HEADER_H + row * ROW_H;
+      nodePositions[node.id] = { x, y, cx: x + NODE_W / 2, cy: y + NODE_H / 2 };
+    });
+  });
+
+  const maxRows = Math.max(...Object.values(phaseGroups).map((g) => g.length), 1);
+  const svgW = PAD_X * 2 + phases.length * COL_W;
+  const svgH = PAD_Y + HEADER_H + maxRows * ROW_H + 24;
+
+  return (
+    <div className="overflow-auto" style={{ maxHeight: "65vh" }}>
+      <svg width={svgW} height={svgH} className="text-ink" style={{ minWidth: svgW }}>
+        <defs>
+          <marker id="arrow-derived" markerWidth="7" markerHeight="5" refX="7" refY="2.5" orient="auto">
+            <path d="M0,0 L7,2.5 L0,5" fill="none" stroke="#818cf8" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" />
+          </marker>
+          <marker id="arrow-yields" markerWidth="7" markerHeight="5" refX="7" refY="2.5" orient="auto">
+            <path d="M0,0 L7,2.5 L0,5" fill="none" stroke="#fbbf24" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" />
+          </marker>
+          <marker id="arrow-related" markerWidth="7" markerHeight="5" refX="7" refY="2.5" orient="auto">
+            <path d="M0,0 L7,2.5 L0,5" fill="none" stroke="var(--ink-3)" strokeWidth="1" strokeLinecap="round" strokeLinejoin="round" />
+          </marker>
+        </defs>
+
+        {/* Phase column headers */}
+        {phases.map((phase, i) => {
+          const hx = PAD_X + i * COL_W;
+          const color = PHASE_COLORS[phase] ?? "#6b7280";
+          const count = phaseGroups[phase].length;
+          return (
+            <g key={phase}>
+              <rect x={hx} y={PAD_Y - 8} width={NODE_W} height={HEADER_H} rx="6"
+                fill={color} opacity={0.12} />
+              <rect x={hx} y={PAD_Y - 8} width={3} height={HEADER_H} rx="1.5" fill={color} opacity={0.7} />
+              <text x={hx + 14} y={PAD_Y + 11} style={{ fontSize: 11, fontWeight: 600, fill: color, textTransform: "uppercase" as const, letterSpacing: "0.5px" }}>
+                {phase}
+              </text>
+              <text x={hx + NODE_W - 8} y={PAD_Y + 11} textAnchor="end"
+                style={{ fontSize: 10, fill: "var(--ink-3)" }}>
+                {count}
+              </text>
+            </g>
+          );
+        })}
+
+        {/* Edges — curved bezier paths */}
+        {filteredEdges.map((edge, i) => {
+          const a = nodePositions[edge.src];
+          const b = nodePositions[edge.dst];
+          if (!a || !b) return null;
+          const edgeColor = edge.rel === "derived_from" ? "#818cf8"
+            : edge.rel === "yields" ? "#fbbf24" : "var(--ink-3)";
+          const markerId = edge.rel === "derived_from" ? "arrow-derived"
+            : edge.rel === "yields" ? "arrow-yields" : "arrow-related";
+          const dx = b.cx - a.cx;
+          const dy = b.cy - a.cy;
+          const cpx = dx !== 0 ? dx * 0.4 : (dy > 0 ? 40 : -40);
+          const cpy = dy !== 0 ? dy * 0.4 : 0;
+          const d = `M${a.cx},${a.cy} C${a.cx + cpx},${a.cy + cpy} ${b.cx - cpx},${b.cy - cpy} ${b.cx},${b.cy}`;
+          return (
+            <path key={i} d={d} fill="none" stroke={edgeColor} strokeWidth="1.5"
+              strokeDasharray={edge.rel === "related" ? "4 3" : "none"}
+              markerEnd={`url(#${markerId})`} opacity={0.5} />
+          );
+        })}
+
+        {/* Nodes — card style with kind accent */}
+        {filteredNodes.map((node) => {
+          const pos = nodePositions[node.id];
+          if (!pos) return null;
+          const accent = KIND_ACCENT[node.kind] ?? "#6b7280";
+          const titleLimit = 42;
+          const title = node.summary.length > titleLimit
+            ? node.summary.slice(0, titleLimit - 1) + "…"
+            : node.summary;
+          const meta = [node.kind, node.confidence, node.source_tool].filter(Boolean).join(" · ");
+          return (
+            <g key={node.id} transform={`translate(${pos.x}, ${pos.y})`} className="cursor-default">
+              <title>{node.summary}{node.source_tool ? `\nTool: ${node.source_tool}` : ""}{node.detail ? `\n${node.detail}` : ""}</title>
+              <rect width={NODE_W} height={NODE_H} rx="8" className="fill-surface" stroke="var(--line)" strokeWidth="0.5" />
+              <rect width="3" height={NODE_H - 8} x="0" y="4" rx="1.5" fill={accent} opacity={0.85} />
+              <text x="14" y="22" style={{ fontSize: 12, fontWeight: 500, fill: "var(--ink)" }}>
+                {title}
+              </text>
+              <text x="14" y="40" style={{ fontSize: 10, fill: "var(--ink-3)" }}>
+                {meta.length > 48 ? meta.slice(0, 46) + "…" : meta}
+              </text>
+              <circle cx={NODE_W - 14} cy={NODE_H / 2} r="4" fill={accent} opacity={0.25} />
+              <circle cx={NODE_W - 14} cy={NODE_H / 2} r="2" fill={accent} opacity={0.7} />
+            </g>
+          );
+        })}
+      </svg>
+
+      {/* Legend */}
+      <div className="flex items-center flex-wrap gap-x-4 gap-y-1 px-4 py-2.5 border-t border-line text-2xs text-ink-3">
+        <span className="font-medium text-ink-2">Kind:</span>
+        {Object.entries(KIND_ACCENT).map(([kind, color]) => (
+          <span key={kind} className="inline-flex items-center gap-1.5">
+            <span className="w-2 h-2 rounded-sm" style={{ background: color, opacity: 0.8 }} />
+            {kind}
+          </span>
+        ))}
+        <span className="font-medium text-ink-2 ml-2">Edges:</span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-3 h-0 border-t-2 border-indigo-400" /> derived
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-3 h-0 border-t-2 border-amber-400" /> yields
+        </span>
+        <span className="inline-flex items-center gap-1.5">
+          <span className="w-3 h-0 border-t-2 border-dashed border-ink-3" /> related
+        </span>
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Skills used tab                                                            */
+/* -------------------------------------------------------------------------- */
+
+function SkillsUsedTab({ runId }: { runId: string }) {
+  const [usage, setUsage] = useState<SkillUsageOut[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    api.getSkillUsage(runId)
+      .then(setUsage)
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  }, [runId]);
+
+  if (loading) {
+    return (
+      <div className="flex items-center gap-2 text-sm text-ink-2 py-6">
+        <Spinner className="w-4 h-4" /> Loading skill usage…
+      </div>
+    );
+  }
+
+  if (usage.length === 0) {
+    return <Empty>No skills used in this run yet. Skill usage appears as phases execute.</Empty>;
+  }
+
+  const byPhase: Record<string, SkillUsageOut[]> = {};
+  for (const u of usage) {
+    (byPhase[u.phase] ??= []).push(u);
+  }
+
+  return (
+    <div className="space-y-4">
+      <Panel title="Skill usage" meta={`${usage.length} skill${usage.length !== 1 ? "s" : ""}`}>
+        {Object.entries(byPhase).map(([phase, items]) => (
+          <div key={phase} className="border-b border-line last:border-0">
+            <div className="px-4 py-2 bg-surface-2/50">
+              <span className="text-xs font-semibold uppercase text-ink-3">{phase}</span>
+              <span className="text-2xs text-ink-3 ml-2 tnum">{items.length}</span>
+            </div>
+            {items.map((item) => (
+              <div key={item.id} className="px-4 py-2.5 border-t border-line/50">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-sm font-medium text-ink">{item.skill_id}</span>
+                  <span className="text-2xs text-ink-3 tnum">
+                    {new Date(item.created_at).toLocaleString()}
+                  </span>
+                </div>
+                {item.influence && (
+                  <p className="text-xs text-ink-2 mt-1">{item.influence}</p>
+                )}
+                {item.tool_ids.length > 0 && (
+                  <div className="flex flex-wrap gap-1 mt-1.5">
+                    {item.tool_ids.map((t) => (
+                      <span key={t} className="mono text-2xs px-1.5 py-0.5 rounded bg-surface-2 border border-line text-ink-2">{t}</span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        ))}
+      </Panel>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
 /*  Report panel                                                               */
 /* -------------------------------------------------------------------------- */
 
@@ -1315,7 +1731,7 @@ export default function RunPage({ params }: { params: Promise<{ id: string }> })
   const confirmed = findings.filter((f) => f.status === "confirmed").length;
   const status = run?.status ?? "";
   const canPause = PAUSABLE.has(status);
-  const canResume = status === "paused";
+  const canResume = status === "paused" || status === "running";
   const canCancel = status !== "" && !TERMINAL.has(status);
   const canRetest = TERMINAL.has(status);
   const active = status !== "" && !TERMINAL.has(status);
@@ -1412,6 +1828,10 @@ export default function RunPage({ params }: { params: Promise<{ id: string }> })
       {tab === "graph" && (
         <GraphTab events={events} currentPhase={latestPhase} status={status} />
       )}
+
+      {tab === "exploration" && <ExplorationTab runId={id} />}
+
+      {tab === "skills" && <SkillsUsedTab runId={id} />}
 
       {tab === "discovery" && <DiscoveryTab runId={id} />}
 

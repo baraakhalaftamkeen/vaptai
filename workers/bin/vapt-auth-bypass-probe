@@ -140,6 +140,9 @@ def main():
     ap.add_argument("--username-field", default="")
     ap.add_argument("--extra-fields", default="")
     ap.add_argument("--authed-endpoints", default="")
+    ap.add_argument("--content-type", default="form",
+                    choices=["form", "json"],
+                    help="Send payloads as form-encoded (default) or JSON.")
     args = ap.parse_args()
 
     target = args.target
@@ -205,6 +208,14 @@ def main():
         form_action = url
 
     extras = _parse_extras(args.extra_fields)
+    json_mode = args.content_type == "json"
+
+    def _post(session, action, payload):
+        if json_mode:
+            return session.post(action, json=payload, timeout=_REQ_TIMEOUT,
+                                allow_redirects=False)
+        return session.post(action, data=payload, timeout=_REQ_TIMEOUT,
+                            allow_redirects=False)
 
     # Phase 2: Test bypass payloads
     # 2a) PHP magic hash payloads
@@ -220,8 +231,7 @@ def main():
             s = requests.Session()
             s.headers["User-Agent"] = _UA
             s.verify = False
-            r = s.post(form_action, data=data, timeout=_REQ_TIMEOUT,
-                       allow_redirects=False)
+            r = _post(s, form_action, data)
             # Follow one redirect if present
             if r.status_code in (301, 302, 303) and r.headers.get("location"):
                 loc = urljoin(form_action, r.headers["location"])
@@ -262,8 +272,7 @@ def main():
             s = requests.Session()
             s.headers["User-Agent"] = _UA
             s.verify = False
-            r = s.post(form_action, data=data, timeout=_REQ_TIMEOUT,
-                       allow_redirects=False)
+            r = _post(s, form_action, data)
             if r.status_code in (301, 302, 303) and r.headers.get("location"):
                 loc = urljoin(form_action, r.headers["location"])
                 if _in_scope(target, loc):
@@ -301,8 +310,7 @@ def main():
                 s = requests.Session()
                 s.headers["User-Agent"] = _UA
                 s.verify = False
-                r = s.post(form_action, data=data, timeout=_REQ_TIMEOUT,
-                           allow_redirects=False)
+                r = _post(s, form_action, data)
                 if r.status_code in (301, 302, 303) and r.headers.get("location"):
                     loc = urljoin(form_action, r.headers["location"])
                     if _in_scope(target, loc):

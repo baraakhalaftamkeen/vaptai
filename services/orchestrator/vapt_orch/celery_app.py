@@ -26,6 +26,13 @@ celery_app.conf.update(
             "task": "schedules.tick",
             "schedule": float(os.environ.get("VAPT_SCHEDULE_TICK_SECONDS", "60")),
         },
+        # Sweep runs stuck in "running" with no recent events. Catches mid-operation
+        # stalls; worker-restart orphans are handled immediately by the worker_ready
+        # signal in watchdog.py.
+        "recover-stale-runs": {
+            "task": "runs.recover_stale",
+            "schedule": float(os.environ.get("VAPT_STALE_RUN_SWEEP_SECONDS", "120")),
+        },
     },
 )
 
