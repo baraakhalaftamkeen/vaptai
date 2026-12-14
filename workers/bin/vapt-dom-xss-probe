@@ -223,11 +223,19 @@ def _analyze(js: str) -> list[tuple[str, str, str]]:
                     src_hit = slbl
                     break
             if not src_hit:
+                # A tainted var flows into this sink. Attribute the source ONLY if it
+                # appears LOCAL to the sink (within a bounded window), not anywhere in
+                # the bundle. Searching the whole file (`srx.search(js)`) produced false
+                # positives on minified SPA bundles: an unrelated `location.hash` (e.g.
+                # React Router) elsewhere in the file would be attributed to a framework's
+                # internal `innerHTML=`, reporting a "taint flow" that does not exist.
+                window = js[max(0, m.start() - 800): m.start() + len(expr) + 80]
                 for t in tainted:
                     if re.search(r"\b" + re.escape(t) + r"\b", expr):
-                        # label with the ultimate source if we can find it near the var
-                        src_hit = next((slbl for srx, slbl in _SOURCES
-                                        if srx.search(js)), "user-controlled")
+                        local_src = next((slbl for srx, slbl in _SOURCES
+                                          if srx.search(window)), None)
+                        if local_src:
+                            src_hit = local_src
                         break
             if src_hit:
                 start = max(0, m.start() - 60)

@@ -271,14 +271,18 @@ def normalize(tool_id: str, result_observations: list[dict]) -> list[Observation
         return _xxe_probe(text)
     if tool_id == "dom_xss_probe":
         return _dom_xss_probe(text)
+    if tool_id == "stack_fingerprint":
+        return _stack_fingerprint(text)
     if tool_id in ("nosqli_probe", "session_probe", "csrf_probe", "pii_probe", "ssjs_probe", "auth_bypass_probe",
                     "auth_lifecycle_probe", "webhook_probe", "api_audit_probe",
-                    "ssrf_probe", "access_control_probe"):
+                    "ssrf_probe", "access_control_probe", "service_audit"):
         return _json_findings_probe(text, tool_id)
     if tool_id == "wafw00f":
         return _wafw00f_scan(text)
     if tool_id == "origin_ip_discover":
         return _origin_ip_discover(text)
+    if tool_id in ("vapt_browser_fetch", "browser_fetch"):
+        return _browser_fetch(text)
     if tool_id == "smbmap":
         return _smbmap(text)
     if tool_id == "cmseek":
@@ -1043,6 +1047,26 @@ def _sstimap(text: str) -> list[Observation]:
     m = _SSTI_PARAM_RE.search(clean)
     if m:
         param = m.group(1).strip()
+    # Standard auth/security/transport headers are NOT template-rendered parameters —
+    # the app consumes them (auth, content negotiation), it never feeds them to a
+    # template engine. A reported "injection point" on one of these is a tool artifact
+    # (e.g. a time/length-based misfire), not server-side template injection. Suppressing
+    # it here kills the common "SSTI confirmed (param Authorization, engine Twig)" false
+    # positive seen on non-template (e.g. Node/Express) stacks.
+    _NON_TEMPLATE_PARAMS = {
+        "authorization", "cookie", "set-cookie", "x-csrf-token", "csrf-token",
+        "x-xsrf-token", "xsrf-token", "user-agent", "referer", "referrer", "origin",
+        "host", "accept", "accept-encoding", "accept-language", "content-type",
+        "content-length", "x-api-key", "x-forwarded-for", "connection",
+    }
+    if param and param.strip().lower() in _NON_TEMPLATE_PARAMS:
+        return [Observation(
+            "sstimap",
+            f"ssti_detect: reported injection via '{param}' — suppressed as a false "
+            f"positive (auth/security/transport headers are not template-rendered params)",
+            "info",
+            {"param": param, "engine": engine, "suppressed_fp": True, "confirmed": False},
+        )]
     bits = []
     if param:
         bits.append(f"param {param}")
@@ -1202,6 +1226,44 @@ _WEB_PROBE_SEV_FALLBACK = {
     "sensitive_content": "high", "xxe": "high",
     "cmd_injection": "critical", "crlf": "medium",
 }
+
+
+def _stack_fingerprint(text: str) -> list[Observation]:
+    """Normalize vapt-stack-fingerprint output, preserving the structured stack
+    (frontend / build_tool / backend / server / waf) in the observation detail so the
+    Discovery tab and reports can surface it. One technology_stack finding per run target."""
+    data = _first_json(text or "")
+    if not isinstance(data, dict):
+        return []
+    out: list[Observation] = []
+    for f in (data.get("findings") or []):
+        if not isinstance(f, dict):
+            continue
+        stack = f.get("stack") if isinstance(f.get("stack"), dict) else {}
+        label = str(stack.get("frontend_label") or stack.get("frontend") or "").strip()
+        parts = [p for p in (label, str(stack.get("backend") or ""),
+                             str(stack.get("server") or "")) if p]
+        summary = " / ".join(parts) if parts else "unidentified"
+        out.append(Observation(
+            "stack_fingerprint",
+            f"Technology stack: {summary}"[:300],
+            "info",
+            {
+                "class": "technology_stack",
+                "frontend": stack.get("frontend", ""),
+                "build_tool": stack.get("build_tool", ""),
+                "frontend_label": label,
+                "backend": stack.get("backend", ""),
+                "server": stack.get("server", ""),
+                "waf": stack.get("waf", ""),
+                "stack_summary": summary,
+                "url": str(f.get("url") or stack.get("url") or "")[:300],
+                "host": stack.get("host", ""),
+                "evidence": str(f.get("evidence", ""))[:500],
+                "confirmed": bool(f.get("confirmed")),
+            },
+        ))
+    return out
 
 
 def _json_findings_probe(text: str, tool_id: str) -> list[Observation]:
@@ -1641,23 +1703,65 @@ def _origin_ip_discover(text: str) -> list[Observation]:
     if not data or not isinstance(data, dict):
         return []
     ips = data.get("origin_ips") or []
+    obs: list[Observation] = []
+    # A confirmed WAF bypass (origin reachable directly with the real Host header)
+    # is the actionable finding — surface it as a candidate, not buried as info.
+    for f in (data.get("findings") or []):
+        if not isinstance(f, dict) or not f.get("evidence"):
+            continue
+        obs.append(Observation(
+            "origin_ip_discover",
+            f"WAF bypass — origin exposed: {f.get('param','')}",
+            _SEV.get(str(f.get("severity", "high")), "high"),
+            {"ip": f.get("param", ""), "evidence": f.get("evidence", ""),
+             "confirmed": bool(f.get("confirmed")), "domain": data.get("domain", ""),
+             "type": f.get("type", "waf_bypass_origin_exposed")},
+        ))
     if not ips:
+        if obs:
+            return obs
         return [Observation("origin_ip_discover", "No origin IPs found behind WAF", "info",
                             {"methods": data.get("methods", {})})]
-    obs: list[Observation] = []
     for entry in ips[:20]:
         ip = entry.get("ip", "")
         method = entry.get("method", "unknown")
         confidence = entry.get("confidence", "low")
         detail = entry.get("detail", "")
+        bypass = entry.get("waf_bypass", {}) or {}
         obs.append(Observation(
             "origin_ip_discover",
             f"Origin IP behind WAF: {ip} (via {method}, confidence: {confidence})",
             "info",
             {"ip": ip, "method": method, "confidence": confidence, "detail": detail,
+             "waf_bypassable": bool(bypass.get("bypassable")),
              "domain": data.get("domain", "")},
         ))
     return obs
+
+
+def _browser_fetch(text: str) -> list[Observation]:
+    """Parse vapt-browser-fetch JSON. In authenticated XHR-capture mode it returns an
+    `endpoints` list — the real `/api/*` surface the SPA calls once logged in, which a
+    requests-based crawl of a JS app can't see. Emit it as a `detail.sample` URL list so
+    `phases.discovered_endpoint_urls()` seeds every downstream probe automatically (same
+    mechanism as katana/feroxbuster/authed_bfs)."""
+    data = _first_json(text)
+    if not data or not isinstance(data, dict):
+        return []
+    eps = [str(u) for u in (data.get("endpoints") or []) if u]
+    if eps:
+        return [Observation(
+            "authed_browser",
+            f"authenticated browser crawl: {len(eps)} endpoint(s) captured",
+            "info",
+            {"sample": eps[:200],
+             "detailed": list(data.get("endpoints_detailed") or [])[:200],
+             "final_url": data.get("final_url", "")},
+        )]
+    if not data.get("ok"):
+        return [Observation("authed_browser", "browser fetch: no endpoints captured",
+                            "info", {"error": str(data.get("error", ""))[:300]})]
+    return []
 
 
 def _cmseek(text: str) -> list[Observation]:

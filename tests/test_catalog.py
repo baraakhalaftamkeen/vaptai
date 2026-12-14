@@ -34,8 +34,10 @@ def test_policy_tiers():
 def test_exploitation_is_attack_agent_only():
     # Every P2/P3 exploitation & post-ex tool is ATTACK-agent only, so the scan/validate
     # planner can never schedule it as an auto-allowed step.
+    # certipy_find is intentionally NOT in this list: it is ADCS *enumeration* (read-only
+    # ESC1-ESC8 discovery), so it is allowed in the scan/analysis phases as well as attack.
     for tid in ("sqlmap", "ghauri", "commix", "netexec_smb", "impacket_secretsdump",
-                "responder", "mitm6", "sliver", "certipy_find"):
+                "responder", "mitm6", "sliver"):
         assert REGISTRY.get(tid).allowed_agents == [AgentRole.ATTACK], tid
 
 

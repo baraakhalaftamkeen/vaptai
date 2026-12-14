@@ -51,6 +51,56 @@ _CVSS_FROM_SEV = {
 }
 
 
+# Finding-type → CWE/OWASP mapping. The tool-based `framework_refs_for_tools`
+# unions the tags of every skill that references a probe, so *all* findings from
+# one probe (e.g. auth_lifecycle_probe) would otherwise inherit the same CWE set
+# (CWE-203 et al.) regardless of what they actually are. When a finding's type is
+# recognisable from its title we override CWE/OWASP with type-specific values so
+# that "weak password policy", "missing logout" and "email enumeration" no longer
+# all read CWE-203. MITRE ATT&CK tags are left as the tool union. Keys are matched
+# as substrings of the normalised title (lowercased, spaces/hyphens → underscore),
+# longest key first.
+_FINDING_TYPE_REFS: dict[str, dict[str, list[str]]] = {
+    "weak_password_policy": {"cwe": ["CWE-521"], "owasp": ["OWASP A07:2021"]},
+    "email_enumeration": {"cwe": ["CWE-204"], "owasp": ["OWASP A07:2021"]},
+    "missing_password_change": {"cwe": ["CWE-287"], "owasp": ["OWASP A07:2021"]},
+    "missing_logout": {"cwe": ["CWE-613"], "owasp": ["OWASP A07:2021"]},
+    "weak_rate_limiting": {"cwe": ["CWE-307"], "owasp": ["OWASP A07:2021"]},
+    "jwt_in_response_body": {"cwe": ["CWE-522"], "owasp": ["OWASP A02:2021"]},
+    "jwt_long_expiry": {"cwe": ["CWE-613"], "owasp": ["OWASP A07:2021"]},
+    "admin_endpoint_accessible": {"cwe": ["CWE-285"], "owasp": ["OWASP A01:2021"]},
+    "invite_endpoint_accessible": {"cwe": ["CWE-285"], "owasp": ["OWASP A01:2021"]},
+    "missing_authentication": {"cwe": ["CWE-306"], "owasp": ["OWASP A01:2021"]},
+    "privilege_escalation": {"cwe": ["CWE-269"], "owasp": ["OWASP A01:2021"]},
+    "team_data_exposure": {"cwe": ["CWE-200"], "owasp": ["OWASP A01:2021"]},
+    "settings_data_exposure": {"cwe": ["CWE-200"], "owasp": ["OWASP A01:2021"]},
+    "role_enumeration": {"cwe": ["CWE-204"], "owasp": ["OWASP A01:2021"]},
+    "ssrf": {"cwe": ["CWE-918"], "owasp": ["OWASP A10:2021"]},
+    "dom_xss": {"cwe": ["CWE-79"], "owasp": ["OWASP A03:2021"]},
+    "pii_exposure": {"cwe": ["CWE-359"], "owasp": ["OWASP A01:2021"]},
+    "inconsistent_security_headers": {"cwe": ["CWE-693"], "owasp": ["OWASP A05:2021"]},
+    "csp_weakness": {"cwe": ["CWE-1021"], "owasp": ["OWASP A05:2021"]},
+    "webhook_signature": {"cwe": ["CWE-345"], "owasp": ["OWASP A08:2021"]},
+    "framework_disclosure": {"cwe": ["CWE-200"], "owasp": ["OWASP A05:2021"]},
+    "csrf": {"cwe": ["CWE-352"], "owasp": ["OWASP A01:2021"]},
+}
+
+_FINDING_TYPE_KEYS = sorted(_FINDING_TYPE_REFS, key=len, reverse=True)
+
+
+def _refine_refs_for_finding(title: str, refs: dict[str, list[str]]) -> dict[str, list[str]]:
+    """Override tool-level CWE/OWASP with finding-type-specific values when the
+    finding type is recognisable from its title. MITRE tags are preserved."""
+    norm = (title or "").lower().replace(" ", "_").replace("-", "_")
+    for key in _FINDING_TYPE_KEYS:
+        if key in norm:
+            out = dict(refs)
+            out["cwe"] = list(_FINDING_TYPE_REFS[key]["cwe"])
+            out["owasp"] = list(_FINDING_TYPE_REFS[key]["owasp"])
+            return out
+    return refs
+
+
 @dataclass
 class ReportData:
     run_id: str
@@ -125,6 +175,7 @@ def gather(db: Session, run_id: str) -> ReportData:
                 refs = {"mitre_attack": [], "cwe": [], "owasp": []}
         else:
             refs = {"mitre_attack": [], "cwe": [], "owasp": []}
+        refs = _refine_refs_for_finding(f.title, refs)
         cvss_score = _extract_cvss(obs, sev)
         by_sev[sev].append({
             "title": f.title,
@@ -417,7 +468,7 @@ def _extract_steps(f: dict) -> list[str]:
             steps.append(f"Run {tool} against the target")
     if not steps:
         steps.append("Access the affected endpoint as described in the evidence below")
-    steps.append("Observe the response confirming the vulnerability")
+    steps.append("Observe the response (see the evidence below)")
     return steps
 
 
@@ -432,7 +483,10 @@ def _extract_evidence_blocks(f: dict) -> str:
         status_code = d.get("status_code") or d.get("status") or ""
         param = d.get("param") or d.get("parameter") or ""
         payload = d.get("payload") or d.get("input") or ""
+        evidence = d.get("evidence") or ""
+        trace = d.get("trace") or []
 
+        rendered = False
         if url or excerpt:
             req_parts = []
             if url:
@@ -447,6 +501,7 @@ def _extract_evidence_blocks(f: dict) -> str:
                     + _e("\n".join(req_parts))
                     + '</pre>'
                 )
+                rendered = True
             if excerpt:
                 resp_lines = []
                 if status_code:
@@ -457,7 +512,37 @@ def _extract_evidence_blocks(f: dict) -> str:
                     + _e("\n".join(resp_lines))
                     + '</pre>'
                 )
-        elif tool:
+                rendered = True
+
+        # The probe's own evidence string — the actual matched indicator. This is
+        # the substance of the finding; without it the report shows only a bare
+        # request line and the finding looks unsubstantiated.
+        if evidence:
+            parts.append(
+                '<pre class="evidence-block">'
+                + _e(str(evidence)[:1500])
+                + '</pre>'
+            )
+            rendered = True
+
+        # Request/response trace captured by the probe (status codes, bytes,
+        # the sequence of requests that led to the finding).
+        if trace:
+            lines = []
+            for t in trace[:25]:
+                if isinstance(t, dict):
+                    lines.append("  ".join(f"{k}={v}" for k, v in t.items()))
+                else:
+                    lines.append(str(t))
+            if lines:
+                parts.append(
+                    '<pre class="evidence-block">'
+                    + _e(("Trace:\n" + "\n".join(lines))[:2000])
+                    + '</pre>'
+                )
+                rendered = True
+
+        if not rendered and tool:
             bits = []
             for k in ("file", "rule", "advisory", "port", "template", "account",
                        "delegation_type", "target_host", "hash_type"):
@@ -705,6 +790,15 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
   .finding-title {{
     font-size:16px; font-weight:700; color:{_TPL_ORANGE}; margin:0 0 10px;
   }}
+  .chips {{ margin:0 0 12px; display:flex; flex-wrap:wrap; gap:6px; }}
+  .chip {{
+    display:inline-block; font-size:11px; font-weight:700; line-height:1;
+    padding:4px 8px; border-radius:10px; border:1px solid #ddd;
+    print-color-adjust:exact; -webkit-print-color-adjust:exact;
+  }}
+  .chip-cwe {{ background:#e3f2fd; border-color:#90caf9; color:#0d47a1; }}
+  .chip-owasp {{ background:#fff3e0; border-color:#ffb74d; color:#e65100; }}
+  .chip-mitre {{ background:#f3e5f5; border-color:#ce93d8; color:#6a1b9a; }}
   .finding-meta {{
     width:100%; border-collapse:collapse; margin:0 0 14px; font-size:13px;
   }}
@@ -903,6 +997,22 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
 </body></html>"""
 
 
+def _render_chips(refs: dict) -> str:
+    """Compact per-finding framework tags (CWE / OWASP / MITRE ATT&CK) as chips,
+    shown under the finding title. The References section below still lists them in
+    full; the chips give an at-a-glance classification."""
+    chips: list[str] = []
+    for cwe in refs.get("cwe", [])[:3]:
+        chips.append(f'<span class="chip chip-cwe">{_e(cwe)}</span>')
+    for ow in refs.get("owasp", [])[:3]:
+        chips.append(f'<span class="chip chip-owasp">OWASP {_e(ow)}</span>')
+    for mitre in refs.get("mitre_attack", [])[:3]:
+        chips.append(f'<span class="chip chip-mitre">MITRE {_e(mitre)}</span>')
+    if not chips:
+        return ""
+    return '<div class="chips">' + "".join(chips) + '</div>'
+
+
 def _render_finding_block(f: dict, idx: int) -> str:
     fid = f"F-{idx:02d}"
     sev = f["severity"]
@@ -930,6 +1040,7 @@ def _render_finding_block(f: dict, idx: int) -> str:
     return (
         f'<div class="finding-block">'
         f'<p class="finding-title">{_e(fid)}: {_e(f["title"])}</p>'
+        f'{_render_chips(refs)}'
         f'<table class="finding-meta">'
         f'<tr><td>Severity</td><td><span class="{sev_cls}">{_e(sev.capitalize())}</span></td></tr>'
         f'<tr><td>CVSS v3.1</td><td>{cvss:.1f}</td></tr>'

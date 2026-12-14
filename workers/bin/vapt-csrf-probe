@@ -104,11 +104,29 @@ def main() -> int:
                  if u.strip() and _in_scope(target, u.strip())]
 
     headers = {"User-Agent": _UA}
+    is_token_auth = False
     if cookie:
         if cookie.startswith("Authorization=Bearer "):
             headers["Authorization"] = cookie.split("=", 1)[1]
+            is_token_auth = True
         else:
             headers["Cookie"] = cookie
+    if os.environ.get("VAPT_WEB_LOGIN_TOKEN", "").strip():
+        headers.setdefault("Authorization",
+                           "Bearer " + os.environ["VAPT_WEB_LOGIN_TOKEN"].strip())
+        is_token_auth = True
+
+    # CSRF only applies to actions authenticated by an AMBIENT credential — a
+    # session cookie the browser attaches automatically. When auth is a Bearer
+    # token in the Authorization header (SPA/localStorage pattern), a cross-site
+    # page cannot make the victim's browser attach it, so CSRF does not apply.
+    # Reporting "no CSRF token on the page" for a token-auth JSON API / SPA shell
+    # is a systematic false positive — skip the whole probe in that case.
+    if is_token_auth:
+        out["trace"].append({"note": "auth is Bearer-token (no session cookie) — "
+                                      "CSRF not applicable, skipping"})
+        print(json.dumps(out))
+        return 0
 
     for url in test_urls[:8]:
         sess = requests.Session()
@@ -128,6 +146,17 @@ def main() -> int:
             continue
 
         if not csrf_name:
+            # Only meaningful when there is an actual HTML <form> that relies on a
+            # cookie session. A JSON API response or an SPA shell has no form and no
+            # CSRF token by design — flagging it is a false positive.
+            has_form = "<form" in html.lower()
+            if not has_form:
+                out["trace"].append({
+                    "url": url,
+                    "note": "no HTML <form> on page (JSON API / SPA shell) — "
+                            "CSRF token not expected, skipping",
+                })
+                continue
             out["findings"].append({
                 "type": "csrf",
                 "severity": "medium",

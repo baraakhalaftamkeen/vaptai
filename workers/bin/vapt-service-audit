@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+"""vapt-service-audit — safe posture checks for non-HTTP services.
+
+The port scanner (nmap_service_scan) lists SMTP/FTP/POP/IMAP/DNS as open but never
+tests them. This probe fills that gap with single-shot, non-brute, read-only checks —
+the exact posture issues that only become reachable once a WAF/CDN is bypassed to the
+origin IP (Cloudflare fronts :443 only, so :25/:21/:53 are invisible through it):
+
+  SMTP (25/465/587):
+    * VRFY/EXPN user-enumeration differential (one bogus user vs a likely-real one;
+      a 550 for the bogus AND a 250/252 for the known user == enumeration).
+    * single-shot open-relay test (MAIL FROM + RCPT TO external, then RSET/QUIT —
+      no DATA is ever sent, so no mail is delivered).
+    * STARTTLS absence on the submission/relay ports.
+    * AUTH offered in cleartext (before STARTTLS).
+  FTP (21): anonymous login, banner/version disclosure.
+  POP3/IMAP (110/143/995/993): cleartext AUTH without STARTTLS/STLS, banner disclosure.
+  DNS (53): zone transfer (AXFR) and open-resolver/recursion — via `dig` when present,
+    skipped cleanly otherwise.
+
+All checks are P1 low-impact: at most a couple of connections per service, no
+wordlists, no brute force, no mail delivered. Output: ONE JSON record to stdout:
+    {"findings": [{"type","severity","url","evidence","confirmed"}], "trace": [...]}
+
+Usage:
+  vapt-service-audit --target <host-or-ip>
+    [--ports 21,25,53,110,143,465,587,993,995]
+    [--domain <dns-name>]     # for SMTP EHLO + DNS AXFR; defaults to --target
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import re
+import shutil
+import socket
+import ssl
+import string
+import subprocess
+import sys
+
+_CONNECT_TIMEOUT = 4.0
+_READ_TIMEOUT = 5.0
+_DEFAULT_PORTS = "21,25,53,110,143,465,587,993,995"
+_SMTP_PORTS = {25, 465, 587}
+_POP_PORTS = {110, 995}
+_IMAP_PORTS = {143, 993}
+_IMPLICIT_TLS = {465, 993, 995}  # wrap in TLS immediately on connect
+
+
+def _rand_label(n: int = 10) -> str:
+    return "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(n))
+
+
+def _connect(host: str, port: int, *, tls: bool = False):
+    """Open a socket (optionally implicit-TLS). Returns the socket or None."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(_CONNECT_TIMEOUT)
+    try:
+        sock.connect((host, port))
+    except Exception:
+        try:
+            sock.close()
+        except Exception:
+            pass
+        return None
+    sock.settimeout(_READ_TIMEOUT)
+    if tls:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        try:
+            sock = ctx.wrap_socket(sock)
+        except Exception:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            return None
+    return sock
+
+
+def _recv(sock) -> str:
+    try:
+        return sock.recv(4096).decode("latin-1", "replace")
+    except Exception:
+        return ""
+
+
+def _send(sock, line: str) -> str:
+    """Send a CRLF-terminated line and return the reply."""
+    try:
+        sock.sendall((line + "\r\n").encode("latin-1", "replace"))
+    except Exception:
+        return ""
+    return _recv(sock)
+
+
+def _code(reply: str) -> str:
+    """First 3-digit status code of a (possibly multiline) reply."""
+    m = re.match(r"\s*(\d{3})", reply or "")
+    return m.group(1) if m else ""
+
+
+# ---------------------------------------------------------------------------- SMTP
+
+def _audit_smtp(host: str, port: int, domain: str, findings: list, trace: list) -> None:
+    sock = _connect(host, port, tls=(port in _IMPLICIT_TLS))
+    if sock is None:
+        return
+    url = f"smtp://{host}:{port}"
+    try:
+        banner = _recv(sock)
+        if _code(banner) != "220":
+            return
+        ehlo = _send(sock, f"EHLO {domain or 'scanner.local'}")
+        caps = ehlo.upper()
+        trace.append({"smtp_port": port, "banner": banner.strip()[:120],
+                      "ehlo_caps": [l.strip()[4:] for l in ehlo.splitlines() if len(l) > 4][:20]})
+
+        # STARTTLS absence (plaintext relay/submission ports only)
+        if port in (25, 587) and "STARTTLS" not in caps:
+            findings.append({
+                "type": "smtp_no_starttls", "severity": "low", "url": url,
+                "evidence": f"SMTP on {port} does not advertise STARTTLS — "
+                            f"mail submission/transfer can occur in cleartext.",
+                "confirmed": True,
+            })
+        # AUTH offered before STARTTLS (cleartext credential exposure)
+        if port in (25, 587) and "AUTH " in (caps + " ") and "STARTTLS" not in caps.split("AUTH")[0]:
+            findings.append({
+                "type": "smtp_cleartext_auth", "severity": "low", "url": url,
+                "evidence": f"SMTP on {port} advertises AUTH without requiring STARTTLS "
+                            f"first — credentials may be sent in cleartext.",
+                "confirmed": True,
+            })
+
+        # VRFY user-enumeration differential
+        if "VRFY" in caps or port == 25:
+            bogus = f"nx-{_rand_label()}"
+            r_bogus = _send(sock, f"VRFY {bogus}")
+            r_known = _send(sock, "VRFY postmaster")
+            c_bogus, c_known = _code(r_bogus), _code(r_known)
+            trace.append({"vrfy": {"bogus": c_bogus, "postmaster": c_known}})
+            # Enumeration = the server distinguishes a real user (2xx) from a bogus one (5xx).
+            if c_bogus.startswith("5") and c_known.startswith("2"):
+                findings.append({
+                    "type": "smtp_user_enumeration", "severity": "low", "url": url,
+                    "evidence": (f"VRFY differential on {port}: bogus user '{bogus}' → "
+                                 f"{c_bogus}, 'postmaster' → {c_known}. The server reveals "
+                                 f"which local users exist (enumeration)."),
+                    "confirmed": True,
+                })
+
+        # Single-shot open-relay test — RCPT only, NO DATA (nothing is delivered).
+        ext_from = f"probe-{_rand_label(6)}@example.com"
+        ext_to = f"relay-{_rand_label(6)}@example.net"
+        _send(sock, "RSET")
+        r_from = _send(sock, f"MAIL FROM:<{ext_from}>")
+        if _code(r_from).startswith("2"):
+            r_rcpt = _send(sock, f"RCPT TO:<{ext_to}>")
+            trace.append({"relay": {"mail_from": _code(r_from), "rcpt_to": _code(r_rcpt)}})
+            if _code(r_rcpt).startswith("2"):
+                findings.append({
+                    "type": "smtp_open_relay", "severity": "critical", "url": url,
+                    "evidence": (f"Open relay on {port}: accepted external MAIL FROM "
+                                 f"<{ext_from}> and external RCPT TO <{ext_to}> "
+                                 f"(RCPT → {_code(r_rcpt)}). No message body was sent."),
+                    "confirmed": True,
+                })
+        _send(sock, "RSET")
+        _send(sock, "QUIT")
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+# ----------------------------------------------------------------------------- FTP
+
+def _audit_ftp(host: str, port: int, findings: list, trace: list) -> None:
+    sock = _connect(host, port)
+    if sock is None:
+        return
+    url = f"ftp://{host}:{port}"
+    try:
+        banner = _recv(sock)
+        if _code(banner) != "220":
+            return
+        ver = banner.strip()[4:].strip()
+        trace.append({"ftp_port": port, "banner": banner.strip()[:120]})
+        if ver and re.search(r"[0-9]", ver):
+            findings.append({
+                "type": "ftp_banner_disclosure", "severity": "info", "url": url,
+                "evidence": f"FTP banner discloses server software: {ver[:120]}",
+                "confirmed": True,
+            })
+        r_user = _send(sock, "USER anonymous")
+        if _code(r_user) == "331":
+            r_pass = _send(sock, "PASS anonymous@example.com")
+            trace.append({"ftp_anon": {"user": _code(r_user), "pass": _code(r_pass)}})
+            if _code(r_pass) == "230":
+                findings.append({
+                    "type": "ftp_anonymous_access", "severity": "medium", "url": url,
+                    "evidence": "FTP anonymous login succeeded (USER anonymous → 331, "
+                                "PASS → 230). Unauthenticated file access is possible.",
+                    "confirmed": True,
+                })
+        _send(sock, "QUIT")
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+# ------------------------------------------------------------------------ POP/IMAP
+
+def _audit_mail_retrieval(host: str, port: int, findings: list, trace: list) -> None:
+    implicit_tls = port in _IMPLICIT_TLS
+    sock = _connect(host, port, tls=implicit_tls)
+    if sock is None:
+        return
+    proto = "pop3" if port in _POP_PORTS else "imap"
+    url = f"{proto}://{host}:{port}"
+    try:
+        banner = _recv(sock)
+        trace.append({f"{proto}_port": port, "banner": banner.strip()[:120]})
+        ver = banner.strip()
+        if ver and re.search(r"[0-9]", ver) and re.search(r"[A-Za-z]", ver):
+            findings.append({
+                "type": f"{proto}_banner_disclosure", "severity": "info", "url": url,
+                "evidence": f"{proto.upper()} banner discloses server software: {ver[:120]}",
+                "confirmed": True,
+            })
+        # Plaintext ports: check whether STLS/STARTTLS is offered at all.
+        if not implicit_tls:
+            if proto == "pop3":
+                caps = _send(sock, "CAPA")
+                has_tls = "STLS" in caps.upper()
+                _send(sock, "QUIT")
+            else:  # imap
+                caps = _send(sock, "a1 CAPABILITY")
+                has_tls = "STARTTLS" in caps.upper()
+                _send(sock, "a2 LOGOUT")
+            if not has_tls:
+                findings.append({
+                    "type": "mail_cleartext_auth", "severity": "low", "url": url,
+                    "evidence": (f"{proto.upper()} on {port} offers no "
+                                 f"{'STLS' if proto == 'pop3' else 'STARTTLS'} — "
+                                 f"credentials would be transmitted in cleartext."),
+                    "confirmed": True,
+                })
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+# ----------------------------------------------------------------------------- DNS
+
+def _audit_dns(host: str, domain: str, findings: list, trace: list) -> None:
+    dig = shutil.which("dig")
+    if not dig:
+        trace.append({"dns": "dig not available — skipped"})
+        return
+    url = f"dns://{host}:53"
+    # 1) Zone transfer (AXFR) — needs a zone name.
+    if domain:
+        try:
+            out = subprocess.run(
+                [dig, "+time=5", "+tries=1", f"@{host}", domain, "AXFR"],
+                capture_output=True, text=True, timeout=20,
+            ).stdout
+        except Exception:
+            out = ""
+        # A successful AXFR returns the zone (SOA + records); failures say "Transfer failed".
+        soa = re.search(r"\bSOA\b", out) is not None
+        failed = "Transfer failed" in out or "failed:" in out or "communications error" in out.lower()
+        records = [l for l in out.splitlines() if l and not l.startswith(";")]
+        trace.append({"axfr": {"soa": soa, "failed": failed, "records": len(records)}})
+        if soa and not failed and len(records) > 1:
+            findings.append({
+                "type": "dns_zone_transfer", "severity": "high", "url": url,
+                "evidence": (f"DNS zone transfer (AXFR) for {domain} succeeded against "
+                             f"{host}: {len(records)} records disclosed, including SOA."),
+                "confirmed": True,
+            })
+    # 2) Open resolver / recursion — query an unrelated external name.
+    try:
+        out = subprocess.run(
+            [dig, "+time=5", "+tries=1", "+short", f"@{host}", "example.com", "A"],
+            capture_output=True, text=True, timeout=15,
+        ).stdout
+    except Exception:
+        out = ""
+    answers = [l.strip() for l in out.splitlines()
+               if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", l.strip())]
+    trace.append({"recursion": {"answers": answers[:3]}})
+    if answers:
+        findings.append({
+            "type": "dns_open_resolver", "severity": "medium", "url": url,
+            "evidence": (f"DNS server at {host} answered a recursive query for an "
+                         f"unrelated name (example.com → {', '.join(answers[:3])}). "
+                         f"Open resolvers are abused for DNS amplification DDoS."),
+            "confirmed": True,
+        })
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--target", required=True)
+    ap.add_argument("--ports", default=_DEFAULT_PORTS)
+    ap.add_argument("--domain", default="")
+    args = ap.parse_args(argv)
+
+    host = args.target.strip()
+    domain = (args.domain or "").strip() or (host if not re.match(r"^\d", host) else "")
+    try:
+        ports = sorted({int(p) for p in str(args.ports).split(",") if p.strip().isdigit()})
+    except Exception:
+        ports = []
+
+    findings: list[dict] = []
+    trace: list[dict] = []
+
+    for port in ports:
+        try:
+            if port in _SMTP_PORTS:
+                _audit_smtp(host, port, domain, findings, trace)
+            elif port == 21:
+                _audit_ftp(host, port, findings, trace)
+            elif port in _POP_PORTS or port in _IMAP_PORTS:
+                _audit_mail_retrieval(host, port, findings, trace)
+            elif port == 53:
+                _audit_dns(host, domain, findings, trace)
+        except Exception as exc:  # one bad service never sinks the whole probe
+            trace.append({"error": {"port": port, "exc": f"{type(exc).__name__}: {exc}"[:160]}})
+
+    print(json.dumps({"findings": findings, "trace": trace}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

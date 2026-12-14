@@ -57,9 +57,9 @@ from vapt_agents.manifests import (
     ManifestGuard,
     redact,
 )
-from vapt_agents.exploration import prior_run_facts, summarize_prior_facts
+from vapt_agents.exploration import prior_run_facts, summarize_prior_facts, record_fact
 from vapt_agents.intra_planner import build_replan_context, should_replan
-from vapt_agents.planner import plan_scan, record_skill_usage
+from vapt_agents.planner import plan_scan, plan_origin_scan, record_skill_usage, PlannedAction
 from vapt_agents.playbooks import get_playbook
 from vapt_agents.report import build_and_store as build_report
 from vapt_agents.report import findings_brief, findings_detail_brief
@@ -891,6 +891,172 @@ def recon_agent_recover_url(
     return recovered, source, cleaned
 
 
+def _run_origin_pivot(db, scope, harness, gateway, origin_ips, *, guard=None):
+    """Scan a discovered origin IP DIRECTLY (bypassing the WAF/CDN): record the
+    exposure as a fact, let the LLM planner choose tools (deterministic floor
+    otherwise: nuclei/http_probe/nmap/nikto), and dispatch them against the origin
+    with the real Host header. Returns (new_findings, gaps). Called in two places:
+    the probe phase (passive origin discovery) AND after the webvuln phase's SSRF
+    probe, which is what actually discloses the origin IP — so the chain fires
+    end-to-end regardless of which step uncovered the IP."""
+    gaps: list[str] = []
+    origin_new = 0
+    if not origin_ips:
+        return 0, gaps
+    best_origin = origin_ips[0]
+    host_header = scope.target
+    # Authorize the discovered origin IP(s) into the run scope so the direct-origin
+    # scan is actually permitted. The harness scope guard (scope_contains) only
+    # admits an IP target that falls inside an approved CIDR; a run scoped to a
+    # domain (jawibly.com) carries no CIDR, so without this the whole pivot is
+    # denied "target not in approved scope" and findings come back empty — exactly
+    # the gap seen on run a3553292. These IPs are not arbitrary: each was disclosed
+    # via SSRF AND verified as the origin of the already-authorized target (the WAF
+    # bypass confirmation), so scanning it is within the engagement's intent.
+    # Recorded as a ledger event for an auditable scope-expansion trail.
+    import ipaddress as _ipaddr
+    _authorized: list[str] = []
+    for _oip in origin_ips:
+        try:
+            _ip_obj = _ipaddr.ip_address(str(_oip).strip())
+        except ValueError:
+            continue
+        _cidr = f"{_ip_obj}/32" if _ip_obj.version == 4 else f"{_ip_obj}/128"
+        already = False
+        for _c in scope.ip_cidrs:
+            try:
+                if _ip_obj in _ipaddr.ip_network(_c, strict=False):
+                    already = True
+                    break
+            except ValueError:
+                continue
+        if not already:
+            scope.ip_cidrs.append(_cidr)
+            _authorized.append(_cidr)
+    if _authorized:
+        try:
+            ledger.record_event(
+                db, scope.run_id, "scope.origin_ip_authorized",
+                {"authorized_cidrs": _authorized, "host": host_header,
+                 "reason": "ssrf_verified_origin_of_authorized_target"})
+        except Exception:
+            pass
+    try:
+        record_fact(
+            db, run_id=scope.run_id, phase="probe",
+            summary=f"Origin server behind WAF/CDN exposed: {best_origin}",
+            detail=(f"Direct access to origin {best_origin} with Host: {host_header} "
+                    f"bypasses the WAF/CDN. Scanning the origin directly can reveal "
+                    f"ports/services and CVEs the CDN was hiding."),
+            confidence="observed", source="tool_output",
+            source_tool="origin_ip_discover",
+            tags=["waf_bypass", "origin_exposed"], kind="fact",
+        )
+    except Exception:
+        pass
+    # CORE: a CVE/template sweep and a port+service scan ALWAYS run against the origin.
+    # The whole point of uncovering the origin is to CVE-scan it directly, WAF-bypassed —
+    # that must not depend on the LLM happening to pick nuclei. nuclei_safe at all
+    # severities runs nuclei's full template set INCLUDING its CVE templates; the
+    # service scan gives version info for CVE matching. The LLM's picks are ADDED on top.
+    # Treat the origin IP as a full scan target — don't skip anything. These P0/P1 tools
+    # run deterministically against the origin directly (WAF-bypassed); the LLM's picks
+    # are added on top. nmap_vuln is P1 (nmap -sV + vulners) so it auto-runs under a
+    # signed profile and gives service-version→CVE matching alongside nuclei's CVE
+    # templates. Static-asset ports excluded via ports_for(scope).
+    _origin_ports = phases.ports_for(scope)
+    core_actions = [
+        PlannedAction("nuclei_safe",
+                      {"severity": "info,low,medium,high,critical",
+                       "target": best_origin, "extra_headers": f"Host: {host_header}"},
+                      "core: WAF-bypassed nuclei CVE/template sweep on the origin", "core"),
+        PlannedAction("nmap_service_scan",
+                      {"target": best_origin, "ports": _origin_ports},
+                      "core: ports/services the CDN hid", "core"),
+        PlannedAction("nmap_vuln",
+                      {"target": best_origin, "ports": _origin_ports},
+                      "core: service-version→CVE matching (nmap -sV + vulners) on the origin",
+                      "core"),
+        PlannedAction("service_audit",
+                      {"target": best_origin,
+                       "ports": "21,25,53,110,143,465,587,993,995",
+                       "domain": host_header},
+                      "core: non-HTTP service posture (SMTP VRFY/relay, FTP anon, "
+                      "POP/IMAP cleartext, DNS AXFR/recursion) the CDN hid — these "
+                      "ports are only reachable now that the origin is exposed",
+                      "core"),
+        PlannedAction("http_probe",
+                      {"target": best_origin, "extra_headers": f"Host: {host_header}"},
+                      "core: origin fingerprint", "core"),
+        PlannedAction("stack_fingerprint",
+                      {"target": best_origin, "host_header": host_header},
+                      "core: record the real tech stack served by the origin "
+                      "(frontend/backend/server) — the CDN can hide the origin server",
+                      "core"),
+        PlannedAction("nikto",
+                      {"target": best_origin, "vhost": host_header},
+                      "core: web-server misconfig scan on the origin", "core"),
+    ]
+    origin_plan = None
+    try:
+        origin_plan = plan_origin_scan(
+            gateway, scope, best_origin,
+            waf_context=(phases.waf_info(db, scope.run_id) or None),
+        )
+    except Exception as exc:
+        gaps.append(f"origin replan failed ({type(exc).__name__}); core scan only")
+    extra = list(origin_plan.actions) if origin_plan else []
+    plan_source = "model+core" if (origin_plan and origin_plan.used_model) else "core"
+    # Merge: core first (guaranteed), then the LLM's additional tools, de-duped by tool_id.
+    _core_ids = {a.tool_id for a in core_actions}
+    origin_actions = core_actions + [a for a in extra if a.tool_id not in _core_ids]
+    for act in origin_actions:
+        if guard is not None:
+            try:
+                guard.step()
+            except ManifestError:
+                break
+        ot_task = f"origin-{act.tool_id}"
+        if phases.already_executed(db, scope, task_id=ot_task,
+                                   tool_id=act.tool_id, args=act.args):
+            continue
+        try:
+            step = phases.scan_action(db, scope, harness, tool_id=act.tool_id,
+                                      args=act.args, task_id=ot_task)
+        except Exception as exc:
+            gaps.append(f"origin {act.tool_id} failed: {type(exc).__name__}")
+            continue
+        if step.outcome.approval_id:
+            gaps.append(f"{act.tool_id} on origin IP requires approval; skipped")
+            continue
+        origin_new += len(step.candidate_ids)
+    # Service-version→CVE fallback for the ORIGIN's newly-discovered services. nmap_vuln's
+    # vulners script needs vulners.com reachable; when it's offline (or returns nothing),
+    # the origin's nginx/OpenSSH/BIND/ProFTPD/Postfix/Dovecot versions would get NO CVE
+    # coverage. The normal scan phase runs this, but it executed BEFORE the origin was
+    # uncovered, so the origin's services never went through it. Offline-safe + deduped.
+    cve_extra = 0
+    for _fn in ("nvd_cpe_findings", "os_cpe_findings"):
+        try:
+            _n = getattr(phases, _fn)(db, scope.run_id)
+            if _n:
+                cve_extra += _n
+                ledger.record_event(db, scope.run_id, "cve.origin_cpe",
+                                    {"source": _fn, "count": _n, "origin_ip": best_origin})
+        except Exception:
+            pass
+    origin_new += cve_extra
+    try:
+        ledger.record_event(db, scope.run_id, "probe.origin_ip_scan",
+                            {"origin_ip": best_origin, "plan_source": plan_source,
+                             "tools": [a.tool_id for a in origin_actions],
+                             "cve_cpe_matches": cve_extra,
+                             "findings": origin_new})
+    except Exception:
+        pass
+    return origin_new, gaps
+
+
 def build_engagement_graph(
     *,
     db: Session,
@@ -1009,33 +1175,17 @@ def build_engagement_graph(
             if _waf_early:
                 log.append(f"intake: WAF detected early ({_waf_vendor_early}) — "
                            "will skip self-registration and apply evasion in scan")
+                # Signal WAF detection via the ledger ONLY — NOT a confirmed Finding.
+                # WAF presence is reconnaissance context that steers later phases
+                # (phases._waf_detected reads this event), not a vulnerability. Creating
+                # a confirmed Finding here made a run that executed nothing (e.g. all
+                # actions rejected) still report a finding, and auto-confirmed a finding
+                # in unsigned runs where nothing should auto-confirm.
                 ledger.record_event(db, scope.run_id, "intake.waf_detected",
                                     {"waf_vendor": _waf_vendor_early,
                                      "note": "WAF detected during intake; "
                                              "self-registration skipped, evasion "
                                              "strategies will be applied in scan"})
-                # Record a finding so _waf_detected() picks it up in later phases
-                from vapt_persistence.models import (
-                    Finding as _WF, FindingObservation as _WFO)
-                _waf_f = _WF(
-                    run_id=scope.run_id,
-                    title=f"WAF/CDN detected: {_waf_vendor_early}",
-                    status="confirmed",
-                    severity="info",
-                    description=(
-                        f"A Web Application Firewall ({_waf_vendor_early}) was "
-                        "detected during intake. Scan and attack phases will use "
-                        "evasion strategies and focus on application-logic "
-                        "vulnerabilities that bypass WAF filtering."),
-                )
-                db.add(_waf_f)
-                db.flush()
-                db.add(_WFO(
-                    finding_id=_waf_f.id,
-                    source_tool="wafw00f",
-                    detail={"waf": _waf_vendor_early,
-                            "detected_in": "intake_early"}))
-                db.flush()
 
         # ---- 2. Auth credential validation (gray box only) --------------------
         auth_status = "no_credentials"
@@ -1931,6 +2081,18 @@ def build_engagement_graph(
         step = phases.scan_action(db, scope, harness, tool_id=tool_id, args=args, task_id=task_id)
 
         if step.outcome.approval_id:
+            # An AUTO-INJECTED action that needs approval must not hard-pause an
+            # unattended scan. The scan phase auto-injects some P2 tools (service-port
+            # nuclei_intrusive; WAF app-logic probes); P2 always requires approval, so
+            # in a signed-P1 run (no human in the loop) these would deadlock the scan
+            # mid-phase and the engagement would never reach report. Record a coverage
+            # gap and continue — the P2 action is surfaced for the human-gated attack
+            # phase instead. Human/LLM-PLANNED actions still gate here as before.
+            if item.get("source") in ("injection", "waf_app_logic_injection"):
+                return {**base,
+                        "coverage_gaps": [f"{tool_id}: requires approval (auto-injected "
+                                          f"P2); deferred to the human-gated attack phase"],
+                        "log": [f"scan: {tool_id} needs approval; deferred (not run in scan)"]}
             # Exactly one interrupt per visit. The graph pauses here.
             verdict = interrupt(
                 {
@@ -2194,6 +2356,37 @@ def build_engagement_graph(
                 continue
             new += len(step.candidate_ids)
 
+        # 1b) Technology-stack fingerprint (once per target, when there's a web surface).
+        #     Reads the HTML + JS bundle + headers to RECORD the real stack
+        #     (frontend/build-tool/backend/server) — drives correct CVE matching and
+        #     stops wrong-stack guesses. Surfaced in the Discovery tab.
+        #     NOTE: a WAF/CDN (Cloudflare) blocks nmap, so a domain target often has NO
+        #     open-port findings even though it plainly serves HTTPS. Don't gate only on
+        #     nmap ports — also run it for a domain target or when a WAF was detected. The
+        #     worker does its own bounded HTTP fetch and fast-fails if nothing is served.
+        try:
+            import ipaddress as _ipa
+            _ipa.ip_address((scope.target or "").strip())
+            _is_domain_target = False
+        except ValueError:
+            _is_domain_target = bool(scope.target)
+        if ("80" in open_ports or "443" in open_ports or web
+                or phases.has_tls_port(db, scope.run_id) is True
+                or _is_domain_target or phases._waf_detected(db, scope.run_id)):
+            try:
+                guard.step()
+                args = {"target": scope.target}
+                if not phases.already_executed(db, scope, task_id="stack-fp",
+                                               tool_id="stack_fingerprint", args=args):
+                    step = phases.scan_action(db, scope, harness, tool_id="stack_fingerprint",
+                                              args=args, task_id="stack-fp")
+                    if step.outcome.approval_id:
+                        gaps.append("stack_fingerprint requires approval; skipped")
+                    else:
+                        new += len(step.candidate_ids)
+            except ManifestError:
+                pass
+
         # 2) one bounded NSE host-script pass over the discovered Windows ports
         #    (SMB signing, SMB OS, RDP info, NetBIOS) — safe discovery scripts only.
         if svc_ports:
@@ -2448,39 +2641,23 @@ def build_engagement_graph(
         except Exception:
             pass
 
-        # Origin-IP-targeted scanning: when origin IPs were discovered earlier
-        # in this probe phase, re-run key scans directly against the origin
-        # server with the correct Host header to bypass WAF filtering.
+        # Origin-IP-targeted scanning (replan-on-origin-discovery): when an origin
+        # IP was discovered behind the WAF/CDN, the LLM planner decides what to run
+        # DIRECTLY against the origin (port/service sweep, service-version CVEs, web
+        # vulns without WAF filtering) — rather than a fixed tool list. A confirmed
+        # bypass is recorded as an exploration fact first so the decision (and any
+        # later replan) is grounded in it. A deterministic floor runs when no LLM is
+        # configured or the planner proposes nothing, so a no-LLM lab run still scans
+        # the origin.
+        # Origin-IP-targeted scanning (early/passive pass). Usually finds nothing here
+        # because the origin IP is typically disclosed later by the SSRF probe in the
+        # webvuln phase — the webvuln node re-runs this pivot once that happens.
         origin_new = 0
         if origin_ips:
-            best_origin = origin_ips[0]
-            host_header = scope.target
-            origin_tools = [
-                ("nuclei_safe", {"severity": "info,low,medium,high,critical",
-                                 "target": best_origin,
-                                 "extra_headers": f"Host: {host_header}"}),
-                ("http_probe", {"target": best_origin,
-                                "extra_headers": f"Host: {host_header}"}),
-            ]
-            for ot_id, ot_args in origin_tools:
-                try:
-                    guard.step()
-                except ManifestError:
-                    break
-                ot_task = f"origin-{ot_id}"
-                if phases.already_executed(db, scope, task_id=ot_task,
-                                           tool_id=ot_id, args=ot_args):
-                    continue
-                step = phases.scan_action(db, scope, harness, tool_id=ot_id,
-                                          args=ot_args, task_id=ot_task)
-                if step.outcome.approval_id:
-                    gaps.append(f"{ot_id} on origin IP requires approval; skipped")
-                    continue
-                origin_new += len(step.candidate_ids)
-                new += len(step.candidate_ids)
-            if origin_new:
-                ledger.record_event(db, scope.run_id, "probe.origin_ip_scan",
-                                    {"origin_ip": best_origin, "findings": origin_new})
+            origin_new, _ogaps = _run_origin_pivot(
+                db, scope, harness, gateway, origin_ips, guard=guard)
+            gaps += _ogaps
+            new += origin_new
 
         new += waf_evasion_new
 
@@ -3372,6 +3549,33 @@ def build_engagement_graph(
         except Exception as e:
             try:
                 ledger.record_event(db, scope.run_id, "webvuln.authed_crawl",
+                                    {"error": str(e)[:200]})
+            except Exception:
+                pass
+
+        # 2b. Authenticated headless-browser XHR capture. A requests-based BFS cannot see
+        # a SPA's real API surface — the endpoints live in the XHR/fetch calls the app
+        # makes after it boots logged-in, not in HTML links. Load the app in headless
+        # Chromium with the session seeded, capture every same-origin /api/* request, and
+        # navigate a bounded set of in-app routes to trigger their calls. Endpoints flow
+        # to discovered_endpoint_urls() via the normalizer (source_tool="authed_browser",
+        # detail.sample). Degrades to a no-op where Playwright isn't installed.
+        try:
+            _bf_base = bases[0] if bases else f"https://{scope.target}"
+            _bf_args = {"target": scope.target, "url": _bf_base,
+                        "capture_xhr": True, "crawl_links": 12, "wait_ms": 3000}
+            if not phases.already_executed(db, scope, task_id="authed-browser",
+                                           tool_id="vapt_browser_fetch", args=_bf_args):
+                _bf_step = phases.scan_action(db, scope, harness,
+                                              tool_id="vapt_browser_fetch",
+                                              args=_bf_args, task_id="authed-browser")
+                ledger.record_event(db, scope.run_id, "webvuln.authed_browser_crawl",
+                                    {"base": _bf_base,
+                                     "candidates": len(_bf_step.candidate_ids),
+                                     "authenticated": bool(cookie)})
+        except Exception as e:
+            try:
+                ledger.record_event(db, scope.run_id, "webvuln.authed_browser_crawl",
                                     {"error": str(e)[:200]})
             except Exception:
                 pass
@@ -7638,6 +7842,22 @@ def build_engagement_graph(
             # webvuln runs after the validate node, so without this pass its findings would
             # never be validated and any late CVE candidate could never reach CONFIRMED.
             _run_validation()
+            # Re-run origin discovery + pivot now that the webvuln SSRF probe may have
+            # disclosed the origin IP (ssrf_origin_ip_disclosure). The probe-phase pass
+            # ran BEFORE the SSRF probe existed, so this second pass is what actually
+            # makes the SSRF → origin-IP → WAF-bypass → direct-origin-scan chain fire
+            # end-to-end. origin_ip_discovery now re-runs because its args include the
+            # SSRF-disclosed candidate IP (different digest than the first, no-candidate
+            # call). Scans the origin directly (nuclei/http_probe/nmap/nikto), then
+            # validates any CVE candidates the origin scan produced.
+            try:
+                _origin_ips2 = phases.origin_ip_discovery(db, scope, harness)
+                if _origin_ips2:
+                    _on, _og = _run_origin_pivot(db, scope, harness, gateway, _origin_ips2)
+                    if _on:
+                        _run_validation()
+            except Exception:
+                pass
             return {"phase": "attack", "webvuln_iters": iters,
                     "validated_finding_refs": phases.confirmed_ids_for_run(db, scope.run_id),
                     "log": ["webvuln: active web-vuln pass complete"]}

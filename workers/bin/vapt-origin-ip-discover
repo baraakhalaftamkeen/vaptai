@@ -38,6 +38,8 @@ from urllib.parse import quote_plus
 
 try:
     import requests
+    import urllib3
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 except ImportError:
     print(json.dumps({"error": "requests not available", "origin_ips": []}))
     sys.exit(0)
@@ -289,9 +291,73 @@ def method_shodan(domain: str) -> list[dict]:
     return results
 
 
+def method_candidate_ips(candidates: list[str]) -> list[dict]:
+    """IPs supplied by the orchestrator from other signals — most importantly an
+    SSRF that echoes the server's egress IP (e.g. the ssrf_origin_ip_disclosure
+    finding). These are the single strongest origin signal yet the discovery tool
+    previously ignored them, so a run could hold the origin IP in one finding and
+    still report 'No origin IPs found' here. Feed them in as high-confidence."""
+    results = []
+    for ip in candidates:
+        ip = ip.strip()
+        if ip and _valid_origin(ip):
+            results.append({
+                "ip": ip, "method": "ssrf_disclosed",
+                "detail": f"supplied candidate (e.g. SSRF egress-IP echo): {ip}",
+                "confidence": "high",
+            })
+    return results
+
+
+def verify_waf_bypass(domain: str, ip: str) -> dict:
+    """Connect directly to a candidate origin IP with the real Host header and
+    compare against the CDN-fronted site. If the origin serves the same app and
+    does NOT carry the CDN's fingerprint, the WAF/rate-limiting/bot protection is
+    bypassable by hitting the origin directly — a high-severity finding."""
+    out: dict = {"ip": ip, "bypassable": False}
+    try:
+        fronted = requests.get(f"https://{domain}/", timeout=_TIMEOUT,
+                               headers={"User-Agent": _UA})
+        fronted_len = len(fronted.content)
+    except Exception as e:
+        out["error"] = f"fronted fetch failed: {e}"
+        return out
+    for scheme in ("https", "http"):
+        try:
+            direct = requests.get(
+                f"{scheme}://{ip}/", timeout=_TIMEOUT, verify=False,
+                headers={"User-Agent": _UA, "Host": domain},
+                allow_redirects=False,
+            )
+        except Exception as e:
+            out[f"{scheme}_error"] = str(e)[:120]
+            continue
+        server = direct.headers.get("Server", "").lower()
+        has_cdn_hdr = ("cf-ray" in {k.lower() for k in direct.headers} or
+                       "cloudflare" in server)
+        # same app if body size is within 15% of the fronted response, or status ok
+        size_match = (fronted_len and
+                      abs(len(direct.content) - fronted_len) <= max(256, fronted_len * 0.15))
+        out[f"{scheme}_status"] = direct.status_code
+        out[f"{scheme}_server"] = direct.headers.get("Server", "")
+        if direct.status_code < 500 and not has_cdn_hdr and (size_match or direct.status_code in (200, 301, 302)):
+            out["bypassable"] = True
+            out["scheme"] = scheme
+            out["evidence"] = (
+                f"Direct {scheme}://{ip}/ with Host: {domain} → HTTP {direct.status_code} "
+                f"(Server: {direct.headers.get('Server','?')}, {len(direct.content)}b vs "
+                f"{fronted_len}b fronted), no CDN header. Cloudflare/WAF bypassable by "
+                f"connecting to the origin directly; restrict the origin firewall to CDN ranges."
+            )
+            break
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser(description="Origin IP discovery behind WAF/CDN")
     parser.add_argument("--domain", required=True, help="Target domain")
+    parser.add_argument("--candidate-ips", default=os.environ.get("VAPT_SSRF_ORIGIN_IPS", ""),
+                        help="comma-separated origin-IP candidates from other signals (e.g. SSRF egress IP)")
     args = parser.parse_args()
 
     domain = args.domain.strip().lower()
@@ -299,10 +365,13 @@ def main():
         print(json.dumps({"error": "invalid domain", "origin_ips": []}))
         sys.exit(1)
 
+    candidate_ips = [c for c in (args.candidate_ips or "").replace(" ", ",").split(",") if c]
+
     all_results: list[dict] = []
     methods_summary: dict[str, int] = {}
 
     for name, fn in [
+        ("candidate_ips", lambda _d: method_candidate_ips(candidate_ips)),
         ("dns_subdomains", method_dns_subdomains),
         ("mx_records", method_mx_records),
         ("crt.sh", method_crtsh),
@@ -344,11 +413,32 @@ def main():
                        -ip_counts.get(x.get("ip", ""), 0)),
     )
 
+    # Verify WAF bypass on the top candidates: a disclosed origin IP only matters
+    # if the origin actually answers for the domain outside the CDN. Emit a
+    # high-severity finding when it does.
+    findings: list[dict] = []
+    for entry in origin_ips[:5]:
+        ip = entry.get("ip", "")
+        if not ip:
+            continue
+        bypass = verify_waf_bypass(domain, ip)
+        entry["waf_bypass"] = bypass
+        if bypass.get("bypassable"):
+            findings.append({
+                "type": "waf_bypass_origin_exposed",
+                "severity": "high",
+                "url": f"https://{domain}/",
+                "param": ip,
+                "evidence": bypass.get("evidence", f"Origin {ip} reachable directly."),
+                "confirmed": True,
+            })
+
     output = {
         "domain": domain,
         "origin_ips": origin_ips[:20],
         "methods": methods_summary,
         "total_unique": len(seen),
+        "findings": findings,
     }
     print(json.dumps(output, indent=2))
 

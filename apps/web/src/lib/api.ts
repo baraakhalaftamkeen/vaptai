@@ -122,6 +122,25 @@ export interface DiscoveryData {
   parameters: { url: string; param: string }[];
   forms: Record<string, unknown>[];
   technologies: string[];
+  stack?: {
+    label: string;
+    frontend?: string;
+    build_tool?: string;
+    backend?: string;
+    server?: string;
+    waf?: string;
+    url?: string;
+    evidence?: string;
+  }[];
+  waf?: { detected: boolean; vendor: string } | null;
+  origin_ips?: {
+    ip: string;
+    method?: string;
+    confidence?: string;
+    waf_bypassed?: boolean;
+    scanned?: boolean;
+    tools?: string[];
+  }[];
 }
 
 export type PermissionKey =

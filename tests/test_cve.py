@@ -6,6 +6,8 @@ import pytest
 import vapt_persistence.db as dbmod
 from vapt_agents import cve, phases
 from vapt_agents.cve import (
+    _cpe_version_applies as cpe_version_applies,
+    _ver_tuple as ver_tuple,
     cpe_cve_match,
     cve_feed,
     enrich_cve_findings,
@@ -139,10 +141,24 @@ def test_cve_feed_offline_is_empty():
 _CPE_DICT = {"products": [
     {"cpe": {"cpeName": "cpe:2.3:a:microsoft:internet_information_services:-:*:*:*:*:*:*:*"}},
 ]}
+def _cpe_cve(cid: str, score: float, criteria: str, **ranges):
+    """Build an NVD vuln record with one vulnerable cpeMatch (optionally version-ranged)."""
+    cm = {"vulnerable": True, "criteria": criteria, **ranges}
+    return {"cve": {
+        "id": cid,
+        "metrics": {"cvssMetricV31": [{"cvssData": {"baseScore": score}}]},
+        "descriptions": [{"lang": "en", "value": f"issue {cid}"}],
+        "configurations": [{"nodes": [{"cpeMatch": [cm]}]}],
+    }}
+
+
+# IIS 10.0: one CVE that genuinely covers 10.0, plus NVD noise that must be filtered —
+# an exact 7.5 CPE and an out-of-range CVE (NVD's virtualMatchString returns these).
+_IIS = "cpe:2.3:a:microsoft:internet_information_services"
 _CPE_CVES = {"vulnerabilities": [
-    {"cve": {"id": "CVE-2015-1635",
-             "metrics": {"cvssMetricV31": [{"cvssData": {"baseScore": 9.8}}]},
-             "descriptions": [{"lang": "en", "value": "HTTP.sys RCE in IIS."}]}},
+    _cpe_cve("CVE-2015-1635", 9.8, f"{_IIS}:10.0:*:*:*:*:*:*:*"),                   # exact 10.0 ✓
+    _cpe_cve("CVE-2010-0000", 7.5, f"{_IIS}:7.5:*:*:*:*:*:*:*"),                    # exact 7.5 ✗
+    _cpe_cve("CVE-2009-9999", 9.0, f"{_IIS}:*:*:*:*:*:*:*:*", versionEndExcluding="9.0"),  # <9.0 ✗
 ]}
 
 
@@ -154,8 +170,30 @@ def test_resolve_cpe_picks_application_cpe():
 def test_cpe_cve_match_returns_cves_for_version():
     out = cpe_cve_match("Microsoft IIS httpd", "10.0",
                         _fetch_cpe=lambda p, t: _CPE_DICT, _fetch_cve=lambda vms, t: _CPE_CVES)
-    assert out and out[0]["cve_id"] == "CVE-2015-1635"
+    ids = [o["cve_id"] for o in out]
+    assert ids == ["CVE-2015-1635"]                       # only the one covering 10.0
+    assert "CVE-2010-0000" not in ids and "CVE-2009-9999" not in ids  # version FPs filtered
     assert out[0]["severity"] == "critical"
+
+
+def test_cpe_version_applies_exact_and_range():
+    v89 = ver_tuple("8.9p1")
+    assert ver_tuple("8.9p1") == (8, 9)
+    assert ver_tuple("9.18.39-0ubuntu0") == (9, 18, 39, 0)
+    # exact old version must NOT match a modern release
+    assert cpe_version_applies(v89, {"vulnerable": True,
+        "criteria": "cpe:2.3:a:openbsd:openssh:1.2.27:*:*:*:*:*:*:*"}) is False
+    # a range that includes 8.9 must match
+    assert cpe_version_applies(v89, {"vulnerable": True,
+        "criteria": "cpe:2.3:a:openbsd:openssh:*:*:*:*:*:*:*:*",
+        "versionEndExcluding": "9.3"}) is True
+    # a bare wildcard with no bounds is too broad → reject
+    assert cpe_version_applies(v89, {"vulnerable": True,
+        "criteria": "cpe:2.3:a:openbsd:openssh:*:*:*:*:*:*:*:*"}) is False
+    # a vulnerable:false 'running-on' platform never matches
+    assert cpe_version_applies(v89, {"vulnerable": False,
+        "criteria": "cpe:2.3:a:openbsd:openssh:*:*:*:*:*:*:*:*",
+        "versionEndExcluding": "9.3"}) is False
 
 
 def test_cpe_cve_match_requires_version():

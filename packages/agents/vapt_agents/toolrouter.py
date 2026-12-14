@@ -156,6 +156,21 @@ def route_actions(db: Session, scope: RunScope, harness, *, limit: int = 48
     if {"25", "465", "587"} & ports or "smtp" in names:
         add("swaks_relay", {})
 
+    # --- Non-HTTP service posture (SMTP / FTP / POP / IMAP / DNS) ---------------------
+    # The port scan LISTS these as open but never tests them. service_audit does safe,
+    # single-shot checks (VRFY enum, open-relay, FTP anon, cleartext mail auth, DNS
+    # AXFR/recursion). These posture issues matter most on a WAF-bypassed origin, where
+    # the CDN only fronts :443 and leaves :25/:21/:53 directly exposed.
+    _svc_ports = ({"21", "25", "53", "110", "143", "465", "587", "993", "995"} & ports)
+    _svc_names = {n for n in ("ftp", "smtp", "pop3", "imap", "domain", "dns") if n in names}
+    if _svc_ports or _svc_names:
+        _sa_args: dict = {}
+        if _svc_ports:
+            _sa_args["ports"] = ",".join(sorted(_svc_ports, key=int))
+        if not _is_ip(scope.target):
+            _sa_args["domain"] = scope.target
+        add("service_audit", _sa_args)
+
     # --- MSSQL -----------------------------------------------------------------------
     if "1433" in ports or "ms-sql" in names or "mssql" in names:
         if domain_args:

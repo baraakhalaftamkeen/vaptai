@@ -226,6 +226,22 @@ def _mk_build(tool_id: str, bins: list[str], template: list[str]):
             v = _resolve(tok, args)
             if v is not None:
                 argv.append(v)
+        # Origin-discovery candidate IPs (e.g. an SSRF egress-IP echo) passed from
+        # the orchestrator. Appended at build time, flag omitted when none. Only
+        # IPv4-ish chars allowed (argv-only, but keep it strictly numeric/dots/commas).
+        if tool_id == "origin_ip_discover":
+            cips = str(args.get("candidate_ips", "")).strip()
+            cips = "".join(c for c in cips if c in "0123456789.,")
+            if cips:
+                argv += ["--candidate-ips", cips]
+        # nikto against an origin IP: present the real virtual host so the origin's
+        # nginx/Apache serves the right site (not its default vhost). Used by the
+        # origin-IP pivot to scan the backend directly, bypassing the WAF/CDN.
+        if tool_id == "nikto":
+            vhost = str(args.get("vhost", "")).strip()
+            if vhost and all(c not in vhost for c in ("\r", "\n", "\x00", " ")) \
+               and not vhost.startswith("-"):
+                argv += ["-vhost", vhost]
         # Authenticated-scanning cookie — appended at argv build time, not plan time, so a
         # single plan item adapts to "unauth before login" vs "authed after login".
         if flag:

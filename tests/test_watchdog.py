@@ -145,3 +145,78 @@ def test_cleanup_is_idempotent(db):
         if ev.payload.get("digest") == "once"
     ]
     assert len(hits) == 1
+
+
+# --- run-level recovery (orphaned "running" runs) -----------------------------
+from vapt_orch.watchdog import recover_orphaned_runs
+from vapt_persistence.models import Outbox
+
+
+def _age_run_event(sess, run_id: str, *, kind: str, age_minutes: int,
+                   seq: int) -> RunEvent:
+    """Add a RunEvent whose created_at is backdated so staleness logic fires."""
+    ev = RunEvent(run_id=run_id, seq=seq, kind=kind, payload={})
+    sess.add(ev); sess.flush()
+    ev.created_at = datetime.now(UTC) - timedelta(minutes=age_minutes)
+    sess.commit()
+    return ev
+
+
+def test_recovers_stale_running_run(db):
+    """A run stuck in 'running' with only an old event is recovered once:
+    a run.recovered event + a run.resume outbox row, and it stays 'running'."""
+    s, run_id = db
+    _age_run_event(s, run_id, kind="phase.scan", age_minutes=12, seq=1)
+    assert recover_orphaned_runs() == 1
+    s.expire_all()
+    rec = [e for e in s.query(RunEvent).filter_by(run_id=run_id,
+                                                  kind="run.recovered").all()]
+    assert len(rec) == 1 and rec[0].payload.get("attempt") == 1
+    ob = s.query(Outbox).filter_by(run_id=run_id, topic="run.resume").all()
+    assert len(ob) == 1
+    assert s.get(Run, run_id).status == "running"
+
+
+def test_recovery_is_debounced(db):
+    """A second sweep while a recent recovery is still in flight does NOT
+    enqueue another resume (prevents piled-up concurrent resumes)."""
+    s, run_id = db
+    _age_run_event(s, run_id, kind="phase.scan", age_minutes=12, seq=1)
+    assert recover_orphaned_runs() == 1
+    # Immediate second sweep: the run.recovered just written is fresh → skip.
+    assert recover_orphaned_runs() == 0
+    assert s.query(Outbox).filter_by(run_id=run_id, topic="run.resume").count() == 1
+
+
+def test_gives_up_when_too_stale(db):
+    """A run whose last event is far past the give-up window is marked terminally
+    'failed' instead of resumed, so the sweep stops re-firing on it."""
+    s, run_id = db
+    _age_run_event(s, run_id, kind="phase.scan", age_minutes=90, seq=1)
+    assert recover_orphaned_runs() == 0          # not "recovered" — failed instead
+    s.expire_all()
+    run = s.get(Run, run_id)
+    assert run.status == "failed"
+    failed = s.query(RunEvent).filter_by(run_id=run_id, kind="run.failed").all()
+    assert len(failed) == 1 and failed[0].payload.get("too_stale") is True
+    # And a subsequent sweep leaves the now-terminal run alone.
+    assert recover_orphaned_runs() == 0
+    assert s.query(Outbox).filter_by(run_id=run_id, topic="run.resume").count() == 0
+
+
+def test_gives_up_after_max_attempts(db):
+    """After _MAX_RECOVER_ATTEMPTS prior recoveries the run is failed, not
+    resumed again — guards the 'resume keeps dying' hard-hang loop."""
+    import vapt_orch.watchdog as wd
+    s, run_id = db
+    # Last real event is stale enough to sweep but NOT past the give-up window,
+    # so only the attempt cap can trip.
+    _age_run_event(s, run_id, kind="phase.scan", age_minutes=12, seq=1)
+    # Seed MAX prior recovered events, each already stale (so debounce passes).
+    for i in range(wd._MAX_RECOVER_ATTEMPTS):
+        _age_run_event(s, run_id, kind="run.recovered", age_minutes=11, seq=2 + i)
+    assert recover_orphaned_runs() == 0
+    s.expire_all()
+    assert s.get(Run, run_id).status == "failed"
+    f = s.query(RunEvent).filter_by(run_id=run_id, kind="run.failed").one()
+    assert f.payload.get("recover_attempts") == wd._MAX_RECOVER_ATTEMPTS

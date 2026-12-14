@@ -51,7 +51,7 @@ import os
 from datetime import UTC, datetime, timedelta
 
 from celery.signals import worker_ready
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, text
 
 from vapt_persistence import ledger
 # Lazy-resolve SessionLocal via the module. `vapt_persistence.db.SessionLocal`
@@ -74,6 +74,27 @@ _STALE_AGE_MINUTES = int(os.environ.get("VAPT_WATCHDOG_STALE_MINUTES", "15"))
 # longest single tool, nmap_vuln at 900s, still writes proposed/executing events
 # at the start). Operators can tune via VAPT_WATCHDOG_STALE_RUN_MINUTES.
 _STALE_RUN_MINUTES = int(os.environ.get("VAPT_WATCHDOG_STALE_RUN_MINUTES", "10"))
+
+# A run that cannot be driven back to life is marked terminally ``failed`` rather
+# than resumed forever. Two independent give-up conditions, whichever trips first:
+#   * It has already been recovered this many times and is still stale — the
+#     resume keeps dying (a hard hang, a poisoned checkpoint). Default 3.
+#   * Its last event is older than this many minutes — far past any legitimate
+#     tool runtime, so a resume would restart hours-old work no operator wants.
+#     Default 30 (3× the stale threshold). Tunable for long custom tools.
+# Marking it ``failed`` moves it out of ``running`` so the sweep stops re-firing
+# and the UI/report pipeline see a dead run instead of an eternal "running".
+_MAX_RECOVER_ATTEMPTS = int(os.environ.get("VAPT_WATCHDOG_MAX_RECOVER_ATTEMPTS", "3"))
+_GIVE_UP_MINUTES = int(os.environ.get("VAPT_WATCHDOG_GIVE_UP_MINUTES", "30"))
+
+# The recovery sweep must never block behind a run whose rows are held by a
+# LIVE-but-stalled driver (an open super-step transaction). A short per-session
+# lock-wait keeps a contended INSERT from stalling the whole sweep for the
+# server default (50s), and SKIP LOCKED makes the claim step step over such a
+# run entirely instead of deadlocking against it. MySQL/MariaDB only; on SQLite
+# (dev/tests) writes are already serialized so both are harmless no-ops.
+_RECOVER_LOCK_WAIT_SECONDS = int(
+    os.environ.get("VAPT_WATCHDOG_LOCK_WAIT_SECONDS", "3"))
 
 # States the watchdog considers stale when old. The real state machine is
 # `proposed → authorized → executing → executed`; everything else is terminal
@@ -180,7 +201,19 @@ def recover_orphaned_runs(stale_minutes: int | None = None) -> int:
                 return 0
             _init_engine(_db_url)
 
+        give_up_cutoff = datetime.now(UTC) - timedelta(minutes=_GIVE_UP_MINUTES)
         with dbmod.SessionLocal() as s:
+            _is_mysql = s.bind is not None and s.bind.dialect.name == "mysql"
+            # Fail fast instead of stalling the whole sweep for the server-default
+            # lock-wait (observed: 50s per contended INSERT) when a live-but-stalled
+            # driver holds this run's rows inside an open super-step transaction.
+            if _is_mysql:
+                try:
+                    s.execute(text("SET SESSION innodb_lock_wait_timeout = :t"),
+                              {"t": _RECOVER_LOCK_WAIT_SECONDS})
+                except Exception:
+                    pass
+
             # Subquery: latest event timestamp per run
             latest_event = (
                 select(RunEvent.run_id, func.max(RunEvent.created_at).label("last_event"))
@@ -188,7 +221,7 @@ def recover_orphaned_runs(stale_minutes: int | None = None) -> int:
                 .subquery()
             )
 
-            stuck_runs = (
+            q = (
                 s.query(Run)
                 .outerjoin(latest_event, Run.id == latest_event.c.run_id)
                 .filter(
@@ -198,22 +231,95 @@ def recover_orphaned_runs(stale_minutes: int | None = None) -> int:
                         latest_event.c.last_event.is_(None),
                     ),
                 )
-                .all()
             )
+            # Claim the stuck runs, skipping any whose row is currently locked by a
+            # live driver — those aren't orphaned, they're mid-step, so stepping
+            # over them avoids both the 50s lock-wait and the seq-collision deadlock
+            # the old unguarded INSERT hit (error 1205/1213). SKIP LOCKED is
+            # MySQL-only; SQLite serializes writes already so a plain query is fine.
+            if _is_mysql:
+                try:
+                    q = q.with_for_update(skip_locked=True)
+                except Exception:
+                    pass
+            try:
+                stuck_runs = q.all()
+            except Exception as e:
+                # Even the claim can hit the short lock-wait when a row is contended
+                # without SKIP LOCKED support — treat as "nothing claimable now".
+                s.rollback()
+                _log.warning("watchdog: claim query contended, skipping sweep: %s", e)
+                stuck_runs = []
 
             for run in stuck_runs:
                 try:
-                    # Next seq for this run
+                    # How many times have we already tried to revive this run, and
+                    # how stale is it? Give up (mark terminally failed) when either
+                    # the attempt budget is spent or it is far past any real runtime
+                    # — resuming hours-old or repeatedly-dying work helps no one and
+                    # keeps the sweep firing forever.
+                    recover_count = s.query(func.count(RunEvent.id)).filter(
+                        RunEvent.run_id == run.id,
+                        RunEvent.kind == "run.recovered",
+                    ).scalar() or 0
+                    last_recovered = s.query(func.max(RunEvent.created_at)).filter(
+                        RunEvent.run_id == run.id,
+                        RunEvent.kind == "run.recovered",
+                    ).scalar()
+                    last_event_at = s.query(func.max(RunEvent.created_at)).filter(
+                        RunEvent.run_id == run.id,
+                    ).scalar()
+
                     max_seq = s.query(func.max(RunEvent.seq)).filter(
                         RunEvent.run_id == run.id
                     ).scalar() or 0
+
+                    # DB drivers (SQLite, pymysql) hand back naive datetimes;
+                    # our cutoffs are UTC-aware. Coerce before any Python-side
+                    # comparison so they don't raise "can't compare naive/aware".
+                    def _aware(dt):
+                        if dt is not None and dt.tzinfo is None:
+                            return dt.replace(tzinfo=UTC)
+                        return dt
+
+                    last_event_at = _aware(last_event_at)
+                    last_recovered = _aware(last_recovered)
+                    _too_stale = last_event_at is not None and last_event_at < give_up_cutoff
+                    if recover_count >= _MAX_RECOVER_ATTEMPTS or _too_stale:
+                        run.status = "failed"
+                        run.phase = run.phase or "failed"
+                        s.add(RunEvent(
+                            run_id=run.id,
+                            seq=max_seq + 1,
+                            kind="run.failed",
+                            payload={"reason": "unrecoverable_orphan",
+                                     "recover_attempts": int(recover_count),
+                                     "too_stale": bool(_too_stale),
+                                     "give_up_minutes": _GIVE_UP_MINUTES},
+                        ))
+                        s.commit()
+                        _log.warning(
+                            "watchdog: gave up on run %s after %d attempt(s) "
+                            "(too_stale=%s) — marked failed",
+                            run.id, int(recover_count), bool(_too_stale),
+                        )
+                        continue
+
+                    # Debounce: a recovery from a previous sweep is probably still
+                    # resuming (the resume re-enters the graph and can run minutes).
+                    # Re-enqueuing every sweep piles up concurrent resumes that race
+                    # on the event sequence. Skip until that in-flight attempt has
+                    # itself gone stale.
+                    if last_recovered is not None and last_recovered >= cutoff:
+                        continue
 
                     s.add(RunEvent(
                         run_id=run.id,
                         seq=max_seq + 1,
                         kind="run.recovered",
                         payload={"reason": "worker_restart_orphan",
-                                 "stale_minutes": threshold},
+                                 "stale_minutes": threshold,
+                                 "attempt": int(recover_count) + 1},
                     ))
                     s.add(Outbox(
                         run_id=run.id,
@@ -223,8 +329,8 @@ def recover_orphaned_runs(stale_minutes: int | None = None) -> int:
                     s.commit()
                     recovered += 1
                     _log.warning(
-                        "watchdog: recovered orphaned run %s (last event older than %d min)",
-                        run.id, threshold,
+                        "watchdog: recovered orphaned run %s (attempt %d, last event "
+                        "older than %d min)", run.id, int(recover_count) + 1, threshold,
                     )
                 except Exception as e:
                     s.rollback()

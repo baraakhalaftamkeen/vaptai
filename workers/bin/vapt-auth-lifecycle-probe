@@ -420,13 +420,18 @@ def main() -> int:
             break
 
     if not logout_found:
+        # For a JWT-in-localStorage app, "logout" is typically client-side (the
+        # SPA discards the token). A missing *server-side* logout/revocation is a
+        # real but low-severity gap, not high — unless token invalidation is also
+        # proven broken (handled separately as token_not_invalidated).
         findings.append({
             "type": "missing_logout",
-            "severity": "high",
+            "severity": "low",
             "url": base,
-            "evidence": (f"No logout endpoint found. Tested {len(_LOGOUT_PATHS)} "
-                         f"common paths (POST+GET). All returned 404 or Express "
-                         f"'Cannot POST/GET' errors."),
+            "evidence": (f"No server-side logout endpoint found. Tested {len(_LOGOUT_PATHS)} "
+                         f"common paths (POST+GET), all 404/'Cannot POST/GET'. For a "
+                         f"token-in-localStorage app logout is usually client-side; the gap "
+                         f"is the lack of server-side token revocation."),
             "confirmed": True,
         })
 
@@ -712,11 +717,16 @@ def main() -> int:
             if accepted:
                 findings.append({
                     "type": "weak_password_policy",
-                    "severity": "critical",
+                    # A missing complexity/common-password check is a real weakness
+                    # but not a direct compromise — medium, not critical. (Critical
+                    # was a severity-inflation bug: accepting a weak password is not
+                    # equivalent to RCE or auth bypass.)
+                    "severity": "medium",
                     "url": signup_url,
                     "evidence": (f"Signup accepts trivially weak password "
-                                 f"'{weak_pw}'. No complexity rules or "
-                                 f"breach-list validation enforced."),
+                                 f"'{weak_pw}' (length {len(weak_pw)}). A minimum-length "
+                                 f"check may exist, but no complexity or "
+                                 f"breach/common-password validation is enforced."),
                     "confirmed": True,
                 })
                 break

@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 from vapt_domain.enums import AgentRole, FindingStatus
 from vapt_harness import ActionContext, ActionOutcome, GovernedHarness
 from vapt_persistence import ledger
-from vapt_persistence.models import Approval, Finding, FindingObservation
+from vapt_persistence.models import Approval, Finding, FindingObservation, RunEvent
 from vapt_tools import action_digest, idempotency_key
 
 from .exploration import record_fact_from_scan_step
@@ -1295,10 +1295,24 @@ _WAF_DEFAULT_BURST = 3
 
 
 def _waf_detected(db: Session, run_id: str) -> bool:
-    """Check if a WAF/CDN was detected for this run (wafw00f or nuclei waf-detect)."""
+    """Check if a WAF/CDN was detected for this run (early intake probe, wafw00f, or
+    nuclei waf-detect). WAF detection is reconnaissance CONTEXT, not a vulnerability, so
+    it is signalled via the ledger (a run event), never a confirmed Finding — otherwise a
+    run that executed nothing (all actions rejected) would still show a finding."""
     if run_id in _WAF_DETECTED_CACHE:
         return _WAF_DETECTED_CACHE[run_id]
     hit = False
+    # Ledger-based signal from the early intake WAF probe (DB-persistent across phases
+    # and Celery workers, unlike the in-memory cache).
+    ev = db.execute(
+        select(RunEvent.id).where(
+            RunEvent.run_id == run_id,
+            RunEvent.kind == "intake.waf_detected",
+        ).limit(1)
+    ).first()
+    if ev is not None:
+        _WAF_DETECTED_CACHE[run_id] = True
+        return True
     for fid in db.execute(select(Finding.id).where(Finding.run_id == run_id)).scalars().all():
         for o in db.execute(
             select(FindingObservation).where(FindingObservation.finding_id == fid)
@@ -1361,6 +1375,28 @@ def waf_info(db: Session, run_id: str) -> dict:
     return {"waf_vendor": waf_vendor, "origin_ips": origin_ips}
 
 
+def _ssrf_origin_candidates(db: Session, run_id: str) -> list[str]:
+    """Harvest IPv4 addresses disclosed by SSRF findings (e.g. an egress-IP echo)
+    so origin discovery can verify them directly. The SSRF often reveals the exact
+    origin IP that passive DNS/CT methods miss — feeding it in is what connects
+    'ssrf_origin_ip_disclosure' to an actual WAF-bypass verification."""
+    import re as _re
+    ipv4 = _re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
+    cands: list[str] = []
+    for fid in db.execute(select(Finding.id).where(Finding.run_id == run_id)).scalars().all():
+        for o in db.execute(
+            select(FindingObservation).where(FindingObservation.finding_id == fid)
+        ).scalars().all():
+            if "ssrf" not in (o.source_tool or "").lower():
+                continue
+            detail = o.detail or {}
+            blob = " ".join(str(detail.get(k, "")) for k in ("evidence", "excerpt", "content", "ip"))
+            for ip in ipv4.findall(blob):
+                if ip not in cands:
+                    cands.append(ip)
+    return cands
+
+
 def origin_ip_discovery(
     db: Session, scope: RunScope, harness: GovernedHarness,
 ) -> list[str]:
@@ -1369,6 +1405,9 @@ def origin_ip_discovery(
     if not _waf_detected(db, scope.run_id):
         return []
     args = {"target": scope.target, "domain": scope.target}
+    candidates = _ssrf_origin_candidates(db, scope.run_id)
+    if candidates:
+        args["candidate_ips"] = ",".join(candidates[:10])
     if already_executed(db, scope, task_id="origin-ip", tool_id="origin_ip_discover", args=args):
         info = waf_info(db, scope.run_id)
         return [e["ip"] for e in info.get("origin_ips", [])]

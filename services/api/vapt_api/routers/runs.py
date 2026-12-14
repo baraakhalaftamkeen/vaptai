@@ -14,7 +14,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from vapt_domain.enums import Role, RunStatus, TestingMode
 from vapt_domain.schemas import RunCreate, RunOut
-from vapt_persistence.models import Approval, Engagement, Outbox, Run, RunEvent, ScopeVersion
+from vapt_persistence.models import (
+    Approval, Engagement, Finding, FindingObservation, Outbox, Run, RunEvent, ScopeVersion,
+)
 
 from ..deps import CurrentUser, get_current_user, get_db, require_project_role
 
@@ -204,6 +206,9 @@ class DiscoveryOut(BaseModel):
     parameters: list[dict]
     forms: list[dict]
     technologies: list[str]
+    stack: list[dict] = []             # [{label, frontend, build_tool, backend, server, waf, url, evidence}]
+    waf: dict | None = None            # {detected: bool, vendor: str}
+    origin_ips: list[dict] = []        # [{ip, method, confidence, waf_bypassed, scanned}]
 
 
 def _safe_list(val: object) -> list:
@@ -239,10 +244,33 @@ def run_discovery(
     param_seen: set[str] = set()
     forms: list[dict] = []
     technologies: set[str] = set()
+    waf: dict | None = None
+    origin_map: dict[str, dict] = {}   # ip -> {ip, method, confidence, waf_bypassed, scanned}
 
     for e in events:
         p = e.payload or {}
         kind = e.kind
+
+        # ── WAF / CDN detection (recon context) ──
+        if kind == "intake.waf_detected":
+            waf = {"detected": True, "vendor": str(p.get("waf_vendor") or "unknown")}
+
+        # ── origin IPs discovered behind the WAF/CDN ──
+        if kind == "waf.origin_ips":
+            for ip in _safe_list(p.get("ips")):
+                origin_map.setdefault(str(ip), {"ip": str(ip), "method": "discovery",
+                                                "confidence": "high",
+                                                "waf_bypassed": False, "scanned": False})
+        # ── origin-IP-targeted scan ran (WAF bypassed by hitting the origin directly) ──
+        if kind == "probe.origin_ip_scan":
+            ip = str(p.get("origin_ip") or "")
+            if ip:
+                ent = origin_map.setdefault(ip, {"ip": ip, "method": "ssrf/discovery",
+                                                 "confidence": "high",
+                                                 "waf_bypassed": False, "scanned": False})
+                ent["waf_bypassed"] = True
+                ent["scanned"] = True
+                ent["tools"] = _safe_list(p.get("tools"))
 
         # ── phase events ──
         if kind == "phase.scan":
@@ -396,6 +424,38 @@ def run_discovery(
                     if h:
                         subdomains.add(str(h))
 
+    # ── technology stack (from the stack_fingerprint probe's observations) ──
+    stack: list[dict] = []
+    _stack_seen: set[str] = set()
+    stack_rows = db.execute(
+        select(FindingObservation.detail)
+        .join(Finding, Finding.id == FindingObservation.finding_id)
+        .where(Finding.run_id == run_id, FindingObservation.source_tool == "stack_fingerprint")
+    ).scalars().all()
+    for detail in stack_rows:
+        if not isinstance(detail, dict):
+            continue
+        label = str(detail.get("stack_summary") or detail.get("frontend_label") or "").strip()
+        url = str(detail.get("url") or "")
+        key = f"{url}|{label}"
+        if not label or key in _stack_seen:
+            continue
+        _stack_seen.add(key)
+        stack.append({
+            "label": label,
+            "frontend": detail.get("frontend_label") or detail.get("frontend") or "",
+            "build_tool": detail.get("build_tool") or "",
+            "backend": detail.get("backend") or "",
+            "server": detail.get("server") or "",
+            "waf": detail.get("waf") or "",
+            "url": url,
+            "evidence": detail.get("evidence") or "",
+        })
+        # also expose the component pieces in the flat technologies list
+        for piece in (detail.get("frontend_label"), detail.get("backend"), detail.get("server")):
+            if piece:
+                technologies.add(str(piece))
+
     return DiscoveryOut(
         subdomains=sorted(subdomains),
         live_targets=sorted(live_targets),
@@ -403,6 +463,9 @@ def run_discovery(
         parameters=parameters[:500],
         forms=forms[:100],
         technologies=sorted(technologies),
+        stack=stack,
+        waf=waf,
+        origin_ips=list(origin_map.values()),
     )
 
 

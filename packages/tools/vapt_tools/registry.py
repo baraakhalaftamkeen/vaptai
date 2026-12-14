@@ -1034,6 +1034,14 @@ _SHIPPED_SESSION_PROBE_BIN = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
     "workers", "bin", "vapt-session-probe",
 )
+_SHIPPED_SERVICE_AUDIT_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-service-audit",
+)
+_SHIPPED_STACK_FINGERPRINT_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-stack-fingerprint",
+)
 _SHIPPED_CSRF_PROBE_BIN = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
     "workers", "bin", "vapt-csrf-probe",
@@ -1188,6 +1196,38 @@ def _build_api_audit_probe(args: dict) -> list[str]:
     if paths:
         _reject_option_like(paths)
         argv += ["--paths", paths]
+    return argv
+
+
+def _build_stack_fingerprint(args: dict) -> list[str]:
+    binary = os.environ.get("VAPT_STACK_FINGERPRINT_BIN", _SHIPPED_STACK_FINGERPRINT_BIN)
+    target = _valid_host(str(args["target"]))
+    argv = [binary, "--target", target]
+    base_url = str(args.get("base_url", "")).strip()
+    if base_url and base_url.lower().startswith(("http://", "https://")):
+        _reject_option_like(base_url)
+        argv += ["--base-url", base_url]
+    host_header = str(args.get("host_header", "") or args.get("domain", "")).strip()
+    if host_header:
+        _reject_option_like(host_header)
+        argv += ["--host-header", _valid_host(host_header)]
+    return argv
+
+
+def _build_service_audit(args: dict) -> list[str]:
+    binary = os.environ.get("VAPT_SERVICE_AUDIT_BIN", _SHIPPED_SERVICE_AUDIT_BIN)
+    target = _valid_host(str(args["target"]))
+    argv = [binary, "--target", target]
+    ports = str(args.get("ports", "")).strip()
+    if ports:
+        _reject_option_like(ports)
+        if not all(p.strip().isdigit() for p in ports.split(",") if p.strip()):
+            raise ValueError(f"service_audit ports must be a comma-separated port list: {ports!r}")
+        argv += ["--ports", ports]
+    domain = str(args.get("domain", "") or args.get("host_header", "")).strip()
+    if domain:
+        _reject_option_like(domain)
+        argv += ["--domain", _valid_host(domain)]
     return argv
 
 
@@ -1730,6 +1770,22 @@ def _build_idor_probe(args: dict) -> list[str]:
         r"/[a-zA-Z][a-zA-Z0-9_-]{1,30}/?$",
         re.IGNORECASE,
     )
+    # A "listing" endpoint worth IDOR-probing is a collection you can enumerate —
+    # typically a PLURAL noun (/users, /orders). Auth/action endpoints (/register,
+    # /login) and non-collection single words (/no-id) are NOT IDOR targets; the old
+    # /<word>$ match treated them as listings and produced noise.
+    _non_listing = {
+        "register", "signup", "signin", "login", "logout", "auth", "oauth",
+        "reset", "forgot", "verify", "confirm", "password", "token", "callback",
+        "subscribe", "unsubscribe", "search", "health", "status", "ping", "me",
+    }
+
+    def _is_listing(path: str) -> bool:
+        if not _listing_re.search(path or ""):
+            return False
+        word = (path or "").rstrip("/").rsplit("/", 1)[-1].lower()
+        return word not in _non_listing and word.endswith("s") and len(word) >= 3
+
     kept: list[str] = []
     for u in urls_raw.split(","):
         u = u.strip()
@@ -1738,7 +1794,7 @@ def _build_idor_probe(args: dict) -> list[str]:
         p = urlparse(u)
         if p.hostname != target:
             continue
-        if not (_obj_re.search(u) or _listing_re.search(p.path or "")):
+        if not (_obj_re.search(u) or _is_listing(p.path or "")):
             continue
         if u not in kept:
             kept.append(u)
@@ -2294,6 +2350,45 @@ REGISTRY.register(
                     "error enum disclosure. Covers header inconsistency, framework "
                     "disclosure, and business-logic findings that nuclei and "
                     "single-endpoint CSP checks miss.",
+    )
+)
+REGISTRY.register(
+    ToolSpec(
+        id="stack_fingerprint",
+        version="1.0",
+        policy_class=PolicyClass.P1_LOW_IMPACT,
+        allowed_agents=[AgentRole.RECON, AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_stack_fingerprint,
+        timeout_s=90,
+        description="Technology-stack fingerprint — reads the served HTML, the main JS "
+                    "bundle, response headers/cookies and a framework 404 to name the "
+                    "frontend framework (React/Vue/Angular/…), build tool / meta-framework "
+                    "(Vite/Next.js/Nuxt/…), backend (Express+Helmet/PHP/ASP.NET/Django/…), "
+                    "web server and fronting WAF, and RECORDS them as one technology_stack "
+                    "finding. Drives correct CVE matching and stops wrong-stack guesses. "
+                    "Run against the domain and the WAF-bypassed origin. Pass host_header "
+                    "when the target is a raw origin IP.",
+    )
+)
+REGISTRY.register(
+    ToolSpec(
+        id="service_audit",
+        version="1.0",
+        policy_class=PolicyClass.P1_LOW_IMPACT,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_service_audit,
+        timeout_s=120,
+        description="Non-HTTP service posture audit for SMTP (25/465/587), FTP (21), "
+                    "POP3/IMAP (110/143/993/995) and DNS (53). Single-shot, non-brute, "
+                    "read-only: SMTP VRFY/EXPN user-enumeration differential, open-relay "
+                    "test (RCPT only, no DATA — no mail sent), STARTTLS/cleartext-AUTH "
+                    "posture; FTP anonymous login + banner; POP/IMAP cleartext-auth + "
+                    "banner; DNS zone transfer (AXFR) and open-resolver/recursion. Fills "
+                    "the gap where the port scan LISTS these services but never tests "
+                    "them — the posture issues reachable once a WAF/CDN is bypassed to "
+                    "the origin IP. Pass ports= to limit, domain= for AXFR/EHLO.",
     )
 )
 REGISTRY.register(
@@ -2892,6 +2987,28 @@ def _build_browser_fetch(args: dict) -> list[str]:
     wait_ms = int(args.get("wait_ms", 2000))
     wait_ms = max(0, min(wait_ms, 10_000))
     argv += ["--wait-ms", str(wait_ms)]
+
+    # Authenticated XHR-capture discovery mode. capture_xhr / crawl_links /
+    # auth_storage_key are non-sensitive (safe in the plan). The token + cookie are
+    # read from the environment at BUILD time (never in args/digest/ledger), same as
+    # the cookie handling elsewhere.
+    if args.get("capture_xhr"):
+        argv += ["--capture-xhr"]
+        cl = int(args.get("crawl_links", 0) or 0)
+        if cl > 0:
+            argv += ["--crawl-links", str(max(0, min(cl, 25)))]
+        storage_key = str(args.get("auth_storage_key", "")).strip()
+        if storage_key and all(c not in storage_key for c in ("\r", "\n", "\x00", " ")):
+            argv += ["--auth-storage-key", storage_key]
+        tok = os.environ.get("VAPT_WEB_LOGIN_TOKEN", "").strip()
+        cookie_env = os.environ.get("VAPT_WEB_LOGIN_COOKIE", "").strip()
+        if not tok and cookie_env.startswith("Authorization=Bearer "):
+            tok = cookie_env.split("Bearer ", 1)[1].strip()
+        if tok and all(c not in tok for c in ("\r", "\n", "\x00", " ")):
+            argv += ["--auth-token", tok]
+        elif cookie_env and not cookie_env.startswith("Authorization=") \
+                and all(c not in cookie_env for c in ("\r", "\n", "\x00")):
+            argv += ["--cookie", cookie_env]
 
     return argv
 
