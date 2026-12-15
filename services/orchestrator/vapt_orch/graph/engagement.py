@@ -1057,6 +1057,24 @@ def _run_origin_pivot(db, scope, harness, gateway, origin_ips, *, guard=None):
     return origin_new, gaps
 
 
+def _record_test_account(db, run_id: str, login_url: str, username: str, password: str,
+                         *, role: str = "user", source: str = "self_registration") -> None:
+    """Persist a throwaway account the scanner CREATED on the target, so the operator can
+    see/reuse it from the run's Credentials tab. Best-effort; never breaks the run."""
+    try:
+        from vapt_persistence.models import TestAccount
+        db.add(TestAccount(
+            run_id=run_id, login_url=str(login_url or "")[:1000],
+            username=str(username or "")[:300], password=str(password or "")[:300],
+            role=role, source=source))
+        db.flush()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+
+
 def build_engagement_graph(
     *,
     db: Session,
@@ -1154,6 +1172,17 @@ def build_engagement_graph(
 
         ledger.record_event(db, scope.run_id, "intake.reachability",
                             {"reachable": reachable, **probe_detail})
+        # Commit intake's durable signals the MOMENT they are recorded. Intake can run for
+        # minutes (black-box self-registration against a slow/WAF'd target); _drive_graph
+        # only commits at the super-step boundary, so if the Celery task is redelivered or
+        # the worker cycles mid-intake, the graph resumes PAST intake from the checkpoint and
+        # these events are lost — taking WAF detection and auth with them. An explicit commit
+        # per signal makes them crash/redelivery-safe (append-only ledger rows; safe to
+        # commit mid-node).
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
 
         if not reachable:
             log.append(f"intake: target unreachable — aborting run")
@@ -1186,6 +1215,10 @@ def build_engagement_graph(
                                      "note": "WAF detected during intake; "
                                              "self-registration skipped, evasion "
                                              "strategies will be applied in scan"})
+                try:                      # persist the WAF signal immediately (see above)
+                    db.commit()
+                except Exception:
+                    db.rollback()
 
         # ---- 2. Auth credential validation (gray box only) --------------------
         auth_status = "no_credentials"
@@ -1230,7 +1263,28 @@ def build_engagement_graph(
                                     if _cand_p not in _bb_bases:
                                         _bb_bases.append(_cand_p)
                     log.append(f"intake: self-reg bases={_bb_bases}")
+                    # Wall-clock budget for the whole self-registration attempt. Each base ×
+                    # register-URL × login can each take tens of seconds (worse behind a WAF),
+                    # so iterating several bases could keep the intake super-step running for
+                    # minutes — long enough to risk a Celery redelivery / look stalled. Bound
+                    # it so intake always finishes promptly; a target that needs longer is not
+                    # worth blocking recon/scan over. Tunable via VAPT_SELFREG_BUDGET_SECONDS.
+                    import time as _time_bb
+                    _selfreg_deadline = _time_bb.monotonic() + float(
+                        os.environ.get("VAPT_SELFREG_BUDGET_SECONDS", "60"))
                     for _bb_base in _bb_bases:
+                        if _time_bb.monotonic() > _selfreg_deadline:
+                            log.append("intake: self-registration budget exhausted — "
+                                       "skipping remaining bases")
+                            ledger.record_event(db, scope.run_id, "intake.selfreg_timeout",
+                                                {"note": "self-registration budget exhausted; "
+                                                         "continuing unauthenticated",
+                                                 "bases_remaining": _bb_bases[_bb_bases.index(_bb_base):]})
+                            try:
+                                db.commit()
+                            except Exception:
+                                db.rollback()
+                            break
                         reg_result = web_login.try_self_register(
                             _bb_base, timeout_s=5, gateway=gateway)
                         if reg_result:
@@ -1252,6 +1306,12 @@ def build_engagement_graph(
                                                      "note": "black-box self-registration succeeded"})
                                 log.append(f"intake: black-box self-registration OK "
                                            f"via {_login_url} (user: {_reg_user})")
+                                _record_test_account(db, scope.run_id, _login_url,
+                                                     _reg_user, _reg_pw, role="user")
+                                try:          # persist auth + test account immediately
+                                    db.commit()
+                                except Exception:
+                                    db.rollback()
                                 _reg_urls_by_run[scope.run_id] = (
                                     web_login.get_last_registration_urls())
                                 # Probe registration forms for multi-step SSTI
@@ -1325,6 +1385,15 @@ def build_engagement_graph(
                                                 log.append(
                                                     f"intake: auto-registered "
                                                     f"account {_slot} ({_sr_user})")
+                                                _record_test_account(
+                                                    db, scope.run_id, _sr_url, _sr_user,
+                                                    _sr_pw,
+                                                    role=("second_user" if _slot == "B"
+                                                          else "third_user"))
+                                                try:
+                                                    db.commit()
+                                                except Exception:
+                                                    db.rollback()
                                 except Exception:
                                     pass
                                 break
@@ -1874,6 +1943,19 @@ def build_engagement_graph(
     def scan(state: EngagementState) -> dict:
         if state.get("cancellation_requested"):
             return {"phase": "cancelled", "log": ["scan: cancellation observed"]}
+
+        # WAF-detection safety net: if no WAF signal was recorded yet (e.g. the intake probe
+        # never ran, or wafw00f missed Cloudflare), do one live header probe now and record
+        # it — so evasion, the origin pivot and rate limiting all see a consistent verdict.
+        # (VAPT_SKIP_LIVE_WAF_PROBE=1 disables the live call — set in tests for hermeticity.)
+        if (getattr(scope, "target_type", "web") != "network"
+                and os.environ.get("VAPT_SKIP_LIVE_WAF_PROBE") != "1"):
+            try:
+                if phases.ensure_waf_signal(db, scope.run_id, scope.target):
+                    ledger.record_event(db, scope.run_id, "scan.waf_signal_ensured",
+                                        {"target": scope.target})
+            except Exception:
+                pass
 
         plan_items = state.get("plan") or [
             {"tool_id": t, "args": dict(a)} for t, a in phases.scan_plan_for(scope)
@@ -2774,8 +2856,26 @@ def build_engagement_graph(
         except Exception:
             pass
 
+        # Early, deterministic-only calibration of the findings that exist so far (most are
+        # created later in webvuln/attack). Cheap and offline — the authoritative pass,
+        # incl. LLM refinement over the FULL set, runs in the report node where every
+        # finding exists. (Keeping this early pass gives confirmed findings clean
+        # titles/severity before the attack phase reads them.)
+        try:
+            from vapt_agents import enrichment as _enr
+            _cal = _enr.calibrate_run(db, scope.run_id, gateway=None, llm_max=0)
+            ledger.record_event(db, scope.run_id, "validate.calibrated", _cal)
+        except Exception as _exc:
+            _cal = {}
+            ledger.record_event(db, scope.run_id, "validate.calibrated",
+                                {"error": type(_exc).__name__})
+
         all_confirmed = phases.confirmed_ids_for_run(db, scope.run_id)
         log = [f"validate: {len(all_confirmed)} confirmed"]
+        if _cal.get("enriched"):
+            log.append(f"validate(calibrate): {_cal['enriched']} enriched, "
+                       f"{_cal.get('severity_changes', 0)} severity changes, "
+                       f"{_cal.get('llm_refined', 0)} LLM-refined")
         if tiers.get("scanner_reverified"):
             log.append(f"validate(scanner): {tiers['scanner_reverified']} re-verified")
         if any(v for k, v in tiers.items() if k != "scanner_reverified"):
@@ -8689,6 +8789,20 @@ def build_engagement_graph(
                 ledger.record_event(db, scope.run_id, "cve.enriched", {"count": n_cve})
         except Exception:
             pass
+
+        # Finding clarity + severity calibration over the FULL finding set. The validate
+        # node ran this early (before webvuln), so only the handful of findings that
+        # existed then were covered; the bulk are created later in webvuln/attack. Re-run
+        # here, where every finding exists, so titles/descriptions/severity are correct in
+        # the final findings list and the report. Deterministic for all; LLM refines top-N.
+        try:
+            from vapt_agents import enrichment as _enr
+            _llm_max = int(os.environ.get("VAPT_VALIDATE_LLM_ENRICH_MAX", "10"))
+            _cal = _enr.calibrate_run(db, scope.run_id, gateway=gateway, llm_max=_llm_max)
+            ledger.record_event(db, scope.run_id, "report.calibrated", _cal)
+        except Exception as _exc:
+            ledger.record_event(db, scope.run_id, "report.calibrated",
+                                {"error": type(_exc).__name__})
 
         candidates = phases.candidate_ids_for_run(db, scope.run_id)
         confirmed = phases.confirmed_ids_for_run(db, scope.run_id)

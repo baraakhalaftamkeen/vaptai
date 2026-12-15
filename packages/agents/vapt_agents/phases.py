@@ -1293,6 +1293,67 @@ _WAF_DETECTED_CACHE: dict[str, bool] = {}
 _WAF_DEFAULT_RPS = 5
 _WAF_DEFAULT_BURST = 3
 
+# Response-header fingerprints for a live WAF/CDN check (fallback when no scan/intake signal
+# recorded one). Mirrors the intake probe's signatures — (header, needle-or-"", vendor).
+_LIVE_WAF_SIGS = [
+    ("server", "cloudflare", "Cloudflare"), ("cf-ray", "", "Cloudflare"),
+    ("cf-cache-status", "", "Cloudflare"), ("server", "akamaighost", "Akamai"),
+    ("x-akamai-transformed", "", "Akamai"), ("x-sucuri-id", "", "Sucuri"),
+    ("x-cdn", "imperva", "Imperva"), ("server", "awselb", "AWS ELB/WAF"),
+    ("x-amz-cf-id", "", "AWS CloudFront"), ("server", "bigip", "F5 BIG-IP"),
+]
+
+
+def _live_waf_probe(target: str) -> tuple[bool, str]:
+    """One live header probe for a WAF/CDN. Offline-safe → (False, '')."""
+    t = str(target or "").strip()
+    if not t:
+        return False, ""
+    try:
+        import requests as _req
+    except Exception:
+        return False, ""
+    for base in (t if t.lower().startswith(("http://", "https://")) else f"https://{t}",
+                 f"http://{t}"):
+        try:
+            r = _req.get(base, timeout=8, allow_redirects=True, verify=False,
+                         headers={"User-Agent": "Mozilla/5.0"})
+        except Exception:
+            continue
+        for hdr, needle, vendor in _LIVE_WAF_SIGS:
+            h = r.headers.get(hdr, "").lower()
+            if (needle and needle in h) or (not needle and h):
+                return True, vendor
+        return False, ""   # reachable, no WAF signature → done
+    return False, ""
+
+
+def ensure_waf_signal(db: Session, run_id: str, target: str) -> bool:
+    """Guarantee a WAF/CDN verdict exists for this run. If no `intake.waf_detected` event
+    was recorded (e.g. the intake probe never ran, or wafw00f missed Cloudflare), do ONE
+    live header probe and record the event so every downstream phase — evasion, the origin
+    pivot, rate limiting — sees a consistent signal. Called early in the scan node; safe to
+    call repeatedly (it no-ops once a verdict exists). Returns True only when it NEWLY records
+    a WAF signal via the live probe, so a caller can log it exactly once; an already-present
+    signal (intake probe, or a prior call this process) returns False."""
+    if _WAF_DETECTED_CACHE.get(run_id):          # already resolved this process — no DB/probe
+        return False
+    existing = db.execute(
+        select(RunEvent.id).where(
+            RunEvent.run_id == run_id, RunEvent.kind == "intake.waf_detected").limit(1)
+    ).first()
+    if existing is not None:
+        _WAF_DETECTED_CACHE[run_id] = True
+        return False
+    detected, vendor = _live_waf_probe(target)
+    if detected:
+        ledger.record_event(db, run_id, "intake.waf_detected",
+                            {"waf_vendor": vendor, "source": "live_fallback",
+                             "note": "recorded by scan-phase live header probe; no earlier "
+                                     "WAF signal existed"})
+        _WAF_DETECTED_CACHE[run_id] = True
+    return detected
+
 
 def _waf_detected(db: Session, run_id: str) -> bool:
     """Check if a WAF/CDN was detected for this run (early intake probe, wafw00f, or

@@ -16,6 +16,7 @@ from vapt_domain.enums import Role, RunStatus, TestingMode
 from vapt_domain.schemas import RunCreate, RunOut
 from vapt_persistence.models import (
     Approval, Engagement, Finding, FindingObservation, Outbox, Run, RunEvent, ScopeVersion,
+    TestAccount,
 )
 
 from ..deps import CurrentUser, get_current_user, get_db, require_project_role
@@ -207,6 +208,7 @@ class DiscoveryOut(BaseModel):
     forms: list[dict]
     technologies: list[str]
     stack: list[dict] = []             # [{label, frontend, build_tool, backend, server, waf, url, evidence}]
+    open_ports: list[dict] = []        # [{port, service, product, target}]
     waf: dict | None = None            # {detected: bool, vendor: str}
     origin_ips: list[dict] = []        # [{ip, method, confidence, waf_bypassed, scanned}]
 
@@ -456,6 +458,31 @@ def run_discovery(
             if piece:
                 technologies.add(str(piece))
 
+    # ── open ports (from nmap "Open port N (svc)" findings) ──
+    open_ports: list[dict] = []
+    _ports_seen: set[str] = set()
+    port_rows = db.execute(
+        select(FindingObservation.detail, Finding.title)
+        .join(Finding, Finding.id == FindingObservation.finding_id)
+        .where(Finding.run_id == run_id, FindingObservation.source_tool == "nmap_service_scan")
+    ).all()
+    for detail, ftitle in port_rows:
+        d = detail if isinstance(detail, dict) else {}
+        port = str(d.get("port") or "").strip()
+        if not port or not port.isdigit():
+            m = re.search(r"open port\s+(\d+)", str(ftitle or ""), re.I)
+            port = m.group(1) if m else ""
+        if not port or port in _ports_seen:
+            continue
+        _ports_seen.add(port)
+        open_ports.append({
+            "port": port,
+            "service": str(d.get("service") or ""),
+            "product": str(d.get("product_name") or d.get("product") or ""),
+            "target": str(d.get("target") or d.get("host") or ""),
+        })
+    open_ports.sort(key=lambda p: int(p["port"]) if p["port"].isdigit() else 0)
+
     return DiscoveryOut(
         subdomains=sorted(subdomains),
         live_targets=sorted(live_targets),
@@ -464,9 +491,50 @@ def run_discovery(
         forms=forms[:100],
         technologies=sorted(technologies),
         stack=stack,
+        open_ports=open_ports,
         waf=waf,
         origin_ips=list(origin_map.values()),
     )
+
+
+class TestAccountOut(BaseModel):
+    id: str
+    login_url: str
+    username: str
+    email: str
+    password: str
+    role: str
+    source: str
+    note: str
+    created_at: str
+
+
+@router.get("/{run_id}/test-accounts", response_model=list[TestAccountOut])
+def run_test_accounts(
+    run_id: str,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> list[TestAccountOut]:
+    """Throwaway accounts the scanner created on the target during black-box self-
+    registration, so the operator can see/reuse them. These are test identities on the
+    authorized target — not client secrets."""
+    run = db.get(Run, run_id)
+    if run is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "run not found")
+    eng = db.get(Engagement, run.engagement_id)
+    require_project_role(eng.project_id, user, Role.VIEWER, Role.ANALYST, Role.LEAD, Role.REVIEWER)
+    rows = db.execute(
+        select(TestAccount).where(TestAccount.run_id == run_id).order_by(TestAccount.created_at)
+    ).scalars().all()
+    return [
+        TestAccountOut(
+            id=a.id, login_url=a.login_url or "", username=a.username or "",
+            email=a.email or "", password=a.password or "", role=a.role or "user",
+            source=a.source or "", note=a.note or "",
+            created_at=a.created_at.isoformat() if a.created_at else "",
+        )
+        for a in rows
+    ]
 
 
 @router.get("/{run_id}/events", response_model=list[RunEventOut])

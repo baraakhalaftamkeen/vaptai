@@ -13,6 +13,15 @@ celery_app.conf.update(
     worker_prefetch_multiplier=1,
     task_track_started=True,
     task_default_queue="runs",
+    # A whole engagement runs inside ONE `runs.start` task via _drive_graph and can take
+    # tens of minutes. With acks_late, Redis redelivers any task still unacked after its
+    # visibility_timeout — and the DEFAULT is 3600s (1h), so a long run would be redelivered
+    # to a second worker mid-flight (duplicate execution, lost in-flight super-step state).
+    # Raise it well past the longest possible run so only a genuine worker death redelivers.
+    # No task_time_limit is set on purpose: a hard limit would KILL legitimate long runs.
+    broker_transport_options={
+        "visibility_timeout": int(os.environ.get("VAPT_BROKER_VISIBILITY_TIMEOUT", "43200")),
+    },
     # Transactional-outbox relay: drain undelivered intents into the queue regularly.
     # Run `celery -A vapt_orch.celery_app.celery_app beat` alongside the worker.
     beat_schedule={

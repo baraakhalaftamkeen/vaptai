@@ -12,7 +12,10 @@ a crafted scanner string can never inject markup into the report.
 from __future__ import annotations
 
 import html
+import re
 from dataclasses import dataclass, field
+
+from . import finding_catalog as _finding_catalog
 from datetime import UTC, datetime
 
 from sqlalchemy import select
@@ -86,6 +89,38 @@ _FINDING_TYPE_REFS: dict[str, dict[str, list[str]]] = {
 }
 
 _FINDING_TYPE_KEYS = sorted(_FINDING_TYPE_REFS, key=len, reverse=True)
+
+
+def _group_key(title: str) -> str:
+    """Normalise a title so near-identical findings collapse into one group — mirrors the
+    web UI's groupKey, plus a rule that folds every 'Open port N (svc)' into one group."""
+    import re as _re
+    t = str(title or "").strip()
+    if _re.match(r"(?i)^open port\b", t):
+        return "Open ports"
+    if _re.match(r"(?i)^http service\b", t):
+        return "HTTP services"
+    t = _re.sub(r"(?i)\s+at\s+https?://.*$", "", t)
+    t = _re.sub(r"(?i)\s+at\s+/\S.*$", "", t)
+    t = _re.sub(r"(?i)\s+on\s+parameter\s+'[^']*'", "", t)
+    t = _re.sub(r"\s*\([^)]*\)\s*$", "", t)
+    t = _re.sub(r"\s+(?:on|at)\s+\S+:\d+$", "", t)   # smtp://host:25 tails
+    return t.strip() or str(title or "")
+
+
+def _group_findings(all_findings: list[dict]) -> list[dict]:
+    """Collapse near-identical findings into groups, preserving the severity-sorted order
+    of each group's first member. Returns [{rep, members}]. The representative is the
+    first (highest-severity) member; members carry every instance for the asset list."""
+    order: list[tuple[str, str]] = []
+    groups: dict[tuple[str, str], dict] = {}
+    for f in all_findings:
+        key = (f.get("severity", "info"), f.get("group_key") or f.get("title") or "")
+        if key not in groups:
+            groups[key] = {"rep": f, "members": []}
+            order.append(key)
+        groups[key]["members"].append(f)
+    return [groups[k] for k in order]
 
 
 def _refine_refs_for_finding(title: str, refs: dict[str, list[str]]) -> dict[str, list[str]]:
@@ -166,6 +201,9 @@ def gather(db: Session, run_id: str) -> ReportData:
         obs = db.execute(
             select(FindingObservation).where(FindingObservation.finding_id == f.id)
         ).scalars().all()
+        # Drop 'no issue detected' probe placeholders — coverage noise, not findings.
+        if _finding_catalog.is_noise_placeholder(f.title or "", obs[0].detail if obs else None):
+            continue
         sev = f.severity if f.severity in by_sev else "info"
         source_tools = sorted({o.source_tool for o in obs if o.source_tool})
         if _framework_refs_for_tools and source_tools:
@@ -177,11 +215,21 @@ def gather(db: Session, run_id: str) -> ReportData:
             refs = {"mitre_attack": [], "cwe": [], "owasp": []}
         refs = _refine_refs_for_finding(f.title, refs)
         cvss_score = _extract_cvss(obs, sev)
+        enr = f.enrichment if isinstance(f.enrichment, dict) else {}
+        # Prefer the human title recorded by the validate/enrichment pass; fall back to the
+        # catalog (so titles read clearly even for runs enriched before this existed).
+        display_title = str(enr.get("human_title") or "").strip()
+        if not display_title:
+            _ft, _ = _finding_catalog.lookup(f.title, obs[0].detail if obs else None)
+            display_title = _finding_catalog.human_title(_ft, f.title)
         by_sev[sev].append({
-            "title": f.title,
+            "title": display_title,
+            "raw_title": f.title,
             "status": f.status,
             "severity": sev,
             "description": f.description or "",
+            "enrichment": enr,
+            "group_key": _group_key(display_title),
             "observations": [{"source_tool": o.source_tool, "detail": o.detail or {}} for o in obs],
             "framework_refs": refs,
             "cvss": cvss_score,
@@ -591,11 +639,12 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
     total = c.get("total", 0)
     overall_label = data.overall_risk.capitalize()
 
-    # -- Flatten all findings sorted by severity for ID assignment --
+    # -- Flatten all findings sorted by severity, then GROUP near-identical ones --
     all_findings: list[dict] = []
     for s in SEVERITY_ORDER:
         for f in data.findings_by_sev.get(s, []):
             all_findings.append(f)
+    groups = _group_findings(all_findings)   # [{rep, members}], severity order preserved
 
     # -- Bar chart --
     bar_chart_svg = _build_bar_chart_svg(c)
@@ -603,17 +652,20 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
     # -- Methodology flowchart --
     methodology_svg = _build_methodology_svg()
 
-    # -- Summary table rows --
+    # -- Summary table rows (one row per group) --
     summary_rows: list[str] = []
-    for idx, f in enumerate(all_findings, 1):
+    for idx, g in enumerate(groups, 1):
+        f = g["rep"]
+        n = len(g["members"])
         fid = f"F-{idx:02d}"
         refs = f.get("framework_refs") or {}
         cwe = _cwe_label(refs)
         cvss = f.get("cvss", 0.0)
+        title_cell = _e(f["title"]) + (f' <span class="muted">(×{n})</span>' if n > 1 else "")
         summary_rows.append(
             f'<tr>'
             f'<td>{fid}</td>'
-            f'<td>{_e(f["title"])}</td>'
+            f'<td>{title_cell}</td>'
             f'<td>{_e(f["severity"].capitalize())}</td>'
             f'<td>{cvss:.1f}</td>'
             f'<td>{cwe}</td>'
@@ -622,10 +674,10 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
         )
     summary_table = "".join(summary_rows)
 
-    # -- Detailed finding blocks --
+    # -- Detailed finding blocks (one per group) --
     finding_blocks: list[str] = []
-    for idx, f in enumerate(all_findings, 1):
-        finding_blocks.append(_render_finding_block(f, idx))
+    for idx, g in enumerate(groups, 1):
+        finding_blocks.append(_render_finding_block(g["rep"], idx, g["members"]))
     findings_detail_html = "\n".join(finding_blocks) if finding_blocks else \
         '<p class="muted">No findings recorded.</p>'
 
@@ -1013,28 +1065,54 @@ def _render_chips(refs: dict) -> str:
     return '<div class="chips">' + "".join(chips) + '</div>'
 
 
-def _render_finding_block(f: dict, idx: int) -> str:
+def _render_finding_block(f: dict, idx: int, members: list[dict] | None = None) -> str:
     fid = f"F-{idx:02d}"
+    members = members or [f]
     sev = f["severity"]
     sev_cls = f"sev-{sev}"
     cvss = f.get("cvss", 0.0)
     refs = f.get("framework_refs") or {}
     cwe = _cwe_label(refs)
     owasp = _owasp_label(refs)
-    target = f.get("target_url") or "—"
     status = f.get("status", "open").capitalize()
+    enr = f.get("enrichment") if isinstance(f.get("enrichment"), dict) else {}
 
-    steps_list = _extract_steps(f)
-    steps_html = "".join(f"<li>{_e(s)}</li>" for s in steps_list)
+    # Affected assets: all targets across the grouped instances.
+    assets: list[str] = []
+    for m in members:
+        t = m.get("target_url") or ""
+        if not t:
+            for o in m.get("observations", []):
+                d = o.get("detail", {}) or {}
+                t = d.get("url") or d.get("host") or d.get("path") or ""
+                if t:
+                    break
+        if t and t not in assets:
+            assets.append(t)
+    asset_cell = _e(assets[0]) if assets else "—"
+    if len(assets) > 1:
+        asset_cell = (f"{len(assets)} affected:<br>"
+                      + "<br>".join(_e(a) for a in assets[:25])
+                      + ("<br>…" if len(assets) > 25 else ""))
+    instances = f'<tr><td>Instances</td><td>{len(members)}</td></tr>' if len(members) > 1 else ""
+
+    # Prefer enrichment (set by the validate pass) over generic severity templates.
+    description = (enr.get("description") or f.get("description") or "").strip()
+    if not description:
+        description = f"A {sev}-severity finding was identified ({_e(f['title'])})."
+    impact = (enr.get("impact") or "").strip() or _IMPACT_TEMPLATE.get(sev, _IMPACT_TEMPLATE["info"])
+    recommendation = (enr.get("recommendations") or "").strip() or \
+        _RECOMMENDATION_TEMPLATE.get(sev, _RECOMMENDATION_TEMPLATE["info"])
+
+    enr_steps = (enr.get("steps_to_reproduce") or "").strip()
+    if enr_steps:
+        lines = [ln.strip() for ln in re.split(r"[\r\n]+", enr_steps) if ln.strip()]
+        lines = [re.sub(r"^\d+[.)]\s*", "", ln) for ln in lines]   # drop any leading "1. "
+        steps_html = "".join(f"<li>{_e(ln)}</li>" for ln in lines)
+    else:
+        steps_html = "".join(f"<li>{_e(s)}</li>" for s in _extract_steps(f))
 
     evidence_html = _extract_evidence_blocks(f)
-
-    description = f.get("description") or ""
-    if not description:
-        description = f"A {sev} severity vulnerability was identified at {target}."
-
-    impact = _IMPACT_TEMPLATE.get(sev, _IMPACT_TEMPLATE["info"])
-    recommendation = _RECOMMENDATION_TEMPLATE.get(sev, _RECOMMENDATION_TEMPLATE["info"])
     references_html = _build_references(refs)
 
     return (
@@ -1046,7 +1124,8 @@ def _render_finding_block(f: dict, idx: int) -> str:
         f'<tr><td>CVSS v3.1</td><td>{cvss:.1f}</td></tr>'
         f'<tr><td>CWE</td><td>{cwe}</td></tr>'
         f'<tr><td>OWASP category</td><td>{owasp}</td></tr>'
-        f'<tr><td>Affected asset</td><td>{_e(target)}</td></tr>'
+        f'<tr><td>Affected asset</td><td>{asset_cell}</td></tr>'
+        f'{instances}'
         f'<tr><td>Status</td><td>{_e(status)}</td></tr>'
         f'</table>'
         f'<p class="finding-section-title">Description</p>'
