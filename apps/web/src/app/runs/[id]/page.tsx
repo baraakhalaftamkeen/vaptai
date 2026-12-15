@@ -16,6 +16,7 @@ import {
   type Run,
   type RunEvent,
   type SkillUsageOut,
+  type TestAccount,
 } from "@/lib/api";
 import {
   Button,
@@ -56,11 +57,15 @@ function compareFindings(a: Finding, b: Finding): number {
 }
 
 function groupKey(title: string): string {
+  // Fold enumerable per-instance findings into one group.
+  if (/^open port\b/i.test(title)) return "Open ports";
+  if (/^http service\b/i.test(title)) return "HTTP services";
   let key = title;
   key = key.replace(/\s+at\s+https?:\/\/.*$/i, "");
   key = key.replace(/\s+at\s+\/\S.*$/i, "");
   key = key.replace(/\s+on\s+parameter\s+'[^']*'/i, "");
   key = key.replace(/\s*\([^)]*\)\s*$/, "");
+  key = key.replace(/\s+(?:on|at)\s+\S+:\d+$/i, ""); // smtp://host:25 tails
   return key.trim() || title;
 }
 
@@ -114,7 +119,7 @@ const RESOLUTION_OPTIONS = [
   { value: "false_positive", label: "False positive" },
 ];
 
-type Tab = "overview" | "ledger" | "graph" | "discovery" | "exploration" | "skills";
+type Tab = "overview" | "ledger" | "graph" | "discovery" | "exploration" | "skills" | "credentials";
 
 /* -------------------------------------------------------------------------- */
 /*  Helpers                                                                    */
@@ -176,6 +181,7 @@ function TabBar({ active, onChange, counts }: {
     { id: "exploration", label: "Exploration" },
     { id: "skills", label: "Skills used" },
     { id: "discovery", label: "Discovery" },
+    { id: "credentials", label: "Credentials" },
   ];
   return (
     <div className="flex gap-0.5 border-b border-line mb-4">
@@ -912,6 +918,80 @@ function GraphTab({ events, currentPhase, status }: {
 /*  Discovery tab                                                              */
 /* -------------------------------------------------------------------------- */
 
+function CredentialsTab({ runId }: { runId: string }) {
+  const [rows, setRows] = useState<TestAccount[] | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState<string | null>(null);
+
+  useEffect(() => {
+    api.runTestAccounts(runId)
+      .then((r) => { setRows(r); setLoading(false); })
+      .catch((e) => { setError(String(e)); setLoading(false); });
+  }, [runId]);
+
+  function copy(id: string, text: string) {
+    navigator.clipboard?.writeText(text).then(() => {
+      setCopied(id);
+      setTimeout(() => setCopied((c) => (c === id ? null : c)), 1200);
+    }).catch(() => {});
+  }
+
+  if (loading) {
+    return (
+      <div className="flex items-center gap-2 text-sm text-ink-2 py-6">
+        <Spinner className="w-4 h-4" /> Loading credentials…
+      </div>
+    );
+  }
+  if (error) return <Empty>{error}</Empty>;
+  if (!rows || rows.length === 0) {
+    return <Empty>No test accounts created for this run. The scanner records accounts here when black-box self-registration succeeds on the target.</Empty>;
+  }
+
+  const roleLabel: Record<string, string> = {
+    user: "Primary", second_user: "Second user (IDOR)", third_user: "Third user (IDOR)", admin: "Admin",
+  };
+
+  return (
+    <div className="space-y-3">
+      <p className="text-xs text-ink-3">
+        Throwaway accounts the scanner created on the target during self-registration. These are
+        test identities on the authorized target — use them to log in and verify findings.
+      </p>
+      {rows.map((a) => (
+        <div key={a.id} className="rounded-lg border border-line bg-surface-2 p-4">
+          <div className="flex items-center gap-2 mb-2">
+            <span className="text-xs px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-600 border border-sky-500/30">
+              {roleLabel[a.role] || a.role}
+            </span>
+            {a.source && <span className="text-2xs text-ink-3">{a.source}</span>}
+            {a.created_at && <span className="text-2xs text-ink-3 ml-auto">{new Date(a.created_at).toLocaleString()}</span>}
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1.5 text-xs">
+            {([["Username", a.username], ["Email", a.email], ["Password", a.password], ["Login URL", a.login_url]] as [string, string][])
+              .filter(([, v]) => v)
+              .map(([label, value]) => (
+                <div key={label} className="flex items-center gap-2 min-w-0">
+                  <span className="text-ink-3 w-20 shrink-0">{label}</span>
+                  <span className="mono text-ink truncate">{value}</span>
+                  <button
+                    type="button"
+                    onClick={() => copy(`${a.id}:${label}`, value)}
+                    className="ml-auto text-2xs text-ink-3 hover:text-ink shrink-0"
+                  >
+                    {copied === `${a.id}:${label}` ? "copied" : "copy"}
+                  </button>
+                </div>
+              ))}
+          </div>
+          {a.note && <div className="text-2xs text-ink-3 mt-2">{a.note}</div>}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function DiscoveryTab({ runId }: { runId: string }) {
   const [data, setData] = useState<DiscoveryData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -933,9 +1013,13 @@ function DiscoveryTab({ runId }: { runId: string }) {
   if (error) return <Empty>{error}</Empty>;
   if (!data) return <Empty>No discovery data.</Empty>;
 
+  const originIps = data.origin_ips ?? [];
+  const stack = data.stack ?? [];
+  const openPorts = data.open_ports ?? [];
   const hasAny = data.subdomains.length > 0 || data.live_targets.length > 0
     || data.urls.length > 0 || data.parameters.length > 0
-    || data.forms.length > 0 || data.technologies.length > 0;
+    || data.forms.length > 0 || data.technologies.length > 0 || stack.length > 0
+    || openPorts.length > 0 || !!data.waf?.detected || originIps.length > 0;
 
   if (!hasAny) {
     return <Empty>No discovery data recorded for this run yet. Data appears as the scan progresses.</Empty>;
@@ -943,6 +1027,97 @@ function DiscoveryTab({ runId }: { runId: string }) {
 
   return (
     <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+      {(data.waf?.detected || originIps.length > 0) && (
+        <div className="xl:col-span-2 rounded-lg border border-line bg-surface-2 p-4">
+          <div className="flex items-center gap-2 mb-3">
+            <span className="text-sm font-semibold text-ink">Edge / WAF &amp; origin</span>
+            {data.waf?.detected && (
+              <span className="text-xs px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-600 border border-amber-500/30">
+                WAF/CDN: {data.waf.vendor}
+              </span>
+            )}
+          </div>
+          {originIps.length === 0 ? (
+            <div className="text-xs text-ink-2">
+              WAF/CDN fronting the target; no origin IP uncovered yet.
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {originIps.map((o) => (
+                <div key={o.ip} className="flex flex-wrap items-center gap-2 text-xs border-b border-line last:border-0 pb-2 last:pb-0">
+                  <span className="mono font-semibold text-ink">{o.ip}</span>
+                  {o.method && <span className="text-ink-3">via {o.method}</span>}
+                  {o.waf_bypassed && (
+                    <span className="px-2 py-0.5 rounded-full bg-red-500/15 text-red-600 border border-red-500/30 font-semibold">
+                      WAF BYPASSED — origin reachable directly
+                    </span>
+                  )}
+                  {o.scanned && (
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 border border-emerald-500/30">
+                      scanned directly{o.tools?.length ? ` (${o.tools.join(", ")})` : ""}
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {stack.length > 0 && (
+        <div className="xl:col-span-2 rounded-lg border border-line bg-surface-2 p-4">
+          <div className="flex items-center gap-2 mb-3">
+            <span className="text-sm font-semibold text-ink">Technology stack</span>
+            <span className="text-xs text-ink-3">{stack.length} fingerprint{stack.length > 1 ? "s" : ""}</span>
+          </div>
+          <div className="space-y-3">
+            {stack.map((s, i) => (
+              <div key={i} className="border-b border-line last:border-0 pb-3 last:pb-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  {s.frontend && (
+                    <span className="text-xs px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-600 border border-sky-500/30">
+                      Frontend: {s.frontend}
+                    </span>
+                  )}
+                  {s.backend && (
+                    <span className="text-xs px-2 py-0.5 rounded-full bg-violet-500/15 text-violet-600 border border-violet-500/30">
+                      Backend: {s.backend}
+                    </span>
+                  )}
+                  {s.server && (
+                    <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 border border-emerald-500/30">
+                      Server: {s.server}
+                    </span>
+                  )}
+                  {s.waf && (
+                    <span className="text-xs px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-600 border border-amber-500/30">
+                      WAF: {s.waf}
+                    </span>
+                  )}
+                </div>
+                {s.url && <div className="mono text-2xs text-ink-3 mt-1 break-all">{s.url}</div>}
+                {s.evidence && <div className="text-2xs text-ink-2 mt-1">{s.evidence}</div>}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {openPorts.length > 0 && (
+        <DiscoveryPanel title="Open ports" count={openPorts.length} slug="open-ports" data={openPorts}>
+          <div className="max-h-96 overflow-auto">
+            {openPorts.map((p, i) => (
+              <div key={i} className="flex items-center gap-2 py-1.5 px-3 border-b border-line last:border-0 text-xs">
+                <span className="mono font-semibold text-ink w-14">{p.port}</span>
+                <span className="text-ink-2 w-20">{p.service || "—"}</span>
+                <span className="text-ink-3 truncate">{p.product || ""}</span>
+                {p.target && <span className="mono text-2xs text-ink-3 ml-auto truncate max-w-[160px]">{p.target}</span>}
+              </div>
+            ))}
+          </div>
+        </DiscoveryPanel>
+      )}
+
       {data.subdomains.length > 0 && (
         <DiscoveryPanel title="Subdomains" count={data.subdomains.length} slug="subdomains" data={data.subdomains}>
           {data.subdomains.map((s) => (
@@ -1834,6 +2009,8 @@ export default function RunPage({ params }: { params: Promise<{ id: string }> })
       {tab === "skills" && <SkillsUsedTab runId={id} />}
 
       {tab === "discovery" && <DiscoveryTab runId={id} />}
+
+      {tab === "credentials" && <CredentialsTab runId={id} />}
 
       <p className="text-xs text-ink-3 mt-3">
         The ledger is append-only: every proposal, policy decision and execution is

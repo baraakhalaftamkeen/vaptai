@@ -28,45 +28,95 @@ _NAV_TIMEOUT_MS = 20_000
 _MAX_HTML = 1 * 1024 * 1024  # 1 MB
 
 
-def _fetch(url: str, wait_ms: int) -> dict:
-    """Launch headless Chromium, navigate, wait, return rendered content."""
+def _same_host(u: str, host: str) -> bool:
+    try:
+        from urllib.parse import urlparse
+        return urlparse(u).hostname == host
+    except Exception:
+        return False
+
+
+def _fetch(url: str, wait_ms: int, *, auth_token: str = "", auth_storage_key: str = "",
+           cookie: str = "", capture_xhr: bool = False, crawl_links: int = 0) -> dict:
+    """Launch headless Chromium, navigate, wait, return rendered content.
+
+    When authenticated (auth_token into localStorage, and/or a cookie) and
+    capture_xhr is set, records every same-origin XHR/fetch and /api/* request the
+    SPA issues — this is how an authenticated SPA's real API surface is discovered
+    (the endpoints live in XHR calls, not in HTML links a requests-BFS could see).
+    With crawl_links>0, navigates up to N same-origin in-app routes to trigger the
+    XHRs those views make. Read-only: no form submissions, no button clicks."""
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
         return {"ok": False, "error": "playwright not installed — run: pip install playwright && playwright install chromium"}
 
     t0 = time.monotonic()
+    from urllib.parse import urlparse
+    host = urlparse(url).hostname or ""
+    endpoints: "dict[str, str]" = {}   # "METHOD url" -> url (dedup)
+
+    def _record(method: str, u: str) -> None:
+        if not u or not _same_host(u, host):
+            return
+        # Keep API/XHR-looking endpoints; drop static assets.
+        low = u.lower()
+        if low.endswith((".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg",
+                         ".woff", ".woff2", ".ico", ".map", ".webp")):
+            return
+        endpoints["%s %s" % (method.upper(), u)] = u
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
             headless=True,
-            args=[
-                "--no-sandbox",
-                "--disable-gpu",
-                "--disable-dev-shm-usage",
-                "--disable-extensions",
-                "--disable-background-networking",
-            ],
+            args=["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+                  "--disable-extensions", "--disable-background-networking"],
         )
         try:
             context = browser.new_context(
                 user_agent="vapt-browser-fetch/1.0 (authorized assessment)",
-                ignore_https_errors=True,
-                java_script_enabled=True,
-                accept_downloads=False,
+                ignore_https_errors=True, java_script_enabled=True, accept_downloads=False,
             )
-            page = context.new_page()
+            # Authenticate the SPA before it loads: seed the token into localStorage so
+            # the app boots logged-in and its XHRs carry the Authorization header. When
+            # the exact storage key is unknown, seed a set of common keys (harmless extra
+            # entries; the app reads whichever it uses).
+            if auth_token:
+                keys = [auth_storage_key] if auth_storage_key else [
+                    "token", "auth_token", "authToken", "access_token", "accessToken",
+                    "jwt", "jwtToken", "id_token", "whatsflow_token", "session_token",
+                ]
+                setters = ";".join(
+                    "try{localStorage.setItem(%s,%s)}catch(e){}" % (json.dumps(k), json.dumps(auth_token))
+                    for k in keys if k)
+                context.add_init_script(setters)
+            if cookie:
+                try:
+                    cookies = []
+                    for part in cookie.split(";"):
+                        if "=" in part:
+                            k, v = part.strip().split("=", 1)
+                            cookies.append({"name": k, "value": v, "domain": host, "path": "/"})
+                    if cookies:
+                        context.add_cookies(cookies)
+                except Exception:
+                    pass
 
+            page = context.new_page()
             page.on("dialog", lambda d: d.dismiss())
+            if capture_xhr:
+                def _on_request(req):
+                    try:
+                        if req.resource_type in ("xhr", "fetch") or "/api/" in req.url:
+                            _record(req.method, req.url)
+                    except Exception:
+                        pass
+                page.on("request", _on_request)
 
             response = page.goto(url, timeout=_NAV_TIMEOUT_MS, wait_until="networkidle")
             if response is None:
-                return {
-                    "ok": False,
-                    "error": "navigation returned no response",
-                    "elapsed_s": round(time.monotonic() - t0, 3),
-                }
-
+                return {"ok": False, "error": "navigation returned no response",
+                        "elapsed_s": round(time.monotonic() - t0, 3)}
             if wait_ms > 0:
                 page.wait_for_timeout(wait_ms)
 
@@ -75,22 +125,37 @@ def _fetch(url: str, wait_ms: int) -> dict:
             title = page.title()
             html = page.content()[:_MAX_HTML]
 
-            elapsed = round(time.monotonic() - t0, 3)
+            # Bounded crawl of same-origin in-app routes to trigger their XHRs.
+            if capture_xhr and crawl_links > 0:
+                try:
+                    hrefs = page.eval_on_selector_all(
+                        "a[href]", "els => els.map(e => e.href)") or []
+                except Exception:
+                    hrefs = []
+                seen_nav: set[str] = {final_url}
+                for href in hrefs:
+                    if len([x for x in seen_nav if x]) > crawl_links:
+                        break
+                    if not _same_host(href, host) or href in seen_nav:
+                        continue
+                    seen_nav.add(href)
+                    try:
+                        page.goto(href, timeout=_NAV_TIMEOUT_MS, wait_until="networkidle")
+                        page.wait_for_timeout(min(wait_ms, 1500))
+                    except Exception:
+                        continue
+
             return {
-                "ok": True,
-                "url": url,
-                "final_url": final_url,
-                "status": status,
-                "title": title,
-                "html": html,
-                "elapsed_s": elapsed,
-            }
-        except Exception as exc:
-            return {
-                "ok": False,
-                "error": str(exc),
+                "ok": True, "url": url, "final_url": final_url, "status": status,
+                "title": title, "html": html,
+                "endpoints": sorted(endpoints.values()),
+                "endpoints_detailed": sorted(endpoints.keys()),
                 "elapsed_s": round(time.monotonic() - t0, 3),
             }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc),
+                    "endpoints": sorted(endpoints.values()),
+                    "elapsed_s": round(time.monotonic() - t0, 3)}
         finally:
             browser.close()
 
@@ -100,6 +165,15 @@ def main():
     parser.add_argument("--url", required=True, help="URL to fetch")
     parser.add_argument("--wait-ms", type=int, default=2000,
                         help="ms to wait after load for JS to settle")
+    parser.add_argument("--capture-xhr", action="store_true",
+                        help="record same-origin XHR/fetch and /api/* requests the SPA issues")
+    parser.add_argument("--auth-token", default="",
+                        help="bearer/JWT to seed into localStorage so the SPA loads authenticated")
+    parser.add_argument("--auth-storage-key", default="",
+                        help="localStorage key the SPA reads the token from (e.g. whatsflow_token)")
+    parser.add_argument("--cookie", default="", help="Cookie header value to set for the context")
+    parser.add_argument("--crawl-links", type=int, default=0,
+                        help="navigate up to N same-origin in-app routes to trigger their XHRs")
     args = parser.parse_args()
 
     url = args.url.strip()
@@ -108,7 +182,10 @@ def main():
         sys.exit(0)
 
     wait_ms = max(0, min(args.wait_ms, 10_000))
-    result = _fetch(url, wait_ms)
+    result = _fetch(url, wait_ms, auth_token=args.auth_token.strip(),
+                    auth_storage_key=args.auth_storage_key.strip(),
+                    cookie=args.cookie.strip(), capture_xhr=args.capture_xhr,
+                    crawl_links=max(0, min(args.crawl_links, 25)))
     print(json.dumps(result))
 
 

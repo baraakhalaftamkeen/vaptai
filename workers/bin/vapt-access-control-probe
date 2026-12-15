@@ -111,6 +111,27 @@ def _finding(ftype: str, severity: str, url: str, evidence: str,
     }
 
 
+def _is_spa_shell(resp) -> bool:
+    """True when a route is served as the SPA / HTML app shell rather than real
+    API data. Single-page apps return 200 + index.html for unknown or
+    client-side routes (e.g. /admin, /admin/dashboard, /admin/users), so a 200
+    there does NOT mean the endpoint is accessible — the real admin API lives at
+    /api/admin/* and enforces auth separately. Treating the shell as a finding
+    produces false 'admin_endpoint_accessible' reports."""
+    ctype = resp.headers.get("Content-Type", "").lower()
+    if "application/json" in ctype:
+        return False
+    if "text/html" in ctype:
+        return True
+    head = resp.text[:2048].lstrip().lower()
+    return (
+        head.startswith("<!doctype html")
+        or head.startswith("<html")
+        or '<div id="root"' in head
+        or '<div id="app"' in head
+    )
+
+
 def _looks_like_sensitive_data(body: str) -> list[str]:
     """Check if response body contains sensitive data patterns."""
     indicators = []
@@ -145,28 +166,30 @@ def test_admin_access(base_url: str, token: str | None, cookie: str | None,
         if resp is None:
             continue
         trace.append(f"GET {path} → {resp.status_code} ({len(resp.text)} bytes)")
-        if resp.status_code == 200:
-            try:
-                data = resp.json()
-                if isinstance(data, dict) and len(data) > 0:
-                    sensitive = _looks_like_sensitive_data(resp.text)
-                    snip = resp.text[:300]
-                    findings.append(_finding(
-                        "admin_endpoint_accessible",
-                        "high",
-                        url,
-                        f"Admin endpoint returned 200 with data. "
-                        f"Sensitive indicators: {sensitive}. Preview: {snip}",
-                    ))
-                    break
-            except Exception:
-                if len(resp.text) > 50 and resp.status_code == 200:
-                    findings.append(_finding(
-                        "admin_endpoint_accessible",
-                        "medium",
-                        url,
-                        f"Admin endpoint returned 200: {resp.text[:300]}",
-                    ))
+        if resp.status_code != 200:
+            continue
+        if _is_spa_shell(resp):
+            trace.append(f"  {path}: SPA/HTML shell (client-side route), not an admin API — skipped")
+            continue
+        try:
+            data = resp.json()
+        except Exception:
+            data = None
+        has_data = (isinstance(data, dict) and len(data) > 0) or (isinstance(data, list) and len(data) > 0)
+        if not has_data:
+            trace.append(f"  {path}: 200 but no JSON data — not treated as accessible")
+            continue
+        sensitive = _looks_like_sensitive_data(resp.text)
+        snip = resp.text[:300]
+        findings.append(_finding(
+            "admin_endpoint_accessible",
+            "high" if sensitive else "medium",
+            url,
+            f"Admin endpoint returned 200 with JSON data. "
+            f"Sensitive indicators: {sensitive}. Preview: {snip}",
+            confirmed=bool(sensitive),
+        ))
+        break
 
 
 def test_settings_exposure(base_url: str, token: str | None, cookie: str | None,
@@ -182,7 +205,7 @@ def test_settings_exposure(base_url: str, token: str | None, cookie: str | None,
         if resp is None:
             continue
         trace.append(f"GET {path} → {resp.status_code} ({len(resp.text)} bytes)")
-        if resp.status_code == 200 and len(resp.text) > 20:
+        if resp.status_code == 200 and len(resp.text) > 20 and not _is_spa_shell(resp):
             sensitive = _looks_like_sensitive_data(resp.text)
             if sensitive:
                 snip = resp.text[:400]
@@ -208,16 +231,24 @@ def test_team_data_exposure(base_url: str, token: str | None, cookie: str | None
         if resp is None:
             continue
         trace.append(f"GET {path} → {resp.status_code} ({len(resp.text)} bytes)")
-        if resp.status_code == 200 and len(resp.text) > 20:
+        if resp.status_code == 200 and len(resp.text) > 20 and not _is_spa_shell(resp):
             sensitive = _looks_like_sensitive_data(resp.text)
             if "email_addresses" in sensitive or "role_information" in sensitive:
                 snip = resp.text[:400]
+                # An authenticated user seeing their OWN workspace's team is expected
+                # behaviour, not a vulnerability. This is only a real exposure if it
+                # crosses an authorization boundary (another tenant's members), which
+                # this single-session probe cannot prove — report as info/unconfirmed
+                # so it is not scored as a confirmed medium leak.
                 findings.append(_finding(
                     "team_data_exposure",
-                    "medium",
+                    "info",
                     url,
-                    f"Team endpoint exposes member details: {', '.join(sensitive)}. "
+                    f"Team endpoint returns member details ({', '.join(sensitive)}) to the "
+                    f"authenticated user. Expected for one's own workspace; only a finding if "
+                    f"it exposes OTHER tenants' members — verify with a cross-tenant test. "
                     f"Preview: {snip}",
+                    confirmed=False,
                 ))
                 break
 
@@ -342,7 +373,7 @@ def test_unauthenticated_access(base_url: str, target: str,
         if resp is None:
             continue
         trace.append(f"GET {path} (no auth) → {resp.status_code}")
-        if resp.status_code == 200 and len(resp.text) > 50:
+        if resp.status_code == 200 and len(resp.text) > 50 and not _is_spa_shell(resp):
             findings.append(_finding(
                 "missing_authentication",
                 "high",

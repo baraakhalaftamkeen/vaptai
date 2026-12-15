@@ -11,6 +11,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import uuid
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
 import vapt_persistence.db as dbmod
@@ -398,16 +399,66 @@ _TERMINAL = ("completed", "cancelled", "failed")
 
 
 def _lock_run(db, run_id: str) -> Run | None:
-    """Fetch the run FOR UPDATE so two workers can't drive the same run concurrently
-    (which raced on the run-event sequence → uq_run_event_seq duplicates). On MariaDB this
-    serializes start/resume per run; on SQLite (dev/tests) it is a harmless no-op since
-    writes are already serialized."""
-    return db.query(Run).filter(Run.id == run_id).with_for_update().first()
+    """Fetch the run with a PLAIN read. Mutual exclusion between concurrent drivers is now
+    provided by the connection-scoped advisory lock in `_run_drive_lock` (held around the
+    whole drive), NOT by `SELECT ... FOR UPDATE` on the run row. We deliberately no longer
+    row-lock the run: a row lock held for the entire run (30–50 min) wedged the run whenever a
+    worker died/hung uncleanly — the lingering transaction kept the run-row lock, and the
+    watchdog's `skip_locked` claim then skipped the row forever, so the orphan could never be
+    marked failed or resumed. The advisory lock gives the same one-driver-per-run guarantee
+    while leaving the run ROW always readable/updatable by the watchdog, API and UI."""
+    return db.query(Run).filter(Run.id == run_id).first()
+
+
+@contextmanager
+def _run_drive_lock(run_id: str):
+    """One-driver-per-run mutual exclusion that does NOT lock the run row.
+
+    MySQL: a session-scoped `GET_LOCK` on a DEDICATED connection. It is released on
+    `RELEASE_LOCK`, on that connection closing, or when the worker process dies (its socket
+    drops) — so an unclean death becomes a plain orphan the watchdog can recover, instead of
+    a row-lock wedge. Crucially it never touches the run ROW, so the watchdog/API/UI can
+    always read and update the run even while a worker is mid-drive or hung.
+
+    SQLite (dev/tests): no `GET_LOCK`, so this is a no-op acquire (writes are serialized
+    already). Yields True if acquired, False if another worker already holds the run."""
+    engine = dbmod.get_engine()
+    if engine.dialect.name != "mysql":
+        yield True
+        return
+    from sqlalchemy import text as _text
+    key = f"vapt_run:{run_id}"[:64]       # GET_LOCK key is capped at 64 chars
+    conn = engine.connect()
+    acquired = False
+    try:
+        try:
+            acquired = conn.execute(_text("SELECT GET_LOCK(:k, 0)"), {"k": key}).scalar() == 1
+        except Exception:
+            acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                conn.execute(_text("SELECT RELEASE_LOCK(:k)"), {"k": key})
+            except Exception:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 @celery_app.task(name="runs.start", bind=True, max_retries=3)
 def start_run(self, run_id: str) -> dict:
     _ensure_engine()
+    with _run_drive_lock(run_id) as _acquired:
+        if not _acquired:
+            # Another worker is already driving this run — don't start a second driver.
+            return {"status": "noop_locked", "run_id": run_id}
+        return _start_run_locked(run_id)
+
+
+def _start_run_locked(run_id: str) -> dict:
     with session_scope() as db:
         run = _lock_run(db, run_id)
         if run is None:
@@ -457,9 +508,17 @@ def resume_run(self, run_id: str, decision: str = "approve",
     resumes the graph is at an interrupt() and needs Command(resume=...); for
     operator-pause resumes the graph stopped between super-steps and continues
     from its last checkpoint with None input."""
+    _ensure_engine()
+    with _run_drive_lock(run_id) as _acquired:
+        if not _acquired:
+            # Another worker is already driving this run — don't resume a second driver.
+            return {"status": "noop_locked", "run_id": run_id}
+        return _resume_run_locked(run_id, decision, otp_code)
+
+
+def _resume_run_locked(run_id: str, decision: str, otp_code: str) -> dict:
     from langgraph.types import Command
 
-    _ensure_engine()
     with session_scope() as db:
         run = _lock_run(db, run_id)      # serialize: one resume per run at a time
         if run is None:

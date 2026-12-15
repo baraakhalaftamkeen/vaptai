@@ -71,6 +71,18 @@ def _to_out(db: Session, f: Finding, eng: Engagement | None = None) -> FindingOu
     if eng is None:
         run = db.get(Run, f.run_id)
         eng = db.get(Engagement, run.engagement_id) if run else None
+    # Clean title fallback: if the full enrichment hasn't been generated yet, still give the
+    # card a readable human_title from the catalog (so titles never show the tool prefix).
+    enrichment = f.enrichment
+    if not (isinstance(enrichment, dict) and enrichment.get("human_title")):
+        try:
+            from vapt_agents import finding_catalog as _fc
+            _ft, _ = _fc.lookup(f.title, obs[0].detail if obs else None)
+            _ht = _fc.human_title(_ft, f.title)
+            if _ht:
+                enrichment = {**(enrichment or {}), "human_title": _ht}
+        except Exception:
+            pass
     return FindingOut(
         id=f.id,
         run_id=f.run_id,
@@ -81,7 +93,7 @@ def _to_out(db: Session, f: Finding, eng: Engagement | None = None) -> FindingOu
         target_url=f.target_url or "",
         resolution_status=f.resolution_status or "open",
         notes=f.notes or "",
-        enrichment=f.enrichment,
+        enrichment=enrichment,
         engagement_id=eng.id if eng else "",
         engagement_name=eng.name if eng else "",
         observations=[
@@ -95,6 +107,19 @@ def _to_out(db: Session, f: Finding, eng: Engagement | None = None) -> FindingOu
     )
 
 
+def _is_noise_placeholder(db: Session, f: Finding) -> bool:
+    """A probe's 'no issue detected' placeholder — hidden from findings lists (the ledger
+    already records that the probe ran). Precise so real findings are never dropped."""
+    try:
+        from vapt_agents import finding_catalog as _fc
+        o = db.execute(
+            select(FindingObservation).where(FindingObservation.finding_id == f.id).limit(1)
+        ).scalars().first()
+        return _fc.is_noise_placeholder(f.title or "", (o.detail if o else None))
+    except Exception:
+        return False
+
+
 @router.get("/runs/{run_id}/findings", response_model=list[FindingOut])
 def list_findings(
     run_id: str,
@@ -103,7 +128,7 @@ def list_findings(
 ) -> list[FindingOut]:
     _authz_run(db, user, run_id)
     findings = db.execute(select(Finding).where(Finding.run_id == run_id)).scalars().all()
-    return [_to_out(db, f) for f in findings]
+    return [_to_out(db, f) for f in findings if not _is_noise_placeholder(db, f)]
 
 
 @router.get("/findings", response_model=list[FindingOut])
@@ -142,6 +167,8 @@ def list_all_findings(
                     and s not in (f.description or "").lower()
                     and s not in (f.target_url or "").lower()):
                 continue
+        if _is_noise_placeholder(db, f):
+            continue
         results.append(_to_out(db, f, eng))
     return results
 
@@ -226,91 +253,18 @@ def enrich_finding(
     obs = db.execute(
         select(FindingObservation).where(FindingObservation.finding_id == f.id)
     ).scalars().all()
-    obs_text = "\n".join(
-        f"- [{o.source_tool}] {_json.dumps(o.detail, default=str)}" for o in obs
-    )
 
-    prompt = (
-        "You are a senior penetration tester writing a finding report for a client. "
-        "Given the following vulnerability finding, produce a clear, human-readable analysis.\n\n"
-        f"Title: {f.title}\n"
-        f"Severity: {f.severity}\n"
-        f"Status: {f.status}\n"
-        f"Description: {f.description or '(none)'}\n"
-        f"Target: {f.target_url or '(unknown)'}\n\n"
-        f"Evidence/Observations:\n{obs_text or '(none)'}\n\n"
-        "Return a JSON object with these keys:\n"
-        '- "description": A clear 2-3 sentence description of the vulnerability.\n'
-        '- "impact": What damage an attacker could cause by exploiting this.\n'
-        '- "steps_to_reproduce": Numbered steps to reproduce the issue.\n'
-        '- "recommendations": Specific remediation steps.\n'
-        '- "evidence_summary": A plain-English summary of the evidence gathered.\n'
-        '- "human_title": A clearer, more readable version of the finding title.\n'
-        "Reply with ONLY the JSON object."
-    )
-
-    enrichment: dict | None = None
-    try:
-        from vapt_llm import LLMGateway, profiles_from_env
-        profiles = profiles_from_env()
-        gateway = LLMGateway(profiles)
-        profile_id = "reporting" if "reporting" in profiles else next(iter(profiles))
-        resp = gateway.invoke(
-            profile_id=profile_id,
-            messages=[{"role": "user", "content": prompt}],
-            output_schema={
-                "type": "object",
-                "properties": {
-                    "description": {"type": "string"},
-                    "impact": {"type": "string"},
-                    "steps_to_reproduce": {"type": "string"},
-                    "recommendations": {"type": "string"},
-                    "evidence_summary": {"type": "string"},
-                    "human_title": {"type": "string"},
-                },
-                "required": ["description", "impact", "steps_to_reproduce", "recommendations",
-                             "evidence_summary", "human_title"],
-            },
-        )
-        if resp.parsed:
-            enrichment = resp.parsed
-    except Exception:
-        pass
-
-    if enrichment is None:
-        obs_details: list[str] = []
-        for o in obs:
-            d = o.detail or {}
-            parts = []
-            for k in ("url", "path", "host", "method", "param", "parameter",
-                       "class", "category", "evidence", "reason", "info", "cwe",
-                       "message"):
-                v = d.get(k)
-                if v:
-                    if isinstance(v, (dict, list)):
-                        v = _json.dumps(v, default=str)[:200]
-                    parts.append(f"{k}: {v}")
-            if parts:
-                obs_details.append(f"[{o.source_tool}] {'; '.join(parts)}")
-            elif d:
-                obs_details.append(f"[{o.source_tool}] {_json.dumps(d, default=str)[:300]}")
-
-        title_clean = _clean_title(f.title)
-
-        desc = f.description or ""
-        if not desc or desc.startswith("Observed by "):
-            desc = _build_description(title_clean, f.severity, obs)
-
-        enrichment = {
-            "description": desc,
-            "impact": _infer_impact(f.severity, title_clean),
-            "steps_to_reproduce": _infer_repro(obs),
-            "recommendations": _infer_recommendations(title_clean),
-            "evidence_summary": "\n".join(obs_details) if obs_details else "No detailed evidence recorded.",
-            "human_title": title_clean,
-        }
+    # Shared catalog-first enrichment + severity calibration (same path as the validate
+    # node), so titles/descriptions/severity read consistently across findings page,
+    # run view and report. LLM refines wording + re-rates when reachable; offline-safe.
+    from vapt_agents.enrichment import generate_enrichment
+    enrichment, cal_sev, _rationale = generate_enrichment(
+        f.title or "", str(f.severity or "info"), str(f.status or ""),
+        f.description or "", f.target_url or "", obs, allow_llm=True)
 
     f.enrichment = enrichment
+    if cal_sev and cal_sev != str(f.severity or "").lower():
+        f.severity = cal_sev
     db.commit()
     return EnrichmentOut(finding_id=f.id, enrichment=enrichment)
 

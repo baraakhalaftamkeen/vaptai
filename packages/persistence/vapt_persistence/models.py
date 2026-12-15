@@ -298,6 +298,27 @@ class FindingObservation(Base):
     finding: Mapped[Finding] = relationship(back_populates="observations")
 
 
+class TestAccount(Base):
+    """Throwaway accounts the scanner itself CREATES on the target during black-box
+    self-registration (not operator-supplied client secrets). Persisted durably so the
+    operator can see and reuse them from the run's Credentials tab. These are test
+    identities on the target the engagement already authorized — not credentials for any
+    third-party service."""
+
+    __tablename__ = "test_accounts"
+
+    id: Mapped[str] = pk_column()
+    run_id: Mapped[str] = mapped_column(CHAR(36), ForeignKey("runs.id"), index=True)
+    login_url: Mapped[str] = mapped_column(String(1000), default="")
+    username: Mapped[str] = mapped_column(String(300), default="")
+    email: Mapped[str] = mapped_column(String(300), default="")
+    password: Mapped[str] = mapped_column(String(300), default="")
+    role: Mapped[str] = mapped_column(String(50), default="user")   # user / second_user / admin
+    source: Mapped[str] = mapped_column(String(50), default="self_registration")
+    note: Mapped[str] = mapped_column(String(500), default="")
+    created_at: Mapped[datetime] = created_column()
+
+
 class Artifact(Base):
     __tablename__ = "artifacts"
 

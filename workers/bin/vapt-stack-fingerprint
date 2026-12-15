@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""vapt-stack-fingerprint — identify and RECORD the application technology stack.
+
+Replicates the manual fingerprint pass an operator does by hand: read the served HTML
+(script/asset paths), peek at the main JS bundle, and read the response headers +
+cookies + a 404 body. From those signals it names:
+
+  * frontend framework  (React / Vue / Angular / Svelte / plain)
+  * build tool / meta-framework  (Vite / Next.js / Nuxt / Gatsby / SvelteKit / CRA / webpack)
+  * backend  (Express+Helmet / PHP / ASP.NET / Django / Rails / Java …) from x-powered-by,
+    the Helmet default-header fingerprint, session-cookie names, rate-limit headers and
+    framework 404 signatures
+  * web server  (nginx / Apache / IIS / Caddy, with version when disclosed)
+  * fronting WAF/CDN  (Cloudflare etc.)
+
+Why it matters: knowing the real stack drives correct CVE matching (and stops wrong-stack
+guesses — e.g. hunting Next.js CVEs on a Vite/React app). Run it against the domain AND
+the WAF-bypassed origin IP, where the origin often reveals a server/version the CDN hides.
+
+Output: ONE JSON record to stdout for the VAPT-AI normalizer:
+    {"findings": [{"type":"technology_stack","severity":"info","url","evidence",
+                   "confirmed":true,"stack":{...}}], "trace":[...]}
+
+Usage:
+  vapt-stack-fingerprint --target <host-or-ip>
+    [--base-url <scheme://host:port>]   # explicit origin for the fetch
+    [--host-header <domain>]            # vhost when --target is a raw origin IP
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+
+try:
+    import requests
+    import urllib3
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+except Exception as e:  # noqa: BLE001
+    print(json.dumps({"error": f"requests not available: {e}", "findings": []}))
+    sys.exit(0)
+
+_TIMEOUT = 12
+_UA = "vapt-stack-fingerprint/1.0 (authorized assessment)"
+_MAX_BUNDLE = 2_000_000  # cap JS bundle read at 2 MB
+
+
+def _get(url: str, headers: dict):
+    try:
+        return requests.get(url, headers=headers, timeout=_TIMEOUT, verify=False,
+                            allow_redirects=True)
+    except Exception:
+        return None
+
+
+def _detect_frontend(html: str, bundle: str) -> tuple[str, str, list[str]]:
+    """Return (framework, build_tool, evidence[])."""
+    ev: list[str] = []
+    fw = build = ""
+    low = html.lower()
+
+    # --- meta-framework / build tool (most specific first) ---
+    if "__next_data__" in low or "/_next/" in low or 'id="__next"' in low:
+        build = "Next.js"; ev.append("Next.js markers (/_next/, __NEXT_DATA__)")
+    elif "__nuxt__" in low or "/_nuxt/" in low:
+        build = "Nuxt"; ev.append("Nuxt markers (/_nuxt/)")
+    elif 'id="___gatsby"' in low or "/page-data/" in low:
+        build = "Gatsby"; ev.append("Gatsby markers (___gatsby)")
+    elif "/_app/immutable/" in low or "__sveltekit" in low:
+        build = "SvelteKit"; ev.append("SvelteKit markers (/_app/immutable/)")
+    elif re.search(r'<script[^>]+type="module"[^>]+src="/assets/[^"]*index-[^"]+\.js"', html) \
+            or "/@vite/client" in low or re.search(r"\bvite\b", bundle):
+        build = "Vite"; ev.append("Vite build (module script /assets/index-*.js)")
+    elif "webpackchunk" in bundle.lower() or "__webpack_require__" in bundle:
+        build = "webpack"; ev.append("webpack runtime markers")
+
+    # --- UI framework ---
+    if re.search(r"\bng-version\b", low) or ("zone.js" in bundle.lower()) or "ng.probe" in bundle:
+        fw = "Angular"; ev.append("Angular (ng-version / zone.js)")
+    elif "data-v-" in low or "__vue__" in bundle or re.search(r"\bVue\b", bundle):
+        fw = "Vue"; ev.append("Vue (data-v- / Vue runtime)")
+    elif "data-svelte" in low or re.search(r"\bsvelte\b", bundle, re.I):
+        fw = "Svelte"; ev.append("Svelte markers")
+    elif ("react-dom" in bundle.lower() or "createroot" in bundle.lower()
+          or "_reactrootcontainer" in low or 'id="root"' in low
+          or build in ("Next.js", "Gatsby")):
+        fw = "React"; ev.append("React (react-dom / createRoot)")
+
+    return fw, build, ev
+
+
+# Helmet (Express) sets this characteristic default header set.
+_HELMET_HEADERS = {
+    "x-dns-prefetch-control", "x-download-options", "x-permitted-cross-domain-policies",
+    "x-content-type-options", "x-frame-options", "origin-agent-cluster",
+    "cross-origin-opener-policy", "cross-origin-resource-policy",
+}
+_COOKIE_BACKENDS = [
+    ("connect.sid", "Express (connect session)"),
+    ("laravel_session", "Laravel (PHP)"),
+    ("phpsessid", "PHP"),
+    ("jsessionid", "Java (servlet)"),
+    ("csrftoken", "Django (Python)"),
+    ("sessionid", "Django (Python)"),
+    ("_rails_session", "Ruby on Rails"),
+    ("asp.net_sessionid", "ASP.NET"),
+]
+
+
+def _detect_backend(headers: dict, set_cookie: str, err_body: str) -> tuple[str, list[str]]:
+    ev: list[str] = []
+    lh = {k.lower(): str(v) for k, v in headers.items()}
+    backend = ""
+
+    xpb = lh.get("x-powered-by", "")
+    if xpb:
+        ev.append(f"X-Powered-By: {xpb}")
+        if "express" in xpb.lower():
+            backend = "Express (Node.js)"
+        elif "php" in xpb.lower():
+            backend = "PHP"
+        elif "asp.net" in xpb.lower():
+            backend = "ASP.NET"
+        elif "next" in xpb.lower():
+            backend = "Next.js (Node.js)"
+        else:
+            backend = xpb
+
+    helmet_hits = _HELMET_HEADERS & set(lh.keys())
+    helmet = len(helmet_hits) >= 3 and lh.get("x-xss-protection", "") in ("0", "")
+    if helmet and not backend:
+        backend = "Express (Node.js)"
+    if helmet:
+        ev.append(f"Helmet default headers ({len(helmet_hits)}: {', '.join(sorted(helmet_hits))})")
+
+    if any(k in lh for k in ("x-ratelimit-limit", "ratelimit-limit")) and "Express" in (backend or ""):
+        ev.append("express-rate-limit (X-RateLimit-* headers)")
+
+    cl = set_cookie.lower()
+    for name, label in _COOKIE_BACKENDS:
+        if re.search(rf"(^|[;,\s]){re.escape(name)}=", cl):
+            ev.append(f"Session cookie: {name}")
+            if not backend:
+                backend = label
+            break
+
+    if err_body:
+        if "cannot get " in err_body.lower() or "cannot post " in err_body.lower():
+            ev.append("Express 404 signature (Cannot GET/POST …)")
+            if not backend:
+                backend = "Express (Node.js)"
+        elif "whoops, looks like something went wrong" in err_body.lower():
+            ev.append("Laravel error signature")
+            backend = backend or "Laravel (PHP)"
+
+    return backend, ev
+
+
+def _detect_server(headers: dict) -> tuple[str, str]:
+    lh = {k.lower(): str(v) for k, v in headers.items()}
+    server = lh.get("server", "").strip()
+    waf = ""
+    if server.lower() == "cloudflare" or "cf-ray" in lh:
+        waf = "Cloudflare"
+    return server, waf
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--target", required=True)
+    ap.add_argument("--base-url", default="")
+    ap.add_argument("--host-header", default="")
+    args = ap.parse_args(argv)
+
+    target = args.target.strip()
+    base = args.base_url.strip().rstrip("/")
+    if not base:
+        base = f"https://{target}"
+    host_header = args.host_header.strip()
+    headers = {"User-Agent": _UA}
+    if host_header:
+        headers["Host"] = host_header
+
+    findings: list[dict] = []
+    trace: list[dict] = []
+
+    root = _get(base + "/", headers)
+    if root is None:
+        print(json.dumps({"findings": [], "trace": [{"error": f"could not fetch {base}/"}]}))
+        return 0
+    html = root.text or ""
+    trace.append({"root": {"status": root.status_code, "ct": root.headers.get("Content-Type", ""),
+                           "len": len(html)}})
+
+    # Pull the first module/app bundle referenced in the HTML and grep it (bounded).
+    bundle = ""
+    m = re.search(r'<script[^>]+src="([^"]+\.js)"', html)
+    if m:
+        src = m.group(1)
+        burl = src if src.startswith("http") else base + ("" if src.startswith("/") else "/") + src
+        br = _get(burl, headers)
+        if br is not None:
+            bundle = (br.text or "")[:_MAX_BUNDLE]
+            trace.append({"bundle": {"url": src[:120], "len": len(bundle)}})
+
+    fw, build, fe_ev = _detect_frontend(html, bundle)
+
+    # The backend's fingerprint (Helmet headers, x-powered-by, framework 404) lives on the
+    # API, not the static SPA shell. Probe a few API paths + a deliberately-bogus one; use
+    # whichever response actually looks backend-served (JSON, or an Express 404 signature),
+    # falling back to the root. This is what distinguishes the nginx-served frontend from
+    # the Node/PHP/… API behind it.
+    be_headers = dict(root.headers)
+    err_body = ""
+    set_cookie = root.headers.get("Set-Cookie", "")
+    for path in ("/api/health", "/api", f"/api/__vapt_fp_{target[:6]}"):
+        ar = _get(base + path, headers)
+        if ar is None:
+            continue
+        ct = ar.headers.get("Content-Type", "").lower()
+        body = (ar.text or "")[:1500]
+        looks_backend = ("json" in ct or "cannot get" in body.lower()
+                         or "cannot post" in body.lower() or "x-powered-by" in
+                         {k.lower() for k in ar.headers})
+        trace.append({"api_probe": {"path": path, "status": ar.status_code, "ct": ct,
+                                    "backend_like": looks_backend}})
+        if looks_backend:
+            be_headers = dict(ar.headers)
+            err_body = body
+            set_cookie += ";" + ar.headers.get("Set-Cookie", "")
+            break
+    backend, be_ev = _detect_backend(be_headers, set_cookie, err_body)
+    server, waf = _detect_server(dict(root.headers))
+
+    frontend_str = fw + (f" ({build})" if build else "")
+    parts = [p for p in (frontend_str.strip(), backend, server) if p]
+    summary = " / ".join(parts) if parts else "unidentified"
+
+    stack = {
+        "frontend": fw, "build_tool": build, "frontend_label": frontend_str.strip(),
+        "backend": backend, "server": server, "waf": waf,
+        "url": base, "host": host_header or target,
+    }
+    evidence = (f"Stack: {summary}. "
+                + "; ".join(fe_ev + be_ev)
+                + (f"; Server: {server}" if server else "")
+                + (f"; fronted by {waf}" if waf else ""))
+
+    # Always record a stack finding (even 'unidentified' is a result worth storing).
+    findings.append({
+        "type": "technology_stack", "severity": "info", "url": base,
+        "evidence": evidence[:500], "confirmed": bool(parts), "stack": stack,
+    })
+
+    print(json.dumps({"findings": findings, "trace": trace}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

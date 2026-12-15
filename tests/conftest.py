@@ -32,10 +32,13 @@ os.environ.setdefault("VAPT_BOOTSTRAP_ADMIN_PASSWORD", "test-admin-pw")
 @pytest.fixture(autouse=True)
 def _stub_intake_reachability(monkeypatch):
     """All tests run with the intake reachability probe stubbed out — test targets
-    (target="h", target="example.com") don't need real HTTP connectivity."""
+    (target="h", target="example.com") don't need real HTTP connectivity. Also disable the
+    scan node's live WAF probe so graph tests stay hermetic (the probe itself is unit-tested
+    directly in test_waf_fallback.py)."""
     from vapt_orch.graph import engagement
     monkeypatch.setattr(engagement, "_probe_target_reachable",
                         lambda target, **kw: (True, {"url": f"http://{target}", "status": 200}))
+    monkeypatch.setenv("VAPT_SKIP_LIVE_WAF_PROBE", "1")
 
 
 @pytest.fixture()

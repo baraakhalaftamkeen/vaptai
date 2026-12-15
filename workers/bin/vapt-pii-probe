@@ -38,8 +38,16 @@ _PII_PATTERNS: list[tuple[str, str, re.Pattern, str]] = [
     ("credit_card", "Credit Card Number",
      re.compile(r"\b(?:4\d{3}|5[1-5]\d{2}|3[47]\d{2}|6011)[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b"),
      "critical"),
+    # bcrypt is self-evident ($2a$..). For raw md5/sha hex, require a
+    # hash/password keyword *immediately adjacent* (within a few separator
+    # chars) — not merely somewhere in the body. The old `(?=.*keyword)`
+    # lookahead spanned entire minified JS bundles, so any 32/40-hex token
+    # (webpack chunk hashes, etc.) matched and produced false positives.
     ("password_hash", "Password Hash (bcrypt/md5/sha)",
-     re.compile(r"\$2[aby]?\$\d{2}\$[./A-Za-z0-9]{53}|\b[0-9a-f]{32}\b(?=.*(?:hash|password|pwd))|\b[0-9a-f]{40}\b(?=.*(?:hash|password|pwd))"),
+     re.compile(
+         r"\$2[aby]?\$\d{2}\$[./A-Za-z0-9]{53}"
+         r"|(?:hash|password|passwd|pwd)[\"'\s:=]{0,12}[0-9a-f]{32,64}\b",
+         re.IGNORECASE),
      "high"),
     ("private_key", "Private Key Material",
      re.compile(r"-----BEGIN\s+(?:RSA\s+)?PRIVATE\s+KEY-----"), "critical"),
@@ -105,6 +113,20 @@ def _redact(match_text: str) -> str:
     return match_text[:4] + "..." + match_text[-4:]
 
 
+def _is_code_asset(url: str, content_type: str) -> bool:
+    """JS/CSS bundles — especially minified — naturally contain long hex tokens
+    and `password:"..."` field definitions, so running the value/hash PII
+    heuristics against them yields false positives. Those heuristics are meant
+    for document/data responses that actually leak live values, not for source
+    code. High-signal, specific secrets (private keys, AWS keys, api_key=...)
+    are still scanned everywhere."""
+    ct = (content_type or "").lower()
+    if any(x in ct for x in ("javascript", "ecmascript", "text/css")):
+        return True
+    path = urlparse(url).path.lower()
+    return path.endswith((".js", ".mjs", ".cjs", ".css", ".map"))
+
+
 def _is_in_script_or_comment(body: str, match_start: int) -> bool:
     """Rough check: is the match inside <script> or <!-- comment -->?"""
     pre = body[max(0, match_start - 500):match_start].lower()
@@ -143,8 +165,9 @@ def main() -> int:
             r = requests.get(url, headers=headers, timeout=_TIMEOUT,
                              allow_redirects=True, stream=True)
             body = _read_bounded(r)
+            ctype = r.headers.get("Content-Type", "")
             out["trace"].append({"url": url, "status": r.status_code,
-                                 "note": f"{len(body)} bytes"})
+                                 "note": f"{len(body)} bytes; {ctype or 'no content-type'}"})
         except Exception as e:
             out["trace"].append({"url": url, "note": f"error: {e}"})
             continue
@@ -152,7 +175,16 @@ def main() -> int:
         if r.status_code != 200 or len(body) < 100:
             continue
 
+        is_code = _is_code_asset(url, ctype)
+        if is_code:
+            out["trace"].append({"url": url,
+                                 "note": "code asset (JS/CSS) — value/hash heuristics skipped"})
+
         for pattern_id, pattern_name, pattern_re, severity in _PII_PATTERNS:
+            # The password-hash heuristic is too noisy against minified code;
+            # restrict it to document/data responses.
+            if is_code and pattern_id == "password_hash":
+                continue
             matches = list(pattern_re.finditer(body))
             if not matches:
                 continue
@@ -178,7 +210,10 @@ def main() -> int:
                 "confirmed": True,
             })
 
-        # Check for password/hash values in page content
+        # Check for password/hash values in page content. Skip code assets:
+        # minified JS is full of `password:"..."` field/label definitions.
+        if is_code:
+            continue
         pw_matches = list(_PASSWORD_FIELD_VALUE_RE.finditer(body))
         for m in pw_matches[:1]:
             if _is_in_script_or_comment(body, m.start()):

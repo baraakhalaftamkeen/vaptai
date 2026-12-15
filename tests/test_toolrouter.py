@@ -89,7 +89,37 @@ def test_service_specific_selection(db):
     assert {"smbmap", "enum4linux_ng"} <= ids         # 445
     assert "ldapsearch_base" in ids                   # 389
     assert "swaks_relay" in ids                        # 25
+    assert "service_audit" in ids                      # 25 → non-HTTP posture audit
     assert "sslyze" in ids                             # 443 TLS
+
+
+def test_service_audit_routed_for_mail_ftp_dns(db):
+    s, run_id = db
+    for port, svc in [("21", "ftp"), ("53", "domain"), ("587", "smtp"),
+                      ("993", "imap"), ("995", "pop3")]:
+        _svc(s, run_id, port, svc)
+    s.commit()
+    acts = {t: a for t, a, _ in toolrouter.route_actions(
+        s, _scope(run_id, target="example.com", domains=["example.com"]), _AllAvail())}
+    assert "service_audit" in acts
+    # discovered service ports are passed through; domain carried for AXFR/EHLO; web ports excluded
+    assert set(acts["service_audit"]["ports"].split(",")) == {"21", "53", "587", "993", "995"}
+    assert acts["service_audit"]["domain"] == "example.com"
+
+
+def test_service_audit_not_routed_without_services(db):
+    s, run_id = db
+    _svc(s, run_id, "80", "http"); _svc(s, run_id, "443", "https"); s.commit()
+    ids = {t for t, _, _ in toolrouter.route_actions(s, _scope(run_id), _AllAvail())}
+    assert "service_audit" not in ids
+
+
+def test_service_audit_ip_target_omits_domain(db):
+    s, run_id = db
+    _svc(s, run_id, "25", "smtp"); s.commit()
+    acts = {t: a for t, a, _ in toolrouter.route_actions(
+        s, _scope(run_id, target="10.0.0.47"), _AllAvail())}
+    assert "domain" not in acts["service_audit"]       # no AXFR zone name for a raw IP
 
 
 def test_only_installed_tools_are_routed(db):
@@ -274,8 +304,15 @@ class _RouteBroker:
                           tool_version="stub", observations=[{"stdout": out}])
 
 
-def test_graph_routes_and_persists_nikto(db):
+def test_graph_routes_and_persists_nikto(db, monkeypatch):
     s, run_id = db
+    # Hermetic: example.com is now (in reality) fronted by Cloudflare, so the graph's
+    # early WAF probe correctly detects a WAF — and route_actions deliberately skips nikto
+    # behind a WAF ("slow/useless"). This test is about nikto ROUTING + persistence, not
+    # WAF behaviour, so force no-WAF to keep it independent of the live network's current
+    # view of example.com.
+    import vapt_orch.graph.engagement as _eng
+    monkeypatch.setattr(_eng, "_detect_waf_early", lambda url: (False, ""))
     scope = _scope(run_id, target="example.com", domains=["example.com"])
     graph = build_engagement_graph(db=s, scope=scope,
                                    harness=GovernedHarness(REGISTRY, broker=_RouteBroker()),

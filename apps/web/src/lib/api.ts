@@ -122,6 +122,38 @@ export interface DiscoveryData {
   parameters: { url: string; param: string }[];
   forms: Record<string, unknown>[];
   technologies: string[];
+  stack?: {
+    label: string;
+    frontend?: string;
+    build_tool?: string;
+    backend?: string;
+    server?: string;
+    waf?: string;
+    url?: string;
+    evidence?: string;
+  }[];
+  open_ports?: { port: string; service?: string; product?: string; target?: string }[];
+  waf?: { detected: boolean; vendor: string } | null;
+  origin_ips?: {
+    ip: string;
+    method?: string;
+    confidence?: string;
+    waf_bypassed?: boolean;
+    scanned?: boolean;
+    tools?: string[];
+  }[];
+}
+
+export interface TestAccount {
+  id: string;
+  login_url: string;
+  username: string;
+  email: string;
+  password: string;
+  role: string;
+  source: string;
+  note: string;
+  created_at: string;
 }
 
 export type PermissionKey =
@@ -547,6 +579,7 @@ export const api = {
       body: JSON.stringify({ force }),
     }),
   runDiscovery: (runId: string) => req<DiscoveryData>(`/api/v2/runs/${runId}/discovery`),
+  runTestAccounts: (runId: string) => req<TestAccount[]>(`/api/v2/runs/${runId}/test-accounts`),
   dashboard: () => req<Dashboard>("/api/v2/dashboard"),
   getReport: (runId: string) => req<Report>(`/api/v2/runs/${runId}/report`),
   regenerateReport: (runId: string) =>

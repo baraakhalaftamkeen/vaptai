@@ -218,6 +218,75 @@ def _clean_version(version: str) -> str:
     return m.group(0) if m else ""
 
 
+def _ver_tuple(s: str) -> tuple[int, ...]:
+    """Parse a version string into a comparable tuple of ints, stopping at the first
+    non-numeric component. '8.9p1'→(8,9), '9.18.39-0ubuntu'→(9,18,39), '1.2.1'→(1,2,1)."""
+    out: list[int] = []
+    for seg in re.split(r"[.\-_+~]", str(s or "").strip()):
+        if seg.isdigit():
+            out.append(int(seg))
+            continue
+        m = re.match(r"\d+", seg)
+        if m:
+            out.append(int(m.group()))
+        break
+    return tuple(out)
+
+
+def _cpe_version_applies(detected: tuple[int, ...], cm: dict) -> bool:
+    """True only if the DETECTED version genuinely falls within this NVD cpeMatch entry's
+    version (exact or range). NVD's `virtualMatchString` query is product-wide — it returns
+    CVEs whose CPE version does NOT include the detected version (e.g. an OpenSSH-1.2 CVE
+    for an 8.9 query) — so we MUST enforce containment client-side using the ranges NVD
+    ships, or the result is decades-old false positives. Conservative: a bare `version=*`
+    with no range bounds is treated as NON-matching (too broad to trust)."""
+    if not detected or not cm.get("vulnerable", False):
+        return False
+    crit = str(cm.get("criteria", ""))
+    parts = crit.split(":")
+    cpe_ver = parts[5] if len(parts) > 5 else "*"
+
+    has_range = any(k in cm for k in (
+        "versionStartIncluding", "versionStartExcluding",
+        "versionEndIncluding", "versionEndExcluding"))
+
+    # Exact-version CPE: match only when the detected release equals it (prefix-equal on
+    # the shorter tuple, so CPE '8.9' matches detected '8.9p1' → (8,9)==(8,9)).
+    if cpe_ver not in ("*", "-", ""):
+        want = _ver_tuple(cpe_ver)
+        if not want:
+            return False
+        n = min(len(want), len(detected))
+        return n > 0 and want[:n] == detected[:n]
+
+    # Wildcard version: honour range bounds; a bare '*' with no bounds is too broad → skip.
+    if not has_range:
+        return False
+    if "versionStartIncluding" in cm and detected < _ver_tuple(cm["versionStartIncluding"]):
+        return False
+    if "versionStartExcluding" in cm and detected <= _ver_tuple(cm["versionStartExcluding"]):
+        return False
+    if "versionEndIncluding" in cm and detected > _ver_tuple(cm["versionEndIncluding"]):
+        return False
+    if "versionEndExcluding" in cm and detected >= _ver_tuple(cm["versionEndExcluding"]):
+        return False
+    return True
+
+
+def _cve_applies_to_version(vuln: dict, vendor: str, product: str,
+                            detected: tuple[int, ...]) -> bool:
+    """Scan a CVE's configurations for a cpeMatch on <vendor>:<product> whose version range
+    actually includes the detected version. Keeps the CVE only on a genuine match."""
+    needle = f":{vendor}:{product}:"
+    cve_obj = vuln.get("cve", {}) if isinstance(vuln, dict) else {}
+    for cfg in cve_obj.get("configurations", []) or []:
+        for node in cfg.get("nodes", []) or []:
+            for cm in node.get("cpeMatch", []) or []:
+                if needle in str(cm.get("criteria", "")) and _cpe_version_applies(detected, cm):
+                    return True
+    return False
+
+
 def resolve_cpe(product: str, *, part: str = "a", timeout: int = 15, _fetch=None) -> dict | None:
     """Resolve a product/OS banner to an NVD CPE's {part, vendor, product} via the NVD CPE
     dictionary. `part` is 'a' (application) or 'o' (operating system). None on no match /
@@ -313,15 +382,25 @@ def cpe_cve_match(product: str, version: str, *, limit: int = 12, timeout: int =
     vms = f"cpe:2.3:{cpe['part']}:{cpe['vendor']}:{cpe['product']}:{ver}:*:*:*:*:*:*:*"
     try:
         import urllib.parse
-        url = f"{_NVD_API}?virtualMatchString={urllib.parse.quote(vms)}&resultsPerPage=40"
+        # NVD returns the product's CVEs WITHOUT reliably filtering by the version in the
+        # match string, so fetch a wide page and filter by version-range containment below.
+        url = f"{_NVD_API}?virtualMatchString={urllib.parse.quote(vms)}&resultsPerPage=200"
         data = _fetch_cve(vms, timeout) if _fetch_cve else _nvd_get(url, timeout)
     except Exception:
         return []
+    detected = _ver_tuple(ver)
     out: list[dict] = []
     seen: set[str] = set()
     for v in (data or {}).get("vulnerabilities", []):
         cid = str((v.get("cve", {}) or {}).get("id", "")) if isinstance(v, dict) else ""
         if not _CVE_RE.match(cid) or cid in seen:
+            continue
+        # Enforce that the DETECTED version actually falls in the CVE's affected range —
+        # NVD's virtualMatchString is product-wide, so without this the result is riddled
+        # with decade-old CVEs for versions this host doesn't run (e.g. OpenSSH 1.2 CVEs
+        # matched against OpenSSH 8.9). This is the authoritative check: NVD ships the
+        # ranges, we apply them.
+        if not _cve_applies_to_version(v, cpe["vendor"], cpe["product"], detected):
             continue
         parsed = _parse_nvd({"vulnerabilities": [v]}, cid)
         if not parsed:
