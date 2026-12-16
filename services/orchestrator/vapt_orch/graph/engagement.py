@@ -5608,6 +5608,7 @@ def build_engagement_graph(
         if not _auth_bases:
             _auth_bases.append(f"https://{scope.target}")
         _seen_auth: set[tuple] = set()  # dedup by (url, param)
+        _seen_auth_json: set[str] = set()  # dedup the JSON-body probe by url
         # Fire sqli_detect per (login-URL, PARAM) pair. Previously the tier
         # only probed `username`; the DineHub 2026-10-27 run confirmed SQLi
         # on `username` but the SAME login form was vulnerable on `password`
@@ -5635,6 +5636,30 @@ def build_engagement_graph(
 
         def _dispatch_sqli_auth(url: str, params: list[str]) -> None:
             nonlocal sqli_idx
+            # JSON-body SQLi pass FIRST. Modern SPA/REST login APIs (e.g. OWASP Juice
+            # Shop's POST /rest/user/login) parse a JSON body with an `email`/`login`
+            # field, so the form-encoded sqli_detect tier below posts
+            # `username=1&password=1` as x-www-form-urlencoded and never reaches the SQL
+            # layer — the field names don't exist and the body isn't even parsed. One
+            # deterministic web_param_probe per auth URL covers the JSON case: its
+            # boolean-differential confirms the classic `' OR 1=1--` auth bypass (true
+            # payload returns a token/200, false payload 401). The pinned param is tried
+            # first, then the probe's built-in SQLi param list (which already includes
+            # email/username/password), so a single task per URL suffices.
+            if url not in _seen_auth_json and sqli_idx < 10:
+                _seen_auth_json.add(url)
+                _id_params = [p for p in params if p.lower() in (
+                    "email", "login", "username", "user", "identifier", "mail")]
+                _pin = _id_params[0] if _id_params else (
+                    params[0] if params else "email")
+                plan.append((
+                    "web_param_probe",
+                    {"target": scope.target, "url": url, "param": _pin,
+                     "method": "post", "content_type": "application/json",
+                     "classes": "sqli"},
+                    f"webvuln-sqli-authjson-{sqli_idx}",
+                ))
+                sqli_idx += 1
             for _p in params:
                 if sqli_idx >= 10:
                     return
