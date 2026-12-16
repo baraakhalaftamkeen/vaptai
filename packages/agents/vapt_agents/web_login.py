@@ -1055,6 +1055,26 @@ def _merged_login_paths(base: str, timeout_s: int) -> list[str]:
     return list(dict.fromkeys(harv + list(_API_LOGIN_PATHS)))
 
 
+def get_harvested_auth_urls(base_url: str) -> tuple[list[str], list[str]]:
+    """Absolute (register_urls, login_urls) harvested from the target's JS for this
+    base, in the order they were found. Reads the per-base harvest cache populated
+    during `try_self_register`/`try_api_*` — it does NOT trigger a fresh fetch, so it
+    is safe to call right after a self-registration attempt and returns ([], []) if
+    nothing was harvested. These are the REAL routes the app's own bundle names (e.g.
+    OWASP Juice Shop's ``/api/Users`` + ``/rest/user/login``), which the static seed
+    lists miss. The caller persists them into discovery so downstream auth-aware tiers
+    (SQLi-on-login, IDOR) target the route self-registration actually proved works,
+    instead of burning their budget on generic 404 guesses."""
+    base = base_url.rstrip("/")
+    cached = _harvested_auth_paths.get(base)
+    if not cached:
+        return [], []
+    reg_paths, login_paths = cached
+    reg_urls = [base + p for p in reg_paths]
+    login_urls = [base + p for p in login_paths]
+    return reg_urls, login_urls
+
+
 def try_api_register(base_url: str, *, timeout_s: int = 10
                      ) -> tuple[str, str, str] | None:
     """Attempt JSON API registration + login (modern SPA pattern).
