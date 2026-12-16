@@ -301,6 +301,8 @@ def normalize(tool_id: str, result_observations: list[dict]) -> list[Observation
         return _getadusers(text)
     if tool_id == "bloodhound_analyzer":
         return _bloodhound_analyzer(text)
+    if tool_id == "ghosthound_analyzer":
+        return _ghosthound_analyzer(text)
     if tool_id == "certipy_analyzer":
         return _certipy_analyzer(text)
     # Generic: if the tool produced any stdout, record one info observation.
@@ -2039,6 +2041,81 @@ def _bloodhound_analyzer(text: str) -> list[Observation]:
     if not obs and cleaned.strip():
         obs.append(Observation("bloodhound_analyzer", "BloodHound analysis: no attack paths found", "info",
                                {"excerpt": cleaned[:500]}))
+    return obs
+
+
+_GH_SEV = {"critical": "critical", "high": "high", "medium": "medium",
+           "low": "low", "info": "info"}
+
+
+def _ghosthound_analyzer(text: str) -> list[Observation]:
+    """Parse GhostHound's native JSON (vapt-ghosthound-analyzer) into observations.
+
+    GhostHound already rates severity and supplies impact/remediation/MITRE, so we map
+    its fields straight through rather than re-deriving them. Emits: one info obs for
+    the domain risk score, one per aggregated finding category, and one per ranked
+    attack-path chain. A ``{"error": …}`` payload (not installed / no BloodHound data)
+    becomes a single info obs so the step records a clean skip."""
+    data = _first_json(text)
+    if not isinstance(data, dict):
+        return []
+    if data.get("error"):
+        return [Observation("ghosthound_analyzer",
+                            f"GhostHound skipped: {data.get('error')}", "info",
+                            {"category": "ad_tool_skipped", "detail": data})]
+    obs: list[Observation] = []
+
+    risk = data.get("risk") or {}
+    if risk.get("score") is not None:
+        obs.append(Observation(
+            "ghosthound_analyzer",
+            f"GhostHound AD risk score {risk.get('score')}/{risk.get('max_score', 1000)} "
+            f"({risk.get('level', '?')})",
+            "info",
+            {"category": "ad_risk_score", "risk_score": risk.get("score"),
+             "level": risk.get("level"),
+             "factors": [{"name": f.get("name"), "score": f.get("score")}
+                         for f in (risk.get("factors") or []) if isinstance(f, dict)][:6]}))
+
+    for f in (data.get("findings") or [])[:60]:
+        if not isinstance(f, dict):
+            continue
+        sev = _GH_SEV.get(str(f.get("severity", "")).lower(), "info")
+        title = str(f.get("title") or f.get("source") or "GhostHound finding")[:200]
+        mitre = [m.get("technique") for m in (f.get("mitre") or [])
+                 if isinstance(m, dict) and m.get("technique")]
+        obs.append(Observation("ghosthound_analyzer", title, sev, {
+            "category": f.get("category") or "ad_attack_surface",
+            "description": (f.get("description") or "")[:600],
+            "impact": (f.get("impact") or "")[:400],
+            "recommendation": (f.get("remediation") or "")[:400],
+            "affected_objects": (f.get("affected_objects") or [])[:20],
+            "risk_score": f.get("risk_score"),
+            "count": f.get("count"),
+            "mitre": mitre,
+            "references": (f.get("references") or [])[:5],
+            "source_analyzer": f.get("source"),
+        }))
+
+    for ap in (data.get("attack_paths") or [])[:40]:
+        if not isinstance(ap, dict):
+            continue
+        sev = _GH_SEV.get(str(ap.get("severity", "")).lower(), "high")
+        src, tgt = ap.get("source", "?"), ap.get("target", "?")
+        obs.append(Observation("ghosthound_analyzer",
+                               f"AD attack path: {src} -> {tgt}", sev, {
+            "category": "ad_attack_path",
+            "description": (ap.get("description") or "")[:500],
+            "impact": (ap.get("impact") or "")[:300],
+            "chain": (ap.get("chain") or "").replace("\n", " ")[:400],
+            "likelihood": ap.get("likelihood"),
+            "risk_score": ap.get("risk_score"),
+        }))
+
+    if not obs:
+        obs.append(Observation("ghosthound_analyzer",
+                               "GhostHound: no AD attack surface identified", "info",
+                               {"category": "ad_attack_surface"}))
     return obs
 
 
