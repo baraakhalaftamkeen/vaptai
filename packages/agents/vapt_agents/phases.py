@@ -34,6 +34,12 @@ DEFAULT_PORTS = (
     "1433,1521,1883,2049,2181,3000,3001,3268,3269,3306,3389,4200,4848,5000,5001,"
     "5432,5601,5672,5900,5985,5986,6379,7001,7070,8000,8001,8002,8008,8009,8080,"
     "8081,8088,8090,8161,8443,8888,9000,9001,9090,9092,9200,9389,11211,27017,"
+    # Server/hosting management panels — commonly exposed on the ORIGIN once a WAF/CDN
+    # is bypassed and a frequent entry point for known RCE CVEs (Webmin:10000,
+    # Usermin:20000, cPanel/WHM:2082-2087, Plesk:8006/8443/8880, Portainer:9443).
+    # Including them here means nmap_service_scan + nmap_vuln (vulners) fingerprint and
+    # CVE-match these panels by version; service_audit fingerprints the product.
+    "2082,2083,2086,2087,8006,8880,9443,10000,20000,"
     "50000,61616"
 )
 

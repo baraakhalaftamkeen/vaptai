@@ -731,6 +731,103 @@ def main() -> int:
                 })
                 break
 
+    # --- 10. Email verification not enforced at signup ---
+    # A signup that immediately returns a usable session (token/cookie) and lets that
+    # session reach an authenticated endpoint — with no "verify your email" step —
+    # means accounts are active without proving ownership of the address. Combined with
+    # open signup this enables anonymous accounts at scale (resource/OTP/spam abuse,
+    # enumeration). Confirmed only when the fresh session actually reaches an authed
+    # endpoint; a token issued without that proof is reported unconfirmed.
+    if signup_url and _in_scope(target, signup_url) and time.time() - t_start < _TOTAL_BUDGET_S:
+        trace.append({"test": "email_verification", "note": "starting"})
+        tsv = int(time.time() * 1000) % 1000000
+        ev_email = f"verifytest-{tsv}-{os.getpid()}@nonexistent.invalid"
+        data_v = {**extras}
+        if username_field:
+            data_v[username_field] = ev_email
+        data_v[password_field] = "V3rifyT3st@2026!"
+        data_v.setdefault("name", "Verify Test")
+        data_v.setdefault("workspaceName", f"Verify{tsv}")
+        resp_v = _post(signup_url, data_v, content_type)
+        sv_status = resp_v.get("status", 0)
+        sv_body = resp_v.get("body", "")
+        sv_headers = resp_v.get("headers", {})
+
+        # Did the server signal that verification is required? Then it is NOT a finding.
+        _VERIFY_MARKERS = (
+            "verify your email", "verify email", "confirm your email", "confirmation email",
+            "check your inbox", "check your email", "activate your account", "activation link",
+            "email verification", "verification link", "verification email", "pending verification",
+            "not verified", "unverified", "awaiting verification", "confirm your account",
+        )
+        verify_required = any(m in sv_body.lower() for m in _VERIFY_MARKERS)
+
+        # Extract a session the signup handed back (token in body or a Set-Cookie).
+        fresh_token = ""
+        if sv_status in (200, 201):
+            try:
+                jb = json.loads(sv_body)
+                for k in ("token", "accessToken", "access_token", "jwt", "idToken", "id_token"):
+                    v = jb.get(k) if isinstance(jb, dict) else None
+                    if isinstance(v, str) and v:
+                        fresh_token = v
+                        break
+            except Exception:
+                pass
+        set_cookie = ""
+        for hk, hv in (sv_headers or {}).items():
+            if hk.lower() == "set-cookie" and hv:
+                set_cookie = hv.split(";", 1)[0].strip()
+                break
+
+        trace.append({"test": "email_verification", "signup_status": sv_status,
+                       "verify_required": verify_required,
+                       "token_issued": bool(fresh_token), "cookie_issued": bool(set_cookie)})
+
+        if not verify_required and (fresh_token or set_cookie):
+            # Prove the fresh session is actually live against a whoami-style endpoint.
+            _WHOAMI = ("/api/auth/me", "/api/me", "/me", "/api/user", "/api/users/me",
+                       "/api/account", "/api/profile", "/api/auth/session", "/api/session")
+            active_url = ""
+            for path in _WHOAMI:
+                if time.time() - t_start >= _TOTAL_BUDGET_S:
+                    break
+                url = base + path
+                if not _in_scope(target, url):
+                    continue
+                r = _get(url, cookie=(set_cookie or ""), token=(fresh_token or ""))
+                st = r.get("status", 0)
+                bd = r.get("body", "")
+                if st == 200 and bd and "Cannot GET" not in bd and '"error"' not in bd[:40].lower():
+                    active_url = url
+                    trace.append({"test": "email_verification", "active_endpoint": url,
+                                   "status": st})
+                    break
+
+            if active_url:
+                findings.append({
+                    "type": "signup_no_email_verification",
+                    "severity": "medium",
+                    "url": signup_url,
+                    "evidence": (
+                        f"Signup returned a usable session ({'token in body' if fresh_token else 'session cookie'}) "
+                        f"and that session immediately accessed an authenticated endpoint ({active_url}) "
+                        f"with no email-verification step. Accounts are active without proving ownership "
+                        f"of the email — enabling anonymous accounts at scale."),
+                    "confirmed": True,
+                })
+            elif fresh_token or set_cookie:
+                findings.append({
+                    "type": "signup_no_email_verification",
+                    "severity": "medium",
+                    "url": signup_url,
+                    "evidence": (
+                        f"Signup returned a session credential ({'token' if fresh_token else 'cookie'}) with no "
+                        f"'verify your email' step in the response, suggesting accounts are usable before "
+                        f"verification (could not independently confirm an authed endpoint with it)."),
+                    "confirmed": False,
+                })
+
     print(json.dumps({"findings": findings, "trace": trace}))
     return 0
 

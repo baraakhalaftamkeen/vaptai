@@ -119,6 +119,57 @@ def test_output_normalizes_to_findings():
     assert any("smtp_user_enumeration" in o.title for o in obs)
 
 
+def test_admin_panel_webmin_flagged(monkeypatch):
+    # MiniServ on :10000 == Webmin — the exact exposure the origin pivot was missing.
+    monkeypatch.setattr(sa, "_tcp_open", lambda *a, **k: True)
+    monkeypatch.setattr(sa, "_raw_http_get", lambda *a, **k: {
+        "status": "200", "server": "MiniServ", "title": "Login to Webmin",
+        "hdrs": "http/1.0 200 ok\r\nserver: miniserv\r\n", "body": "<title>Login to Webmin</title>",
+    })
+    finding, trace_row = sa._audit_admin_panel("1.2.3.4", 10000, "ex.com")
+    assert finding is not None
+    assert finding["type"] == "exposed_admin_panel"
+    assert finding["severity"] == "high"
+    assert "10000" in finding["url"]
+    assert "Webmin" in finding["evidence"]
+
+
+def test_admin_panel_elasticsearch_unauth_is_critical(monkeypatch):
+    monkeypatch.setattr(sa, "_tcp_open", lambda *a, **k: True)
+    monkeypatch.setattr(sa, "_raw_http_get", lambda *a, **k: {
+        "status": "200", "server": "", "title": "",
+        "hdrs": "http/1.0 200 ok\r\n", "body": '{"cluster_name":"prod","lucene_version":"9.1"}',
+    })
+    finding, _ = sa._audit_admin_panel("1.2.3.4", 9200, "ex.com")
+    assert finding is not None and finding["severity"] == "critical"
+
+
+def test_admin_panel_spa_shell_not_flagged(monkeypatch):
+    # An SPA/app served on an alt port (3000) must NOT trip the panel detector — this is
+    # the catch-all false-positive class (/uploads/* returned the SPA shell on jawibly).
+    monkeypatch.setattr(sa, "_tcp_open", lambda *a, **k: True)
+    monkeypatch.setattr(sa, "_raw_http_get", lambda *a, **k: {
+        "status": "200", "server": "nginx", "title": "Jawibly — WhatsApp Inbox",
+        "hdrs": "http/1.0 200 ok\r\nserver: nginx\r\n",
+        "body": "<!doctype html><title>Jawibly — WhatsApp Inbox</title><div id=root></div>",
+    })
+    finding, trace_row = sa._audit_admin_panel("1.2.3.4", 3000, "ex.com")
+    assert finding is None          # no product signature → no finding
+    assert trace_row is not None    # but still traced
+
+
+def test_admin_panel_closed_port_skipped(monkeypatch):
+    monkeypatch.setattr(sa, "_tcp_open", lambda *a, **k: False)
+    called = {"http": False}
+    def _boom(*a, **k):
+        called["http"] = True
+        return None
+    monkeypatch.setattr(sa, "_raw_http_get", _boom)
+    finding, trace_row = sa._audit_admin_panel("1.2.3.4", 10000, "ex.com")
+    assert finding is None and trace_row is None
+    assert called["http"] is False  # pre-check skipped the HTTP cost
+
+
 def test_registered_p1_and_argv_safe():
     spec = REGISTRY.get("service_audit")
     assert spec.policy_class.name.startswith("P1")       # auto-runs under a signed profile

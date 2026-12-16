@@ -49,15 +49,80 @@ _POP_PORTS = {110, 995}
 _IMAP_PORTS = {143, 993}
 _IMPLICIT_TLS = {465, 993, 995}  # wrap in TLS immediately on connect
 
+# Management/admin panels that are commonly left internet-exposed on the ORIGIN once a
+# WAF/CDN is bypassed (the CDN fronts :80/:443 only, so these high-value ports become
+# reachable). The port scanner lists them as open but nothing fingerprints them, so a
+# root-level control panel like Webmin on :10000 was being missed entirely. We sweep a
+# built-in set regardless of --ports: each is a single-shot HTTP(S) GET /, then a
+# product fingerprint on the Server header / <title> / body markers. A match emits one
+# `exposed_admin_panel` finding — we only fire on a SPECIFIC product signature, never on
+# "200 + HTML", so an SPA catch-all served on an alt port can't trip it.
+#   port -> (prefer_tls, product_label_if_port_is_canonical)
+_ADMIN_PORTS: dict[int, tuple[bool, str]] = {
+    10000: (True, "Webmin/MiniServ"), 20000: (True, "Usermin"),
+    2082: (False, "cPanel"), 2083: (True, "cPanel"),
+    2086: (False, "WHM"), 2087: (True, "WHM"), 2095: (False, "cPanel Webmail"),
+    2096: (True, "cPanel Webmail"), 8083: (False, "VestaCP/control panel"),
+    8080: (False, "HTTP admin/proxy"), 8443: (True, "admin console"),
+    8880: (False, "Plesk"), 8006: (True, "Proxmox VE"),
+    9000: (False, "Portainer/management"), 9443: (True, "Portainer"),
+    3000: (False, "Grafana/dev console"), 5601: (False, "Kibana"),
+    9090: (False, "Prometheus/Cockpit"), 15672: (False, "RabbitMQ management"),
+    9200: (False, "Elasticsearch"),
+}
+# (compiled-at-use) product signatures: (search space, regex, product, severity).
+# space is one of: "server" (Server header), "title" (<title>), "hdrs" (all headers),
+# "body" (first body chunk). Order matters — first match wins.
+_ADMIN_SIGNATURES: list[tuple[str, str, str, str]] = [
+    ("title",  r"login to usermin",         "Usermin",                           "high"),
+    ("title",  r"login to webmin",          "Webmin",                            "high"),
+    ("body",   r"virtualmin",               "Virtualmin/Webmin",                 "high"),
+    ("title",  r"\busermin\b",              "Usermin",                           "high"),
+    ("server", r"miniserv",                 "Webmin/Usermin (MiniServ)",         "high"),
+    ("body",   r"\bwebmin\b",               "Webmin",                            "high"),
+    ("hdrs",   r"x-jenkins",                "Jenkins",                           "high"),
+    ("title",  r"\bjenkins\b",              "Jenkins",                           "high"),
+    ("body",   r"portainer",                "Portainer",                         "high"),
+    ("title",  r"grafana",                  "Grafana",                           "high"),
+    ("body",   r"grafana",                  "Grafana",                           "high"),
+    ("body",   r"kbn-(?:version|name)|kibana", "Kibana",                         "high"),
+    ("body",   r"proxmox virtual environment", "Proxmox VE",                     "high"),
+    ("title",  r"plesk",                    "Plesk",                             "high"),
+    ("body",   r"cpsrvd|cpanel",            "cPanel/WHM",                        "high"),
+    ("title",  r"phpmyadmin",               "phpMyAdmin",                        "high"),
+    ("body",   r"phpmyadmin",               "phpMyAdmin",                        "high"),
+    ("title",  r"adminer",                  "Adminer",                           "high"),
+    ("server", r"cockpit",                  "Cockpit",                           "high"),
+    ("body",   r'"cluster_name"\s*:|"lucene_version"', "Elasticsearch (unauthenticated)", "critical"),
+    ("hdrs",   r"rabbitmq",                 "RabbitMQ management",               "high"),
+]
+
 
 def _rand_label(n: int = 10) -> str:
     return "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(n))
 
 
-def _connect(host: str, port: int, *, tls: bool = False):
+def _tcp_open(host: str, port: int, timeout: float = 1.5) -> bool:
+    """Fast liveness check: is a TCP connection accepted? Used to skip the (slower)
+    HTTP(S) fetch on closed/filtered admin ports so the sweep stays bounded."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect((host, port))
+        return True
+    except Exception:
+        return False
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
+def _connect(host: str, port: int, *, tls: bool = False, timeout: float | None = None):
     """Open a socket (optionally implicit-TLS). Returns the socket or None."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(_CONNECT_TIMEOUT)
+    sock.settimeout(timeout or _CONNECT_TIMEOUT)
     try:
         sock.connect((host, port))
     except Exception:
@@ -311,6 +376,99 @@ def _audit_dns(host: str, domain: str, findings: list, trace: list) -> None:
         })
 
 
+# ------------------------------------------------------------------ ADMIN PANELS
+
+def _raw_http_get(host: str, port: int, *, tls: bool, host_header: str = "",
+                  timeout: float = 4.0) -> dict | None:
+    """Single-shot HTTP/1.0 GET / over a raw socket (optional TLS). Returns
+    {"status","server","title","hdrs","body"} or None if unreachable."""
+    sock = _connect(host, port, tls=tls, timeout=timeout)
+    if sock is None:
+        return None
+    try:
+        req = (
+            f"GET / HTTP/1.0\r\nHost: {host_header or host}\r\n"
+            "User-Agent: vapt-service-audit\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        )
+        sock.sendall(req.encode("latin-1", "replace"))
+        chunks = []
+        total = 0
+        while total < 65536:
+            try:
+                b = sock.recv(8192)
+            except Exception:
+                break
+            if not b:
+                break
+            chunks.append(b)
+            total += len(b)
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+    raw = b"".join(chunks).decode("latin-1", "replace")
+    head, _, body = raw.partition("\r\n\r\n")
+    status = ""
+    m = re.match(r"HTTP/\d\.\d\s+(\d{3})", head)
+    if m:
+        status = m.group(1)
+    server = ""
+    ms = re.search(r"(?im)^server:\s*(.+)$", head)
+    if ms:
+        server = ms.group(1).strip()
+    title = ""
+    mt = re.search(r"(?is)<title[^>]*>(.*?)</title>", body)
+    if mt:
+        title = re.sub(r"\s+", " ", mt.group(1)).strip()
+    return {"status": status, "server": server, "title": title,
+            "hdrs": head, "body": body[:8192]}
+
+
+def _audit_admin_panel(host: str, port: int, domain: str) -> tuple[dict | None, dict | None]:
+    """Fingerprint a management/admin interface on `port`. Returns (finding|None,
+    trace_row|None). Fires only on a specific product signature, so an SPA/app served
+    on an alt port never false-positives. Thread-safe (returns, never mutates shared
+    state) so the sweep can run ports concurrently."""
+    if not _tcp_open(host, port):
+        return None, None  # closed/filtered — skip the HTTP cost entirely
+    prefer_tls, _label = _ADMIN_PORTS.get(port, (True, "admin"))
+    resp = _raw_http_get(host, port, tls=prefer_tls, host_header=domain)
+    scheme = "https" if prefer_tls else "http"
+    if resp is None:  # port is open but that scheme failed — try the other
+        resp = _raw_http_get(host, port, tls=not prefer_tls, host_header=domain)
+        scheme = "http" if prefer_tls else "https"
+    if resp is None:
+        return None, {"admin_port": port, "status": "open-no-http"}
+    spaces = {
+        "server": resp["server"].lower(),
+        "title": resp["title"].lower(),
+        "hdrs": resp["hdrs"].lower(),
+        "body": resp["body"].lower(),
+    }
+    trace_row = {"admin_port": port, "status": resp["status"],
+                 "server": resp["server"][:60], "title": resp["title"][:80]}
+    for space, pat, product, severity in _ADMIN_SIGNATURES:
+        if re.search(pat, spaces.get(space, "")):
+            url = f"{scheme}://{host}:{port}/"
+            unauth = severity == "critical"
+            finding = {
+                "type": "exposed_admin_panel", "severity": severity, "url": url,
+                "evidence": (
+                    f"{product} management interface is exposed on {host}:{port} "
+                    f"(HTTP {resp['status']}, Server: {resp['server'] or 'n/a'}, "
+                    f"title: {resp['title'] or 'n/a'}). "
+                    + ("It responded with data WITHOUT authentication. "
+                       if unauth else
+                       "This is a privileged control panel reachable from the internet "
+                       "(not fronted by the CDN/WAF). ")
+                    + f"Matched signature: {space}=~/{pat}/."),
+                "confirmed": True,
+            }
+            return finding, trace_row
+    return None, trace_row
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", required=True)
@@ -340,6 +498,27 @@ def main(argv: list[str] | None = None) -> int:
                 _audit_dns(host, domain, findings, trace)
         except Exception as exc:  # one bad service never sinks the whole probe
             trace.append({"error": {"port": port, "exc": f"{type(exc).__name__}: {exc}"[:160]}})
+
+    # Admin/management-panel sweep — always run the built-in set (so a panel on a port the
+    # caller didn't pass, e.g. Webmin:10000, is still caught), unioned with any admin ports
+    # that WERE passed in --ports. Run concurrently with a fast TCP pre-check so the sweep
+    # stays bounded (closed/filtered ports are dropped by the 1.5s pre-check; only live
+    # ports pay the HTTP cost), keeping total wall-time to a few seconds regardless of count.
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    admin_ports = sorted(set(_ADMIN_PORTS) | set(ports))
+    admin_ports = [p for p in admin_ports if p in _ADMIN_PORTS]
+    with ThreadPoolExecutor(max_workers=min(12, len(admin_ports) or 1)) as pool:
+        futs = {pool.submit(_audit_admin_panel, host, p, domain): p for p in admin_ports}
+        for fut in as_completed(futs):
+            port = futs[fut]
+            try:
+                finding, trace_row = fut.result()
+                if trace_row:
+                    trace.append(trace_row)
+                if finding:
+                    findings.append(finding)
+            except Exception as exc:
+                trace.append({"error": {"admin_port": port, "exc": f"{type(exc).__name__}: {exc}"[:160]}})
 
     print(json.dumps({"findings": findings, "trace": trace}))
     return 0

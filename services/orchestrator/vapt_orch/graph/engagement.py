@@ -970,6 +970,18 @@ def _run_origin_pivot(db, scope, harness, gateway, origin_ips, *, guard=None):
                       {"severity": "info,low,medium,high,critical",
                        "target": best_origin, "extra_headers": f"Host: {host_header}"},
                       "core: WAF-bypassed nuclei CVE/template sweep on the origin", "core"),
+        # Management panels (Webmin/Usermin/cPanel/Plesk/Portainer) live on dedicated
+        # ports that the default https://<origin> sweep never reaches. Fan nuclei out to
+        # those ports directly (no Host override — hit the panel by IP, exactly how it is
+        # fingerprinted) so its panel-detection + known-RCE CVE templates (e.g. Webmin
+        # CVE-2019-15107) actually fire. service_audit fingerprints the product; this
+        # adds the CVE/exploit-template layer.
+        PlannedAction("nuclei_safe",
+                      {"severity": "info,low,medium,high,critical",
+                       "target": best_origin,
+                       "ports": "10000,20000,2083,2087,8006,8443,8880,9443"},
+                      "core: WAF-bypassed nuclei panel/CVE sweep on management ports",
+                      "core"),
         PlannedAction("nmap_service_scan",
                       {"target": best_origin, "ports": _origin_ports},
                       "core: ports/services the CDN hid", "core"),
