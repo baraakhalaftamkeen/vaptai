@@ -914,7 +914,145 @@ _API_LOGIN_PATHS = (
 _BEARER_KEYS = ("token", "access_token", "accessToken", "jwt",
                 "session_token", "id_token", "auth_token")
 
+
+def _extract_bearer(body) -> str:
+    """Find a bearer/JWT token in a JSON response body. Checks top-level keys,
+    then one level into any nested dict — covering app-specific envelopes like
+    ``{"authentication": {"token": ...}}`` (OWASP Juice Shop) as well as the
+    common ``{"data"|"user": {...}}`` wrappers. Returns "" if none found."""
+    if not isinstance(body, dict):
+        return ""
+    for key in _BEARER_KEYS:
+        v = body.get(key)
+        if isinstance(v, str) and v:
+            return v
+    for v in body.values():
+        if isinstance(v, dict):
+            for key in _BEARER_KEYS:
+                iv = v.get(key)
+                if isinstance(iv, str) and iv:
+                    return iv
+    return ""
+
+
 _cached_api_tokens: dict[str, str] = {}
+
+# ── Dynamic JS endpoint harvest ───────────────────────────────────────────────
+# SPAs (Angular/React/Vue) serve their API routes only as string literals inside
+# minified JS bundles — there is no server-rendered <form>, and the routes often
+# ignore the /api/auth/register convention. OWASP Juice Shop, for example,
+# registers via the REST resource `POST /api/Users` and authenticates via
+# `POST /rest/user/login` — neither is in the static seed lists above. Rather than
+# hardcode every app's routes, harvest the served JS for /path-shaped strings (the
+# same technique as the js_endpoint_miner probe) and keyword-classify them into
+# register/login candidates, tried AHEAD of the static seeds. This generalizes to
+# any app whose bundle names its auth routes, with the seed lists as a fallback.
+
+# A /path-shaped string literal in JS, mirroring js_endpoint_miner's _URL_IN_JS_RE:
+# quoted (', " or `), starts with '/', path-safe chars, >=4 chars. Captures both
+# `/api/Users` and `/rest/user/login`.
+_JS_PATH_RE = re.compile(r"""['"`](/[A-Za-z0-9][A-Za-z0-9._~:/\-]{3,128})['"`]""")
+_JS_SRC_RE = re.compile(
+    r"""<script\b[^>]*\bsrc\s*=\s*["']([^"']+\.js)["']""", re.IGNORECASE)
+
+# Login keyword wins over register (checked first), so `/rest/user/login` — which
+# also contains `/user/` — is classified as login, not register.
+_LOGIN_KW_RE = re.compile(
+    r"(login|signin|sign-in|authenticate|/sessions?$|/sessions?/)", re.IGNORECASE)
+# Explicit register words OR the REST "create a user" resource (POST /users[/...]).
+_REG_KW_RE = re.compile(
+    r"(register|signup|sign-up|sign_up|create-account|create_account"
+    r"|/join$|/enroll$|/users?$|/users?/)", re.IGNORECASE)
+
+_HARVEST_ASSET_SUFFIXES = (
+    ".js", ".css", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".ico",
+    ".woff", ".woff2", ".ttf", ".map", ".html", ".json", ".txt")
+
+# Cache of harvested (register_paths, login_paths) per base URL so the discovery
+# runs once per self-register attempt and is shared across register→login→cookie.
+_harvested_auth_paths: dict[str, tuple[list[str], list[str]]] = {}
+
+
+def _harvest_js_auth_endpoints(base_url: str, *, timeout_s: int = 6,
+                               max_js: int = 8, max_each: int = 15
+                               ) -> tuple[list[str], list[str]]:
+    """Fetch the homepage + its <script src> bundles, extract /path-shaped string
+    literals, and classify them into (register_candidates, login_candidates) by
+    keyword. Returns path strings (leading '/', no host). Best-effort and cached
+    per base; never raises."""
+    base = base_url.rstrip("/")
+    cached = _harvested_auth_paths.get(base)
+    if cached is not None:
+        return cached
+    import logging as _lm
+    _lg = _lm.getLogger("vapt.web_login")
+    reg: list[str] = []
+    login: list[str] = []
+    seen_r: set[str] = set()
+    seen_l: set[str] = set()
+    try:
+        import requests as _req
+    except Exception:
+        _harvested_auth_paths[base] = ([], [])
+        return [], []
+    try:
+        sess = _req.Session()
+        try:
+            home = sess.get(base + "/", timeout=timeout_s, verify=False)
+            html = home.text or ""
+        except Exception:
+            html = ""
+        srcs = _JS_SRC_RE.findall(html)
+        # Common SPA bundle names, in case the HTML parse missed them.
+        for _common in ("main.js", "app.js", "runtime.js", "polyfills.js"):
+            if not any(_common in s for s in srcs):
+                srcs.append(_common)
+        bodies = [html]
+        for src in srcs[:max_js]:
+            jurl = src if "://" in src else base + "/" + src.lstrip("/")
+            try:
+                jr = sess.get(jurl, timeout=timeout_s, verify=False)
+                if jr.status_code == 200 and len(jr.content) < 8_000_000:
+                    bodies.append(jr.text)
+            except Exception:
+                continue
+        for body in bodies:
+            for m in _JS_PATH_RE.finditer(body or ""):
+                raw = m.group(1).split("?", 1)[0]
+                path = raw.rstrip("/") or raw
+                low = path.lower()
+                if len(path) < 4 or ".." in path:
+                    continue
+                if low.endswith(_HARVEST_ASSET_SUFFIXES):
+                    continue
+                if _LOGIN_KW_RE.search(path):
+                    if path not in seen_l:
+                        seen_l.add(path)
+                        login.append(path)
+                elif _REG_KW_RE.search(path):
+                    if path not in seen_r:
+                        seen_r.add(path)
+                        reg.append(path)
+        reg = reg[:max_each]
+        login = login[:max_each]
+        _lg.info("harvest(%s) js_bodies=%d register=%s login=%s",
+                 base, len(bodies) - 1, reg[:5], login[:5])
+    except Exception as _he:
+        _lg.debug("harvest(%s) failed: %s", base, _he)
+    _harvested_auth_paths[base] = (reg, login)
+    return reg, login
+
+
+def _merged_register_paths(base: str, timeout_s: int) -> list[str]:
+    """Harvested register candidates first, then the static seed list (deduped)."""
+    harv, _ = _harvest_js_auth_endpoints(base, timeout_s=min(timeout_s, 6))
+    return list(dict.fromkeys(harv + list(_API_REGISTER_PATHS)))
+
+
+def _merged_login_paths(base: str, timeout_s: int) -> list[str]:
+    """Harvested login candidates first, then the static seed list (deduped)."""
+    _, harv = _harvest_js_auth_endpoints(base, timeout_s=min(timeout_s, 6))
+    return list(dict.fromkeys(harv + list(_API_LOGIN_PATHS)))
 
 
 def try_api_register(base_url: str, *, timeout_s: int = 10
@@ -955,7 +1093,7 @@ def try_api_register(base_url: str, *, timeout_s: int = 10
     registered = False
     _reg_url = ""
     _reg_token = ""
-    for path in _API_REGISTER_PATHS:
+    for path in _merged_register_paths(base, timeout_s):
         url = base + path
         for payload in _reg_payloads:
             try:
@@ -968,13 +1106,7 @@ def try_api_register(base_url: str, *, timeout_s: int = 10
                 registered = True
                 _reg_url = url
                 try:
-                    body = r.json()
-                    for tk_key in _BEARER_KEYS:
-                        _reg_token = body.get(tk_key, "")
-                        if not _reg_token and isinstance(body.get("data"), dict):
-                            _reg_token = body["data"].get(tk_key, "")
-                        if _reg_token:
-                            break
+                    _reg_token = _extract_bearer(r.json())
                 except Exception:
                     pass
                 _lg.info("api_register(%s) OK status=%d payload_keys=%s token=%s",
@@ -1027,7 +1159,7 @@ def try_api_login(base_url: str, username: str, password: str,
         {"login": username, "password": password},
     ]
 
-    for path in _API_LOGIN_PATHS:
+    for path in _merged_login_paths(base, timeout_s):
         url = base + path
         for payload in _login_payloads:
             try:
@@ -1045,15 +1177,7 @@ def try_api_login(base_url: str, username: str, password: str,
                     body = r.json()
                 except Exception:
                     continue
-                tk = ""
-                for key in _BEARER_KEYS:
-                    tk = body.get(key, "")
-                    if not tk and isinstance(body.get("data"), dict):
-                        tk = body["data"].get(key, "")
-                    if not tk and isinstance(body.get("user"), dict):
-                        tk = body["user"].get(key, "")
-                    if tk:
-                        break
+                tk = _extract_bearer(body)
                 if tk:
                     _lg.info("api_login(%s) OK bearer via %s", url, path)
                     return url, username, password
@@ -1095,15 +1219,7 @@ def obtain_api_bearer_cookie(login_url: str, username: str, password: str,
                 body = r.json()
             except Exception:
                 continue
-            tk = ""
-            for key in _BEARER_KEYS:
-                tk = body.get(key, "")
-                if not tk and isinstance(body.get("data"), dict):
-                    tk = body["data"].get(key, "")
-                if not tk and isinstance(body.get("user"), dict):
-                    tk = body["user"].get(key, "")
-                if tk:
-                    break
+            tk = _extract_bearer(body)
             if tk:
                 return f"Authorization=Bearer {tk}"
         cookies = r.cookies
@@ -1116,7 +1232,7 @@ def obtain_api_bearer_cookie(login_url: str, username: str, password: str,
     from urllib.parse import urlparse as _up_bearer
     _p = _up_bearer(login_url)
     _base = f"{_p.scheme}://{_p.netloc}" if _p.scheme else login_url.rstrip("/")
-    for _lpath in _API_LOGIN_PATHS:
+    for _lpath in _merged_login_paths(_base, timeout_s):
         _lurl = _base.rstrip("/") + _lpath
         if _lurl == login_url:
             continue
@@ -1134,15 +1250,7 @@ def obtain_api_bearer_cookie(login_url: str, username: str, password: str,
                     body = r.json()
                 except Exception:
                     continue
-                tk = ""
-                for key in _BEARER_KEYS:
-                    tk = body.get(key, "")
-                    if not tk and isinstance(body.get("data"), dict):
-                        tk = body["data"].get(key, "")
-                    if not tk and isinstance(body.get("user"), dict):
-                        tk = body["user"].get(key, "")
-                    if tk:
-                        break
+                tk = _extract_bearer(body)
                 if tk:
                     return f"Authorization=Bearer {tk}"
             cookies = r.cookies
