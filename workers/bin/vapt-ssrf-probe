@@ -2,7 +2,9 @@
 """SSRF probe — discovers URL input points and tests for server-side request forgery.
 
 Tests:
-  * AI knowledge base / source URL fetcher (POST /api/ai/sources with kind=url)
+  * AI knowledge-base / import-from-URL source fetchers (generic pattern; a common
+    instance is POST /api/ai/sources with kind=url) — plus any URL-input endpoint the
+    discovery crawl surfaces and passes in via --paths
   * Webhook URL configuration endpoints
   * Import / fetch / preview endpoints that accept URLs
   * Origin IP disclosure via httpbin.org reflection
@@ -253,7 +255,11 @@ def _try_oob_origin_ip(base: str, hdrs: dict, trace: list,
 # ── ai/sources specific helpers ────────────────────────────────────────
 
 def _try_ai_sources(base: str, hdrs: dict, trace: list) -> tuple[list, str | None]:
-    """Probe POST /api/ai/sources — the jawibly-style AI knowledge URL fetcher."""
+    """Probe POST /api/ai/sources — a generic "AI knowledge-base / import-from-URL"
+    source fetcher pattern (server fetches a user-supplied URL and stores the body).
+    `/api/ai/sources` is one common instance of this pattern; the form-map crawl also
+    feeds any such URL-input endpoint it discovers on the target via --paths, so this
+    is not specific to any one application."""
     findings = []
     test_title = f"vapt-ssrf-test-{uuid.uuid4().hex[:8]}"
     url_ep = f"{base}/api/ai/sources"

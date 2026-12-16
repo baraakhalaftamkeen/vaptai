@@ -756,6 +756,45 @@ def main() -> int:
             except Exception:
                 pass
 
+    # --- N. Unhandled server-error (5xx) robustness check ---
+    # A well-formed, authenticated GET (no payloads, no fuzzing) that returns 5xx is an
+    # unhandled-error robustness bug and a minor info leak via the error page — e.g.
+    # endpoints that 500 for a freshly-provisioned account. Only discovered API paths
+    # are checked, deduped and capped so this stays cheap.
+    trace.append({"test": "server_error_5xx", "note": "starting"})
+    _5xx_seen: set[str] = set()
+    _5xx_probed: set[str] = set()
+    _STATIC_RE_5XX = re.compile(
+        r"\.(?:css|js|mjs|map|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot|pdf)(?:\?|$)",
+        re.IGNORECASE)
+    for _p in (args.paths or "").split(","):
+        if len(_5xx_probed) >= 25 or len(_5xx_seen) >= 8:
+            break
+        _p = _p.strip()
+        if not _p or _STATIC_RE_5XX.search(_p):
+            continue
+        _u = (_p if _p.lower().startswith(("http://", "https://"))
+              else base_url + (_p if _p.startswith("/") else "/" + _p))
+        if _u in _5xx_probed or not _in_scope(target, _u):
+            continue
+        _5xx_probed.add(_u)
+        _r = _get(_u, cookie=cookie)
+        _st = _r.get("status", 0)
+        if 500 <= _st < 600 and _u not in _5xx_seen:
+            _5xx_seen.add(_u)
+            _snip = (_r.get("body", "") or "")[:160].replace("\n", " ")
+            findings.append({
+                "type": "server_error_unhandled",
+                "severity": "low",
+                "url": _u,
+                "evidence": (f"Well-formed authenticated GET returned HTTP {_st} — an "
+                             f"unhandled server error (robustness bug; error body may leak "
+                             f"internal detail). Response snippet: {_snip}"),
+                "confirmed": True,
+            })
+    trace.append({"test": "server_error_5xx", "probed": len(_5xx_probed),
+                  "errors": len(_5xx_seen)})
+
     print(json.dumps({"findings": findings, "trace": trace}))
     return 0
 

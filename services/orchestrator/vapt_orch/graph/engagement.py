@@ -970,6 +970,18 @@ def _run_origin_pivot(db, scope, harness, gateway, origin_ips, *, guard=None):
                       {"severity": "info,low,medium,high,critical",
                        "target": best_origin, "extra_headers": f"Host: {host_header}"},
                       "core: WAF-bypassed nuclei CVE/template sweep on the origin", "core"),
+        # Management panels (Webmin/Usermin/cPanel/Plesk/Portainer) live on dedicated
+        # ports that the default https://<origin> sweep never reaches. Fan nuclei out to
+        # those ports directly (no Host override — hit the panel by IP, exactly how it is
+        # fingerprinted) so its panel-detection + known-RCE CVE templates (e.g. Webmin
+        # CVE-2019-15107) actually fire. service_audit fingerprints the product; this
+        # adds the CVE/exploit-template layer.
+        PlannedAction("nuclei_safe",
+                      {"severity": "info,low,medium,high,critical",
+                       "target": best_origin,
+                       "ports": "10000,20000,2083,2087,8006,8443,8880,9443"},
+                      "core: WAF-bypassed nuclei panel/CVE sweep on management ports",
+                      "core"),
         PlannedAction("nmap_service_scan",
                       {"target": best_origin, "ports": _origin_ports},
                       "core: ports/services the CDN hid", "core"),
@@ -3628,6 +3640,15 @@ def build_engagement_graph(
                     bases.append(f"{_sch}://{scope.target}:{_ap}")
                     _bases_seen.add(_ap)
 
+        # Per-mechanism discovery counts for the reliability guardrail at the end of
+        # this discovery block. A run that reaches the probes with ZERO endpoint/form
+        # surface is almost always a silent discovery failure (SPA whose API lives in
+        # JS + headless capture unavailable, or a broken session) rather than a target
+        # with nothing to test — these counts make which mechanism produced nothing
+        # visible in the ledger instead of letting the miss pass unnoticed.
+        _disc = {"bfs": 0, "browser": 0, "browser_ran": False,
+                 "js_miner": 0, "js_miner_ran": False, "api_probe": 0}
+
         # 2+3. Authenticated BFS crawl. Produces the admin-surface URL set the
         # unauthenticated discovery can't see; persist to DB so every downstream
         # tier (deterministic + LLM) picks them up automatically.
@@ -3641,6 +3662,7 @@ def build_engagement_graph(
             # depth 3 so 100 × 0.3 = 30s added worst-case to the one-shot
             # prime pass. Fail-safe: any fetch error drops that URL.
             authed_urls = _authed_discovery_bfs(cookie, bases, cap=100, depth=3)
+            _disc["bfs"] = len(authed_urls)
             _persist_authed_discovery(authed_urls)
             ledger.record_event(db, scope.run_id, "webvuln.authed_crawl",
                                 {"discovered": len(authed_urls),
@@ -3669,6 +3691,8 @@ def build_engagement_graph(
                 _bf_step = phases.scan_action(db, scope, harness,
                                               tool_id="vapt_browser_fetch",
                                               args=_bf_args, task_id="authed-browser")
+                _disc["browser"] = len(_bf_step.candidate_ids)
+                _disc["browser_ran"] = True
                 ledger.record_event(db, scope.run_id, "webvuln.authed_browser_crawl",
                                     {"base": _bf_base,
                                      "candidates": len(_bf_step.candidate_ids),
@@ -3716,6 +3740,8 @@ def build_engagement_graph(
                 except Exception:
                     _mined = {}
                 _mined_urls = _mined.get("endpoints_discovered", []) or []
+                _disc["js_miner"] = len(_mined_urls)
+                _disc["js_miner_ran"] = True
                 _spec_hits = {k: v for k, v in
                                (_mined.get("spec_endpoints", {}) or {}).items()
                                if isinstance(v, dict) and v.get("found")}
@@ -3845,6 +3871,7 @@ def build_engagement_graph(
                 if _crawled_api:
                     _api_eps.extend(_probe_crawled_api_urls(
                         _crawled_api, scope.target))
+                _disc["api_probe"] = len(_api_eps)
 
                 if _api_eps:
                     _synthetic = _build_synthetic_form_map(_api_eps)
@@ -3884,6 +3911,58 @@ def build_engagement_graph(
                         {"error": str(e)[:200]})
                 except Exception:
                     pass
+
+        # 6. Discovery-reliability guardrail (P1). A run that reaches the probes with
+        # ZERO form/API surface, despite the app responding, is almost always a SILENT
+        # discovery failure (client-rendered SPA whose endpoints live in JS + the
+        # headless capture unavailable, or a broken auth session) — not a target with
+        # nothing to test. Left silent, the run reports "no web findings" and looks
+        # clean. Record a loud discovery_gap event with per-mechanism counts so the
+        # miss is visible and web-layer results are treated as unverified for this run.
+        try:
+            _fm_final = _form_map_by_run.get(scope.run_id, []) or []
+            _form_total = sum(len(em.forms) for em in _fm_final)
+            _api_ish = 0
+            if bases:
+                try:
+                    for _u in phases.discovered_endpoint_urls(
+                            db, scope, base_url=bases[0], cap=200):
+                        _lu = _u.lower()
+                        if any(s in _lu for s in ("/api/", "/v1/", "/v2/", "/v3/",
+                                                   "/graphql", "/rest/")):
+                            _api_ish += 1
+                except Exception:
+                    pass
+            _surface = _form_total + _disc["api_probe"] + _api_ish
+            if bases and _disc["bfs"] > 0 and _surface == 0:
+                _pw_hint = (_disc["browser_ran"] and _disc["browser"] == 0
+                            and _disc["js_miner"] == 0)
+                ledger.record_event(
+                    db, scope.run_id, "webvuln.discovery_gap",
+                    {"severity": "warning",
+                     "endpoint_surface": _surface,
+                     "bfs_urls": _disc["bfs"], "forms": _form_total,
+                     "browser_xhr_endpoints": _disc["browser"],
+                     "browser_fetch_ran": _disc["browser_ran"],
+                     "js_miner_endpoints": _disc["js_miner"],
+                     "js_miner_ran": _disc["js_miner_ran"],
+                     "api_probe_endpoints": _disc["api_probe"],
+                     "likely_discovery_tooling_missing": _pw_hint,
+                     "note": (
+                         "Reached the web app but discovered ZERO form/API surface — "
+                         "web probes will have almost nothing to test. Likely a "
+                         "client-rendered SPA whose API is only referenced in JS. "
+                         + ("Headless browser-fetch AND JS endpoint mining both "
+                            "returned nothing — verify Playwright/browser-fetch is "
+                            "installed and working in the worker image. "
+                            if _pw_hint else "")
+                         + "Treat web-layer 'no findings' as UNVERIFIED for this run.")})
+        except Exception as _e_gap:
+            try:
+                ledger.record_event(db, scope.run_id, "webvuln.discovery_gap",
+                                    {"error": str(_e_gap)[:200]})
+            except Exception:
+                pass
 
     _LLM_WEBVULN_SCHEMA = {
         "title": "WebvulnProposals",

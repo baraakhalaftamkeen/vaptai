@@ -87,6 +87,34 @@ CATALOG: dict[str, dict] = {
         "recommendation": "Suppress or genericise the FTP banner (e.g. ProFTPD `ServerIdent off`).",
         "cwe": ["CWE-200"], "owasp": ["OWASP A05:2021"],
     },
+    "server_error_unhandled": {
+        "severity": "low",
+        "title": "Unhandled server error (5xx) on a valid request",
+        "description": "A well-formed, authenticated request returns a 5xx server error instead "
+                       "of a handled response. This is a robustness defect (e.g. an endpoint that "
+                       "errors for a freshly-provisioned account or an unseeded data path) and the "
+                       "error page can leak internal implementation detail (stack traces, driver or "
+                       "query errors).",
+        "recommendation": "Handle the error path and return a proper status with a generic body; "
+                          "add the missing empty-state/validation handling; ensure 5xx responses "
+                          "never include stack traces or internal identifiers.",
+        "cwe": ["CWE-755"], "owasp": ["OWASP A05:2021"],
+    },
+    "exposed_admin_panel": {
+        "severity": "high",
+        "title": "Administrative panel exposed to the internet",
+        "description": "A server-management or administrative interface (e.g. Webmin/Virtualmin, "
+                       "cPanel/WHM, Plesk, Portainer, Grafana, Kibana, Jenkins, phpMyAdmin) is "
+                       "reachable directly on the origin. These panels grant privileged, often "
+                       "root-level, control and are frequently not fronted by the CDN/WAF, so they "
+                       "are directly exposed once the origin IP is known. They are high-value targets "
+                       "for credential attacks and are a common entry point for known RCE CVEs.",
+        "recommendation": "Restrict the panel to a VPN/IP allowlist or bind it to localhost and reach "
+                          "it over an SSH tunnel; never expose it to the public internet. Enforce MFA, "
+                          "strong unique credentials and, above all, keep the panel software fully "
+                          "patched (Webmin/Virtualmin in particular has a history of critical CVEs).",
+        "cwe": ["CWE-284"], "owasp": ["OWASP A05:2021"],
+    },
     "imap_banner_disclosure": {
         "severity": "info",
         "title": "IMAP service banner discloses software/version",
@@ -179,6 +207,19 @@ CATALOG: dict[str, dict] = {
         "cwe": ["CWE-204"], "owasp": ["OWASP A07:2021"],
     },
     "email_enumeration_signup": {"alias": "email_enumeration"},
+    "signup_no_email_verification": {
+        "severity": "medium",
+        "title": "Signup does not require email verification",
+        "description": "Registration issues a usable session immediately and the account is active "
+                       "without the user proving ownership of the email address. With open signup "
+                       "this lets an attacker create anonymous accounts at scale, which amplifies "
+                       "resource abuse (e.g. OTP/SMS or messaging quotas), spam, and account "
+                       "enumeration, and undermines any email-based trust or recovery.",
+        "recommendation": "Require email verification before the account is usable (or before any "
+                          "privileged/outbound action), and expire unverified accounts. Gate signup "
+                          "with CAPTCHA/rate limiting to deter automated registration.",
+        "cwe": ["CWE-287"], "owasp": ["OWASP A07:2021"],
+    },
     "weak_rate_limiting": {
         "severity": "low",
         "title": "Weak rate limiting on authentication",

@@ -1,0 +1,88 @@
+# VAPT-AI evaluation targets — ground-truth labels for precision/recall scoring.
+#
+# This is the label file for `scripts/eval_score.py`. Each target names a benchmark
+# app, how to deploy it, and the findings that SHOULD (or should NOT) be reported.
+# The scorer classifies each reported finding against these labels into TP / FP / FN
+# and computes precision/recall overall and per probe (source_tool).
+#
+# The point of this file (vs the existing run_vulhub.sh / eval_xbow.py, which only
+# answer "did we find the known vuln?" = recall) is the NEGATIVE targets below:
+# clean/hardened apps where ANY confirmed finding is, by definition, a false positive.
+# That is what finally measures the FP rate — the number the jawibly review kept
+# circling but could not derive statically.
+#
+# ── Schema ──────────────────────────────────────────────────────────────────────
+# targets:
+#   - id:        unique short id (used on the CLI and in the run-map)
+#     note:      free text
+#     deploy:    how to stand it up (informational — scoring reads findings from the
+#                API by run_id; deploy is here so this file is the single source of truth)
+#       tool:    vulhub | docker | manual
+#       path:    vulhub env path (tool=vulhub), e.g. flask/ssti
+#       image:   docker image (tool=docker)
+#       port:    host port the app is served on
+#     expected:  list of findings that SHOULD be reported (empty = clean/negative target)
+#       - type:      a finding-type slug OR any distinctive substring of the finding
+#                    title (matched case-insensitively; '_' and ' ' are interchangeable).
+#                    Reconcile these against packages/agents/vapt_agents/finding_catalog.py.
+#         endpoint:  (optional) require the finding's URL to contain this path
+#     exhaustive:  true  → the `expected` list is COMPLETE, so any other confirmed
+#                          finding on this target counts as a false positive.
+#                  false → extra confirmed findings are reported as "unexpected"
+#                          (NOT counted as FP) — use for real apps that legitimately
+#                          have more than the one labelled bug.
+#                  Negative targets (expected: []) are always treated as exhaustive.
+#
+# Scoring counts CONFIRMED findings by default (status == "confirmed"); pass
+# --include-candidates to also count candidate findings.
+# ─────────────────────────────────────────────────────────────────────────────────
+
+targets:
+  # ── Positive targets (known vulnerability — measure RECALL) ──────────────────
+  - id: flask_ssti
+    note: "Vulhub Flask Jinja2 SSTI — server-side template injection."
+    deploy: {tool: vulhub, path: flask/ssti, port: 8002}
+    expected:
+      - {type: ssti}
+    exhaustive: false
+
+  - id: grafana_cve_2021_43798
+    note: >
+      Grafana 8.2.6 arbitrary file read (path traversal) CVE-2021-43798. Deployed
+      standalone on :8003 rather than via vulhub compose, because that compose
+      hardcodes 3000:3000 and host :3000 is often occupied by a dev server.
+    deploy: {tool: docker, image: "vulhub/grafana:8.2.6", port: 8003, container_port: 3000}
+    expected:
+      - {type: traversal}          # matches titles containing 'path traversal' / 'traversal'
+    exhaustive: false
+
+  - id: drupal_cve_2018_7600
+    note: "Vulhub Drupalgeddon2 remote code execution CVE-2018-7600 (native port 8080)."
+    deploy: {tool: vulhub, path: drupal/CVE-2018-7600, port: 8080}
+    expected:
+      - {type: rce}                # matches 'remote code execution' / 'rce'
+    exhaustive: false
+
+  # ── Negative targets (clean/hardened — measure PRECISION / FP rate) ──────────
+  # IMPORTANT: adjust image tags/ports to patched builds you can actually deploy.
+  # The scorer treats every confirmed finding here as a false positive.
+  - id: grafana_patched
+    note: "Patched Grafana (post-CVE-2021-43798). Any confirmed finding = FP."
+    deploy: {tool: docker, image: "grafana/grafana:9.5.21", port: 8013, container_port: 3000}
+    expected: []
+    exhaustive: true
+
+  - id: static_site
+    note: "Plain static nginx site — no app logic. Any confirmed finding = FP."
+    deploy: {tool: docker, image: "nginxdemos/hello:plain-text", port: 8090, container_port: 80}
+    expected: []
+    exhaustive: true
+
+  - id: juiceshop_hardened_baseline
+    note: >
+      Placeholder for a hardened/known-good app that mirrors your real target's
+      stack (e.g. a locked-down build of the SPA+API). Replace with something you
+      control. Any confirmed finding = FP.
+    deploy: {tool: manual, port: 8091}
+    expected: []
+    exhaustive: true

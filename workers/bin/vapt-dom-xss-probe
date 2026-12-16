@@ -121,10 +121,34 @@ def _web_cookie() -> str:
         return ""
 
 
-def _scripts_for(sess, url, target, trace) -> list[str]:
-    """Return the JS bodies to analyse for a page: inline <script> blocks plus
-    same-origin external scripts (bounded)."""
-    bodies: list[str] = []
+# Third-party vendor/framework bundles whose INTERNALS legitimately use innerHTML and
+# reference location.* — analysing them for app taint produces only false positives (the
+# "React minified innerHTML" FP class). We skip these by FILENAME only, deliberately
+# conservatively: an app's own (possibly minified) bundle like index-<hash>.js is NOT a
+# known vendor file, so it is still analysed — we must not trade away real recall.
+_VENDOR_SRC_RE = re.compile(
+    r"(?:^|/)(?:react(?:-dom)?|vue(?:\.runtime)?|angular|zone|polyfill(?:s)?|"
+    r"runtime(?:-[\w]+)?|vendors?|chunk-vendors|jquery(?:\.min)?|bootstrap|"
+    r"lodash|underscore|moment|three|d3|ember|svelte|rxjs|core-js|regenerator)"
+    r"[.\-][\w.-]*\.js(?:\?|$)", re.I)
+# Strong signature of a React *development/production* framework file specifically
+# (as opposed to app code that merely imports React).
+_REACT_FRAMEWORK_SIG_RE = re.compile(
+    r"__reactInternalInstance|react-dom\.(?:development|production)|"
+    r"Invalid hook call|reactMinifiedError", re.I)
+
+
+def _is_vendor_bundle(body: str, src: str) -> bool:
+    """True for a third-party framework/vendor bundle (FP-only for app taint)."""
+    if src and _VENDOR_SRC_RE.search(src):
+        return True
+    return bool(_REACT_FRAMEWORK_SIG_RE.search(body[:6000]))
+
+
+def _scripts_for(sess, url, target, trace) -> list[tuple[str, str]]:
+    """Return (body, src) for each JS to analyse: inline <script> blocks (src="") plus
+    same-origin external scripts (bounded). The src lets the caller skip vendor bundles."""
+    bodies: list[tuple[str, str]] = []
     try:
         r = sess.get(url, timeout=_TIMEOUT, allow_redirects=True)
     except Exception as e:
@@ -140,7 +164,7 @@ def _scripts_for(sess, url, target, trace) -> list[str]:
         if "src=" in attrs.lower():
             continue  # external, handled below
         if body.strip():
-            bodies.append(body)
+            bodies.append((body, ""))
         if len(bodies) >= _MAX_SCRIPTS_PER_PAGE:
             return bodies
     # Same-origin external scripts
@@ -153,7 +177,7 @@ def _scripts_for(sess, url, target, trace) -> list[str]:
         try:
             jr = sess.get(src, timeout=_TIMEOUT, allow_redirects=True)
             if jr.status_code == 200 and jr.text:
-                bodies.append(jr.text[:_MAX_JS_BYTES])
+                bodies.append((jr.text[:_MAX_JS_BYTES], src))
                 trace.append({"url": src, "status": 200, "note": "ext script"})
         except Exception:
             continue
@@ -206,21 +230,32 @@ def _expr_after(js: str, pos: int, kind: str) -> str:
     return "".join(out)
 
 
-def _analyze(js: str) -> list[tuple[str, str, str]]:
-    """Return (sink_label, source_label, snippet) for each confirmed taint flow."""
-    hits: list[tuple[str, str, str]] = []
+def _analyze(js: str) -> list[tuple[str, str, str, bool]]:
+    """Return (sink_label, source_label, snippet, confirmed) for each taint flow.
+
+    `confirmed` is True only for the STRONG case: a client-controlled source appears
+    DIRECTLY in the sink expression, adjacent to the sink. The weaker case — a source
+    reaches the sink through a tainted variable, inferred from a bounded code window —
+    is returned with confirmed=False (a candidate), because in minified single-line
+    bundles proximity is a heuristic, not proof. This split stops low-confidence
+    variable-flow guesses from being reported as confirmed High findings."""
+    hits: list[tuple[str, str, str, bool]] = []
     tainted, source_names = _tainted_vars(js)
     for rx, sink_label, kind in _SINKS:
         for m in rx.finditer(js):
             expr = _expr_after(js, m.end() if kind == "assign" else m.start(), kind)
             if not expr:
                 continue
-            # Which source taints this sink? Direct source in the expr, or a
-            # tainted variable used in it.
+            # Direct source in the sink expression. Only count a match ADJACENT to the
+            # sink (first 160 chars of the RHS): minified code has no statement breaks,
+            # so `_expr_after` can span unrelated code, and a coincidental `location.*`
+            # token far down that blob is not a real flow into this sink.
             src_hit = None
+            confirmed = False
             for srx, slbl in _SOURCES:
-                if srx.search(expr):
+                if srx.search(expr[:160]):
                     src_hit = slbl
+                    confirmed = True
                     break
             if not src_hit:
                 # A tainted var flows into this sink. Attribute the source ONLY if it
@@ -229,19 +264,31 @@ def _analyze(js: str) -> list[tuple[str, str, str]]:
                 # positives on minified SPA bundles: an unrelated `location.hash` (e.g.
                 # React Router) elsewhere in the file would be attributed to a framework's
                 # internal `innerHTML=`, reporting a "taint flow" that does not exist.
-                window = js[max(0, m.start() - 800): m.start() + len(expr) + 80]
+                window = js[max(0, m.start() - 400): m.start() + min(len(expr), 160) + 40]
                 for t in tainted:
-                    if re.search(r"\b" + re.escape(t) + r"\b", expr):
-                        local_src = next((slbl for srx, slbl in _SOURCES
-                                          if srx.search(window)), None)
-                        if local_src:
-                            src_hit = local_src
+                    if not re.search(r"\b" + re.escape(t) + r"\b", expr[:160]):
+                        continue
+                    # CONFIRMED when the var's assignment FROM A SOURCE is visible in the
+                    # window (the full source→var→sink chain is local, e.g.
+                    # `h=location.hash; …; el.innerHTML=f(h)`). Otherwise the var is only
+                    # globally tainted and merely co-occurs with a source in the window —
+                    # a CANDIDATE (confirmed=False), the minified-bundle coincidence case.
+                    _bind = re.search(r"\b" + re.escape(t) + r"\b\s*=\s*[^;\n]{0,200}", window)
+                    if _bind and any(srx.search(_bind.group(0)) for srx, _ in _SOURCES):
+                        src_hit = next(slbl for srx, slbl in _SOURCES
+                                       if srx.search(_bind.group(0)))
+                        confirmed = True
+                    else:
+                        src_hit = next((slbl for srx, slbl in _SOURCES
+                                        if srx.search(window)), None)
+                        confirmed = False
+                    if src_hit:
                         break
             if src_hit:
                 start = max(0, m.start() - 60)
                 snippet = js[start: m.start() + len(expr) + 20].strip()
                 snippet = re.sub(r"\s+", " ", snippet)[:240]
-                hits.append((sink_label, src_hit, snippet))
+                hits.append((sink_label, src_hit, snippet, confirmed))
     return hits
 
 
@@ -268,18 +315,26 @@ def main() -> int:
     trace: list[dict] = []
     reported: set[tuple[str, str, str]] = set()
     for url in url_list:
-        for js in _scripts_for(sess, url, target, trace):
-            for sink_label, src_label, snippet in _analyze(js):
+        for js, src in _scripts_for(sess, url, target, trace):
+            if _is_vendor_bundle(js, src):
+                trace.append({"url": src or url, "note": "skipped: vendor/framework bundle"})
+                continue
+            for sink_label, src_label, snippet, confirmed in _analyze(js):
                 key = (url, sink_label, src_label)
                 if key in reported:
                     continue
                 reported.add(key)
                 findings.append({
-                    "type": "dom_xss", "severity": "high",
+                    "type": "dom_xss",
+                    # Direct adjacent source→sink = confirmed High. Variable-flow
+                    # candidate (minified-bundle heuristic) = Medium + confirmed=False
+                    # so the downstream confirmed-gate treats it as needing validation.
+                    "severity": "high" if confirmed else "medium",
                     "url": url, "param": src_label,
-                    "evidence": (f"DOM XSS: client-controlled {src_label} flows into "
-                                 f"{sink_label} without sanitisation — {snippet}"),
-                    "confirmed": True,
+                    "evidence": (f"DOM XSS{'' if confirmed else ' (candidate)'}: "
+                                 f"client-controlled {src_label} flows into {sink_label} "
+                                 f"{'without sanitisation' if confirmed else 'via a tainted variable (static heuristic — verify)'} — {snippet}"),
+                    "confirmed": confirmed,
                 })
         if len(findings) >= 25:
             break

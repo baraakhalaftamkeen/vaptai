@@ -362,7 +362,23 @@ def _build_nuclei(args: dict) -> list[str]:
     _c = _web_login_cookie()
     if _c:
         argv += ["-H", f"Cookie: {_c}"]
-    argv += ["-u", url]
+    # Optional multi-port fan-out: scan the same host on several ports in one run
+    # (single ports only, no ranges). Used by the origin pivot to point nuclei's
+    # panel/CVE templates at management ports (Webmin:10000, Usermin:20000, …) that a
+    # single https://host target would never reach. Backward compatible: with no
+    # `ports` it stays the single `url` built above. Uses the chosen scheme for every
+    # port (panels are overwhelmingly TLS); plain-http-only panels are still covered by
+    # service_audit's fingerprinter.
+    ports_spec = str(args.get("ports", "")).strip()
+    if ports_spec:
+        if not re.fullmatch(r"\d{1,5}(?:,\d{1,5})*", ports_spec):
+            raise ValueError(f"invalid nuclei ports spec: {ports_spec!r}")
+        urls = [f"{scheme}://{target}:{p}" for p in ports_spec.split(",")
+                if 0 < int(p) < 65536]
+        for u in (urls or [url]):
+            argv += ["-u", u]
+    else:
+        argv += ["-u", url]
     return argv
 
 
