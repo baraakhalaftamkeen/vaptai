@@ -47,3 +47,4 @@ ferox-*.state
 
 # Generated engagement report artifacts
 *_Assessment_Report.pdf
+benchmarks/run-map*.json
