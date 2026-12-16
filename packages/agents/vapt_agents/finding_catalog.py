@@ -87,6 +87,19 @@ CATALOG: dict[str, dict] = {
         "recommendation": "Suppress or genericise the FTP banner (e.g. ProFTPD `ServerIdent off`).",
         "cwe": ["CWE-200"], "owasp": ["OWASP A05:2021"],
     },
+    "server_error_unhandled": {
+        "severity": "low",
+        "title": "Unhandled server error (5xx) on a valid request",
+        "description": "A well-formed, authenticated request returns a 5xx server error instead "
+                       "of a handled response. This is a robustness defect (e.g. an endpoint that "
+                       "errors for a freshly-provisioned account or an unseeded data path) and the "
+                       "error page can leak internal implementation detail (stack traces, driver or "
+                       "query errors).",
+        "recommendation": "Handle the error path and return a proper status with a generic body; "
+                          "add the missing empty-state/validation handling; ensure 5xx responses "
+                          "never include stack traces or internal identifiers.",
+        "cwe": ["CWE-755"], "owasp": ["OWASP A05:2021"],
+    },
     "exposed_admin_panel": {
         "severity": "high",
         "title": "Administrative panel exposed to the internet",

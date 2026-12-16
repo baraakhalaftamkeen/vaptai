@@ -755,15 +755,26 @@ _CMD_PARAMS = ("cmd", "command", "exec", "query", "run", "ping", "host", "ip",
 _SSTI_PARAMS = ("name", "comment", "message", "content", "body", "description",
                 "title", "subject", "greeting", "template", "input", "q", "query",
                 "search", "username", "email", "feedback", "review")
+# Arithmetic-proof SSTI probes. The product MUST be high-entropy and distinctive —
+# the old "49" (from 7*7) appears incidentally in countless responses (prices, counts,
+# IDs), so "49 in body" was a major false-positive source even with the reflection
+# guard. 9999*9999 = 99980001 and the Jinja/Twig string-repeat 7*'7' = "7777777" do not
+# occur by chance, so a match is real evaluation.
 _SSTI_PROBES = (
-    ("{{7*7}}",      "49"),
-    ("{{7*'7'}}",    "7777777"),
-    ("${7*7}",       "49"),
-    ("<%=7*7%>",     "49"),
-    ("#{7*7}",       "49"),
-    ("[[${7*7}]]",   "49"),            # Thymeleaf
-    ("{{7*7}}}",     "49"),            # extra brace handling
+    ("{{7*'7'}}",       "7777777"),    # Jinja2/Twig/Nunjucks string-repeat (very distinctive)
+    ("{{9999*9999}}",   "99980001"),   # Jinja2/Twig/Nunjucks
+    ("${9999*9999}",    "99980001"),   # FreeMarker / JSP-EL / Mako
+    ("<%= 9999*9999 %>", "99980001"),  # ERB
+    ("#{9999*9999}",    "99980001"),   # Ruby / Thymeleaf-style
+    ("[[${9999*9999}]]", "99980001"),  # Thymeleaf
 )
+# HTTP headers are never a legitimate SSTI sink for this param-based probe; injecting a
+# payload into Authorization/Cookie/etc. produced a known false positive (the value is
+# never rendered through a template), so such param names are skipped.
+_HEADER_LIKE_PARAMS = frozenset({
+    "authorization", "cookie", "host", "referer", "referrer", "origin",
+    "user-agent", "x-forwarded-for", "x-forwarded-host", "accept", "connection",
+})
 
 # Params that typically bind to a SQL query (lookup/filter/sort/user-record).
 _SQLI_PARAMS = ("id", "user_id", "uid", "user", "username", "email", "search",
@@ -967,17 +978,31 @@ def _probe_ssti(sess: _Session, base_url: str, pinned_param: str,
     already contain — eliminates the false-positive of payload-reflection-as-text."""
     out: list[dict] = []
     for p in _param_list(pinned_param, _SSTI_PARAMS):
+        # Never treat an HTTP header as a template sink (false-positive class).
+        if p.lower() in _HEADER_LIKE_PARAMS:
+            continue
+        # Baseline with a benign marker: if an expected arithmetic product is ALREADY
+        # present in the page for a normal value, that number is incidental to the page
+        # and must not be credited as evaluation. (Belt-and-suspenders on top of the
+        # high-entropy products and the reflection guard below.)
+        _baseline = _send(sess, base_url, method, content_type,
+                          {p: "vaptssti0"}, cls="ssti")
+        baseline_body = _baseline.text if (_baseline is not None and _baseline.text) else ""
         for payload, expected in _SSTI_PROBES:
+            if expected in baseline_body:
+                continue  # product already on the page without injection → not proof
             r = _send(sess, base_url, method, content_type, {p: payload}, cls="ssti")
             if r is None or not r.text:
                 continue
             body = r.text
-            # The expected arithmetic result appeared AND the raw payload DID NOT
-            # (if the raw payload is in the body, it's just reflection, not evaluation).
+            # Confirmed evaluation requires ALL of: the distinctive product appeared,
+            # the raw payload did NOT (else it is mere reflection), and the product was
+            # absent from the baseline response for this parameter.
             if expected in body and payload not in body:
                 out.append({"type": "ssti", "severity": "critical",
                             "url": base_url, "param": p, "payload": payload,
-                            "evidence": f"template engine evaluated {payload} -> {expected}",
+                            "evidence": (f"template engine evaluated {payload} -> {expected} "
+                                         f"(absent from baseline, payload not reflected verbatim)"),
                             "method": method, "confirmed": True})
                 return out
     return out
