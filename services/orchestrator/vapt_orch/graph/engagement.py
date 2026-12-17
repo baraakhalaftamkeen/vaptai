@@ -5841,6 +5841,18 @@ def build_engagement_graph(
                     f"webvuln-sqli-time-{sqli_idx}",
                 ))
                 sqli_idx += 1
+                # In-band GET SQLi on the SAME search endpoint: the deterministic
+                # web_param_probe boolean-differential + error-signature check. Juice
+                # Shop's `/rest/products/search?q=` SQLi is error/boolean-based (a lone
+                # quote 500s), which the time-based (T) tier above cannot see. Cheap and
+                # high-signal, so pair it with every search endpoint.
+                plan.append((
+                    "web_param_probe",
+                    {"target": scope.target, "url": _url_t,
+                     "param": _t_param, "method": "get", "classes": "sqli"},
+                    f"webvuln-sqli-search-{sqli_idx}",
+                ))
+                sqli_idx += 1
                 time_budget -= 1
 
         # (D) sqli_detect on form_map params — covers non-auth, non-search
@@ -7288,6 +7300,82 @@ def build_engagement_graph(
                                   "mode": "delete"},
                                  "webvuln-idor-delete-0"))
 
+            # (C2) REST BOLA / excessive-data-exposure — complements idor_probe.
+            # idor_probe needs owned object TOKENS; this walks the REST surface with
+            # ONE low-priv session and flags collection roots a normal user reads
+            # wholesale (/api/Users → every user) + non-owned objects (/rest/basket/1).
+            # This is the OWASP API1/API5 class that dominates Juice Shop and most
+            # real APIs. Only dispatched when an authenticated session exists.
+            if web_credentials.get_web_cookie(scope.run_id):
+                _bola_urls: list[str] = []
+                for ep_base in (_idor_bases or _auth_bases[:3]):
+                    for ep_url in phases.discovered_endpoint_urls(
+                            db, scope, base_url=ep_base, cap=60):
+                        if ep_url not in _bola_urls:
+                            _bola_urls.append(ep_url)
+                if _bola_urls:
+                    # read_write adds a BENIGN value-preserving PUT authz check
+                    # (detects write-BOLA like product-price tamper) only when a
+                    # second account exists to keep the blast radius understood.
+                    _bola_mode = "read_write" if creds_b else "read"
+                    plan.append(("rest_bola_probe",
+                                 {"target": scope.target,
+                                  "urls": ",".join(_bola_urls[:150]),
+                                  "mode": _bola_mode},
+                                 "webvuln-bola-0"))
+
+        # (C3) Sensitive-file / directory-listing / null-byte-traversal probe.
+        # Unauthenticated: enumerates directory listings (/ftp, /encryptionkeys …)
+        # and fetches confidential/backup/secret files, incl. the %2500 extension-
+        # filter bypass. Fed the discovered surface + robots.txt-disclosed dirs.
+        _sf_urls: list[str] = []
+        for _base in _auth_bases[:3]:
+            for _u in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=80):
+                if _u not in _sf_urls:
+                    _sf_urls.append(_u)
+            for _u in phases.webvuln_seed_urls(db, scope, base_url=_base):
+                if _u not in _sf_urls:
+                    _sf_urls.append(_u)
+        if _sf_urls:
+            plan.append(("sensitive_file_probe",
+                         {"target": scope.target, "urls": ",".join(_sf_urls[:200])},
+                         "webvuln-sensfile-0"))
+
+        # (C4) Mass-assignment / privilege-escalation on create/register endpoints
+        # (attacker sets role/isAdmin the UI never exposes). The probe keeps only
+        # create-shaped endpoints from the discovered surface and creates throwaway
+        # accounts. Also seed the self-register-harvested register routes explicitly.
+        _ma_urls: list[str] = list(_sf_urls)
+        try:
+            from vapt_agents import web_login as _wl_ma
+            for _ab in _auth_bases[:3]:
+                _reg, _ = _wl_ma.get_harvested_auth_urls(_ab)
+                for _ru in _reg:
+                    if _ru not in _ma_urls:
+                        _ma_urls.append(_ru)
+        except Exception:
+            pass
+        if _ma_urls:
+            plan.append(("mass_assign_probe",
+                         {"target": scope.target, "urls": ",".join(_ma_urls[:60])},
+                         "webvuln-massassign-0"))
+
+        # (C5) Headless DOM/reflected XSS verifier — loads the SPA route + query params
+        # in real Chrome and confirms on actual sink execution. Catches the Angular
+        # hash-route DOM-XSS that dalfox/static tools miss. Unauthenticated; fed the
+        # discovered surface (the probe swaps payloads into params + derives #/search).
+        _xss_urls: list[str] = []
+        for _base in _auth_bases[:3]:
+            if _base not in _xss_urls:
+                _xss_urls.append(_base)          # base → SPA #/search route
+            for _u in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=40):
+                if _u not in _xss_urls:
+                    _xss_urls.append(_u)
+        if _xss_urls:
+            plan.append(("domxss_verify_probe",
+                         {"target": scope.target, "urls": ",".join(_xss_urls[:60])},
+                         "webvuln-domxss-0"))
+
         # (D) NoSQL injection probe — tests login endpoints for MongoDB $gt/$ne
         # operator injection. Highest-impact on MEAN-stack apps (NodeGoat, etc).
         _nosqli_dispatched = False
@@ -7314,6 +7402,43 @@ def build_engagement_graph(
                     break
             plan.append(("nosqli_probe", _nosqli_args, "webvuln-nosqli-0"))
             _nosqli_dispatched = True
+
+        # (D2) NoSQL operator injection on the REST surface (path ids + JSON write
+        # bodies) — complements the login-form nosqli_probe above. read_write adds the
+        # body selector mass-effect test (e.g. PATCH reviews {"id":{"$ne":-1}}) when an
+        # authenticated session exists. Confirms via result/affected-count delta.
+        if web_credentials.get_web_cookie(scope.run_id):
+            _nq_urls: list[str] = []
+            for _base in _auth_bases[:3]:
+                for _u in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=60):
+                    if _u not in _nq_urls:
+                        _nq_urls.append(_u)
+            if _nq_urls:
+                plan.append(("nosql_body_probe",
+                             {"target": scope.target, "urls": ",".join(_nq_urls[:120]),
+                              "mode": "read_write"},
+                             "webvuln-nosqlbody-0"))
+
+        # (D3) SSRF / LFI on server-side URL-fetch fields (image-url, webhook, import).
+        # Authenticated; fed the discovered surface (probe picks URL-accepting endpoints).
+        # Passes the run's OAST callback URL when available for blind-SSRF confirmation.
+        if web_credentials.get_web_cookie(scope.run_id):
+            _uf_urls: list[str] = []
+            for _base in _auth_bases[:3]:
+                for _u in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=60):
+                    if _u not in _uf_urls:
+                        _uf_urls.append(_u)
+            if _uf_urls:
+                _uf_args = {"target": scope.target, "urls": ",".join(_uf_urls[:120])}
+                try:
+                    from vapt_persistence import oast as _oast_uf
+                    _h = _oast_uf.obtain_oast_handle(scope.run_id)
+                    _dom = (_h or {}).get("domain") if isinstance(_h, dict) else None
+                    if _dom:
+                        _uf_args["oast_url"] = f"http://{_dom}/ssrf"
+                except Exception:
+                    pass
+                plan.append(("url_fetch_probe", _uf_args, "webvuln-urlfetch-0"))
 
         # (E) Session fixation probe — checks cookie regeneration after login.
         _session_dispatched = False
@@ -7383,6 +7508,30 @@ def build_engagement_graph(
                     _al_args2["login_url"] = _inferred_login
                 plan.append(("auth_lifecycle_probe", _al_args2,
                              "webvuln-auth-lifecycle-0"))
+
+        # (E2b) Account-takeover probe — change-password WITHOUT the current password,
+        # proven by re-login on a throwaway account. Complements auth_lifecycle_probe
+        # (which only flags presence/absence of the endpoint). Fed the discovered
+        # surface + harvested register/login routes so it can establish its own account.
+        _at_urls: list[str] = []
+        for _base in _auth_bases[:3]:
+            for _u in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=60):
+                if _u not in _at_urls:
+                    _at_urls.append(_u)
+        try:
+            from vapt_agents import web_login as _wl_at
+            for _base in _auth_bases[:3]:
+                _reg, _login = _wl_at.get_harvested_auth_urls(_base)
+                for _u in (_reg + _login):
+                    if _u not in _at_urls:
+                        _at_urls.append(_u)
+        except Exception:
+            pass
+        if any(re.search(r"(change[-_]?password|password[-_]?change|update[-_]?password)",
+                         _u, re.IGNORECASE) for _u in _at_urls):
+            plan.append(("auth_takeover_probe",
+                         {"target": scope.target, "urls": ",".join(_at_urls[:120])},
+                         "webvuln-takeover-0"))
 
         # (E3) Webhook security probe — discovers and tests webhook endpoints.
         for _base in _auth_bases[:1]:
@@ -8007,6 +8156,38 @@ def build_engagement_graph(
                              f"webvuln-domxss-verify-{dom_xss_verify_idx}"))
                 dalfox_seen.add(dom_url)
                 dom_xss_verify_idx += 1
+
+        # ---- Hoist the high-value discovery-driven probes to the FRONT of the
+        # plan so they dispatch within the webvuln wall-clock budget.
+        # On the Juice Shop 2026-12-17 run (9a8ee149) these 7 tools sat near the
+        # END of the plan; the 3600s budget was exhausted in the ssti/sqli/dalfox
+        # fuzzing tiers (around plan item ~35) before idx ever reached them, so
+        # NONE of the BOLA / sensitive-file / mass-assignment / DOM-XSS /
+        # NoSQL-body / URL-fetch / account-takeover probes ran. These are each a
+        # single bounded subprocess and read discovery already committed by the
+        # scan/recon phases + the authenticated form_map, so running them first
+        # (ahead of the slow time-based fuzzers) loses nothing. Same rationale as
+        # the IDOR hoist above. This REORDERS the finished list — every append
+        # ran in its original scope, so no local-variable dependency is disturbed.
+        # Relative order among the hoisted items (and among the rest) is preserved.
+        _HOIST_PREFIXES = (
+            "webvuln-bola-",
+            "webvuln-sensfile-",
+            "webvuln-massassign-",
+            "webvuln-domxss-0",      # headless DOM-XSS verifier (exact; NOT
+                                     # webvuln-domxss-<base> or -verify-<n>)
+            "webvuln-nosqlbody-",
+            "webvuln-urlfetch-",
+            "webvuln-takeover-",
+        )
+
+        def _is_hoist(_tid: str) -> bool:
+            return any(_tid.startswith(_p) for _p in _HOIST_PREFIXES)
+
+        _hoisted = [_it for _it in plan if _is_hoist(_it[2])]
+        if _hoisted:
+            _rest = [_it for _it in plan if not _is_hoist(_it[2])]
+            plan = _hoisted + _rest
 
         return plan
 

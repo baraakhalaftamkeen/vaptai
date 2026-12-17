@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Authenticated REST BOLA / excessive-data-exposure probe.
+
+Fills the gap the object-token `idor_probe` can't: modern REST APIs expose
+*collection* roots (``GET /api/Users``, ``/api/Cards`` …) and sequential object
+roots (``/rest/basket/{id}``) that a LOW-privilege, freshly-registered user can
+read in full. That is Broken Object-Level / Function-Level Authorization
+(OWASP API1/API5) — the single biggest class on OWASP Juice Shop (payment cards,
+addresses, every user record, baskets, order history …) and the real world.
+
+Strategy (discovery-driven, no hardcoded endpoints):
+  1. Load ONE low-privilege authenticated session from Redis (prefer B/C normal
+     users, else A). Build an unauthenticated baseline session too.
+  2. From the discovered URLs (--urls, produced by crawl/JS-mining), derive:
+       - COLLECTION roots:  /api/<Resource>, /rest/<word>  (no trailing id)
+       - OBJECT refs:       …/<id>  (numeric or token), plus synthesized /1../3
+         for each collection root so we test objects the fresh user cannot own.
+  3. For each candidate: GET as the low-priv user and GET unauthenticated.
+       - If auth is NOT required (unauth also 200 with data) → public, skip.
+       - COLLECTION: authed 200 returns a JSON array of >=2 objects (or a dict
+         wrapping such a list) while unauth is denied → the user reads the whole
+         collection → BOLA / excessive data exposure.
+       - OBJECT: authed 200 returns a populated JSON object for an id the fresh
+         user cannot own, while unauth is denied → cross-tenant object read.
+  4. (--mode read_write) Additionally probe a BENIGN state-changing verb: re-PUT
+     an object with its own current field values (a no-op) as the low-priv user;
+     a 2xx means write-authorization is broken too (price-tamper class). Never
+     deletes, never changes values.
+
+Emits ONE JSON record (the shared probe shape, normalized generically):
+    {"findings":[{"type","severity","url","param","evidence","confirmed"}...],
+     "trace":[{"url","status","note"}...]}
+
+Safety: GET by default; read_write sends only value-preserving PUTs; bounded
+request budget; in-scope host only; argv-only; never raises (fail-safe empty).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from urllib.parse import urlparse
+
+try:
+    import requests
+except Exception as e:  # pragma: no cover
+    print(json.dumps({"error": f"requests not available: {e}", "findings": []}))
+    sys.exit(0)
+
+_UA = "vapt-rest-bola-probe/1.0 (authorized assessment)"
+_TIMEOUT = 10
+_DENY_STATUS = {401, 403}
+# Path segments that are public per-resource views (everyone may see them) — never BOLA.
+_PUBLIC_HINTS = re.compile(r"/(?:products?|categories|search|languages|captcha|"
+                           r"application-version|chatbot)(?:/|$)", re.IGNORECASE)
+# A /path segment that looks like an object id (numeric, uuid, or hex token).
+_ID_SEG = re.compile(r"^(?:\d{1,12}|[0-9a-fA-F]{8,}|[0-9a-fA-F-]{16,})$")
+_RESOURCE_SEG = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,40}s?$")
+
+
+def _redis_cookies(run_id: str) -> dict:
+    if not run_id:
+        return {}
+    try:
+        import redis
+        r = redis.Redis.from_url(
+            os.environ.get("VAPT_REDIS_URL", "redis://localhost:6379/0"),
+            socket_timeout=3)
+        out = {}
+        for slot in ("A", "B", "C"):
+            v = r.get(f"vapt:webcookie:{run_id}:{slot}")
+            if v:
+                out[slot] = v.decode() if isinstance(v, bytes) else str(v)
+        return out
+    except Exception:
+        return {}
+
+
+def _session(cookie: str):
+    s = requests.Session()
+    s.headers.update({"User-Agent": _UA, "Accept": "*/*"})
+    if cookie:
+        if cookie.startswith("Authorization=Bearer "):
+            s.headers["Authorization"] = cookie.split("=", 1)[1]
+        else:
+            s.headers["Cookie"] = cookie
+    return s
+
+
+def _req(sess, method, url, budget, **kw):
+    """Bounded request with retry + backoff on transient failure. The target may be
+    single-threaded and flap (crash/restart) under load, so a failed baseline must be
+    retried patiently rather than mistaken for a denial."""
+    if budget[0] <= 0:
+        return None
+    budget[0] -= 1
+    for attempt in range(4):
+        try:
+            r = sess.request(method, url, timeout=_TIMEOUT,
+                             allow_redirects=False, **kw)
+            time.sleep(0.12)   # be gentle on a single-threaded target
+            return r
+        except Exception:
+            time.sleep(0.5 * (attempt + 1))
+    return None
+
+
+def _json_body(resp):
+    if resp is None:
+        return None
+    ct = resp.headers.get("content-type", "")
+    if "json" not in ct.lower():
+        return None
+    try:
+        return resp.json()
+    except Exception:
+        return None
+
+
+def _records(body):
+    """Return the list of record-objects a JSON body carries, else []. Accepts a
+    top-level list, or a dict wrapping a list under a common key (data/rows/…)."""
+    if isinstance(body, list):
+        return [x for x in body if isinstance(x, dict)]
+    if isinstance(body, dict):
+        for k in ("data", "rows", "items", "results", "users", "records"):
+            v = body.get(k)
+            if isinstance(v, list):
+                return [x for x in v if isinstance(x, dict)]
+    return []
+
+
+def _in_scope(url, target_host):
+    try:
+        h = urlparse(url).hostname or ""
+    except Exception:
+        return False
+    return (not target_host) or h.lower() == target_host.lower()
+
+
+def _derive(urls, target_host):
+    """From discovered URLs derive (collections, objects). Collections are
+    resource roots with no object id; objects end in an id segment. For every
+    collection root we also synthesize /1../3 objects to test non-owned ids."""
+    collections, objects = [], []
+    seen_c, seen_o = set(), set()
+    for u in urls:
+        u = u.split("?")[0].split("#")[0].rstrip("/")
+        if not u.lower().startswith(("http://", "https://")) or not _in_scope(u, target_host):
+            continue
+        p = urlparse(u)
+        segs = [s for s in p.path.split("/") if s]
+        if not segs or _PUBLIC_HINTS.search(p.path):
+            continue
+        base = f"{p.scheme}://{p.netloc}"
+        last = segs[-1]
+        if _ID_SEG.match(last) and len(segs) >= 2:        # …/<resource>/<id>
+            if u not in seen_o:
+                seen_o.add(u); objects.append(u)
+            root = base + "/" + "/".join(segs[:-1])
+            if root not in seen_c:
+                seen_c.add(root); collections.append(root)
+        elif _RESOURCE_SEG.match(last):                    # …/<resource>
+            if u not in seen_c:
+                seen_c.add(u); collections.append(u)
+            for i in (1, 2, 3):                            # non-owned object ids
+                o = f"{u}/{i}"
+                if o not in seen_o:
+                    seen_o.add(o); objects.append(o)
+    return collections, objects
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--target", required=True)
+    ap.add_argument("--urls", default="")
+    ap.add_argument("--mode", choices=("read", "read_write"), default="read")
+    ap.add_argument("--insecure", action="store_true")
+    args = ap.parse_args()
+
+    run_id = os.environ.get("VAPT_RUN_ID", "").strip()
+    cookies = _redis_cookies(run_id)
+    # Prefer a NORMAL user (B/C) to prove privilege boundaries; fall back to A.
+    cookie = cookies.get("B") or cookies.get("C") or cookies.get("A") or ""
+    if not cookie:
+        print(json.dumps({"findings": [], "trace": [],
+                          "note": "no authenticated session; BOLA probe skipped"}))
+        return 0
+
+    target_host = urlparse(args.target if "://" in args.target
+                           else "//" + args.target).hostname or args.target
+    urls = [u.strip() for u in args.urls.split(",") if u.strip()]
+    collections, objects = _derive(urls, target_host)
+
+    authed = _session(cookie)
+    anon = _session("")
+    if args.insecure:
+        authed.verify = anon.verify = False
+    budget = [160]
+    findings, trace, seen = [], [], set()
+
+    def denied(resp):
+        # A DEFINITIVE denial (auth required). None / 5xx is "unknown", not denied.
+        return resp is not None and resp.status_code in _DENY_STATUS
+
+    def unknown(resp):
+        return resp is None or resp.status_code >= 500
+
+    def multi_owner(recs):
+        """Records clearly belong to >=2 distinct identities → multi-tenant data,
+        unauth-independent proof of excessive exposure (survives a flaky baseline)."""
+        for idf in ("email", "id", "userid", "username"):
+            vals = {str(r.get(k)) for r in recs for k in r
+                    if k.lower() == idf and r.get(k) is not None}
+            if len(vals) >= 2:
+                return idf, len(vals)
+        return None, 0
+
+    # ---- COLLECTION BOLA: a low-priv user reads the whole collection ----
+    for url in collections[:40]:
+        key = ("c", url)
+        if key in seen:
+            continue
+        seen.add(key)
+        a = _req(authed, "GET", url, budget)
+        if a is None:
+            continue
+        trace.append({"url": url, "status": a.status_code, "note": "collection/auth"})
+        if a.status_code != 200:
+            continue
+        recs = _records(_json_body(a))
+        if len(recs) < 2:
+            continue
+        un = _req(anon, "GET", url, budget)
+        if un is not None and un.status_code == 200 and len(_records(_json_body(un))) >= 2:
+            continue                     # same data served unauth → public, not BOLA
+        idf, ndist = multi_owner(recs)
+        # Flag when: auth is required (real deny) OR the data spans multiple owners.
+        if not (denied(un) or ndist >= 2):
+            continue
+        keys = set()
+        for r in recs[:5]:
+            keys |= {k.lower() for k in r.keys()}
+        sensitive = keys & {"email", "password", "role", "token", "number",
+                            "cardnum", "iban", "address", "street", "totalprice"}
+        base = (f"unauth={un.status_code}" if un is not None else "unauth=ERR")
+        findings.append({
+            "type": "bola_collection", "severity": "high", "url": url,
+            "param": "", "confirmed": True,
+            "evidence": (f"low-priv user read {len(recs)} records from collection "
+                         f"({base}"
+                         + (f", {ndist} distinct {idf}s" if ndist >= 2 else "")
+                         + f"); fields={sorted(keys)[:8]}"
+                         + (f"; SENSITIVE={sorted(sensitive)}" if sensitive else "")),
+        })
+
+    # ---- OBJECT BOLA: a low-priv user reads an object it cannot own ----
+    for url in objects[:60]:
+        key = ("o", url)
+        if key in seen:
+            continue
+        seen.add(key)
+        a = _req(authed, "GET", url, budget)
+        if a is None or a.status_code != 200:
+            continue
+        body = _json_body(a)
+        payload = body if isinstance(body, dict) else None
+        recs = _records(body)
+        if recs:
+            payload = recs[0]
+        elif isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+            payload = payload["data"]       # unwrap Juice-Shop {status,data:{…}}
+        if not isinstance(payload, dict) or len(payload) < 2:
+            continue
+        un = _req(anon, "GET", url, budget)
+        if not denied(un):                  # need a real 401/403; skip if public/unknown
+            continue
+        trace.append({"url": url, "status": a.status_code, "note": "object/auth"})
+        findings.append({
+            "type": "bola_object", "severity": "high", "url": url,
+            "param": "", "confirmed": True,
+            "evidence": (f"low-priv user read non-owned object "
+                         f"(unauth={un.status_code if un else 'ERR'}); "
+                         f"fields={sorted({k.lower() for k in payload})[:8]}"),
+        })
+        # ---- optional BENIGN write-authz check (value-preserving PUT) ----
+        if args.mode == "read_write" and budget[0] > 0:
+            noop = {k: v for k, v in payload.items()
+                    if k.lower() not in ("id", "createdat", "updatedat", "deletedat")
+                    and isinstance(v, (str, int, float, bool))}
+            if noop:
+                w = _req(authed, "PUT", url, budget, json=noop)
+                if w is not None and 200 <= w.status_code < 300:
+                    findings.append({
+                        "type": "bola_write", "severity": "critical", "url": url,
+                        "param": "", "confirmed": True,
+                        "evidence": (f"low-priv user PUT (value-preserving) accepted "
+                                     f"-> {w.status_code}: write-authorization broken"),
+                    })
+
+    print(json.dumps({"findings": findings, "trace": trace[:30],
+                      "budget_used": 160 - budget[0],
+                      "collections": len(collections), "objects": len(objects)}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

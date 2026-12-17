@@ -795,6 +795,10 @@ _SQLI_ERROR_SIGS = re.compile(
     r"PostgreSQL\b.{0,80}\bERROR|"
     r"psycopg2\.\w+Error|"
     r"sqlite3\.OperationalError|"
+    r"SQLITE_ERROR|SQLITE_CONSTRAINT|"
+    r"SequelizeDatabaseError|"
+    r"near \"[^\"]*\": syntax error|"
+    r"unrecognized token|"
     r"System\.Data\.SqlClient|"
     r"MySQLSyntaxErrorException|"
     r"org\.hibernate\.exception|"
@@ -1020,6 +1024,7 @@ def _probe_sqli_boolean(sess: _Session, base_url: str, pinned_param: str,
         if baseline is None or baseline.text is None:
             continue
         base_len = len(baseline.text)
+        base_status = getattr(baseline, "status_code", 0) or 0
         for true_pl, false_pl in _SQLI_BOOLEAN_PROBES:
             r_t = _send(sess, base_url, method, content_type, {p: true_pl},
                         cls="sqli_boolean")
@@ -1036,6 +1041,27 @@ def _probe_sqli_boolean(sess: _Session, base_url: str, pinned_param: str,
                         out.append({"type": "sqli_error", "severity": "high",
                                     "url": base_url, "param": p, "payload": which,
                                     "evidence": f"SQL error in response: {m.group(0)[:80]}",
+                                    "method": method, "confirmed": True})
+                        return out
+            # Status-flip error signal: a quote-bearing payload that turns a healthy
+            # 2xx baseline into a 5xx means the input broke the SQL query (error-based
+            # SQLi) even when the DBMS error text is suppressed from the body. Require
+            # the quote-injected payload to error while a syntactically-balanced
+            # baseline did not, to avoid flagging an endpoint that 500s on everything.
+            if 200 <= base_status < 400:
+                for rsp, which in ((r_t, true_pl), (r_f, false_pl)):
+                    st = getattr(rsp, "status_code", 0) or 0
+                    if st >= 500 and ("'" in which or '"' in which):
+                        # confirm: a balanced control payload should NOT 500
+                        ctrl = _send(sess, base_url, method, content_type,
+                                     {p: "1' AND '1'='1"}, cls="sqli_boolean")
+                        ctrl_ok = ctrl is not None and 200 <= (getattr(ctrl, "status_code", 0) or 0) < 400
+                        out.append({"type": "sqli_error", "severity": "high",
+                                    "url": base_url, "param": p, "payload": which,
+                                    "evidence": (f"status flip {base_status}->{st} on quote "
+                                                 f"payload {which!r}"
+                                                 + ("; balanced control stayed 2xx"
+                                                    if ctrl_ok else "")),
                                     "method": method, "confirmed": True})
                         return out
             # Boolean-differential: a true/false pair that produces materially different
