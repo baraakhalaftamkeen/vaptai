@@ -162,6 +162,22 @@ if RUN seclists; then
   [ -d /usr/share/seclists ] && ok "SecLists (present)" || { sudo git clone --depth 1 https://github.com/danielmiessler/SecLists.git /usr/share/seclists >/dev/null 2>&1 && ok "SecLists" || no "SecLists" "clone failed"; }
 fi
 
+# --- GhostHound (BloodHound attack-surface analyzer; GPLv3, run as a subprocess) ------
+# vapt-ghosthound-analyzer invokes this checkout's main.py directly (the upstream
+# console entrypoint `ghosthound = "main:main"` is broken). No pip deps: the JSON path
+# is pure stdlib. Cloned into third_party/ (gitignored); override with VAPT_GHOSTHOUND_HOME.
+if RUN ghosthound; then
+  hdr "GhostHound"
+  GH_DIR="$(cd "$(dirname "$0")/.." && pwd)/third_party/ghosthound"
+  if [ -f "$GH_DIR/main.py" ]; then
+    ok "GhostHound (present)"
+  else
+    mkdir -p "$(dirname "$GH_DIR")"
+    git clone --depth 1 https://github.com/oko-ops/ghosthound.git "$GH_DIR" >/dev/null 2>&1 \
+      && ok "GhostHound -> third_party/ghosthound" || no "GhostHound" "clone failed"
+  fi
+fi
+
 hdr "Done"
 echo "Re-check:  python3 scripts/check_tools.py"
 echo "If tools aren't found, restart your shell so ~/go/bin and ~/.local/bin are on PATH."

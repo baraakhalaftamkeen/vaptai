@@ -554,6 +554,54 @@ _LOGIN_URL_HINTS = (
 )
 
 
+def discovered_web_bases(db: Session, scope: RunScope, *, cap: int = 4) -> list[str]:
+    """Distinct ``scheme://host[:port]`` web bases that THIS run's discovery actually
+    saw, read from finding ``detail.sample`` URLs and restricted to the engagement
+    target host. Bases named by the ``self_register`` observation (the routes a login
+    actually used) rank first; the rest follow in discovery order.
+
+    This exists because the authenticated tiers used to derive their base list ONLY
+    from `web_ports_from_findings` (nmap_service_scan, which also drops 80/443). When a
+    run's port scan produces no service finding for a non-standard web port, that list
+    is empty and the tier falls back to the wrong ``https://<host>`` (:443) — so it
+    never reaches the real app. Run 1ca6e0e8: Juice Shop on :3001 had zero port
+    findings, the auth-SQLi tier ran against https://localhost:443, and the login SQLi
+    was never probed even though :3001 was all over discovery. Deriving the base from
+    discovery (which recorded :3001) makes the tier robust to a thin port scan."""
+    from urllib.parse import urlparse
+    target_host = (scope.target or "").split("/")[0].split(":")[0].lower()
+    proven: list[str] = []
+    other: list[str] = []
+    seen: set[str] = set()
+
+    def _consider(u: str, is_proven: bool) -> None:
+        u = str(u).strip()
+        if not u.lower().startswith(("http://", "https://")):
+            return
+        pu = urlparse(u)
+        if not pu.hostname:
+            return
+        if target_host and pu.hostname.lower() != target_host:
+            return
+        base = f"{pu.scheme}://{pu.netloc}"
+        if base in seen:
+            return
+        seen.add(base)
+        (proven if is_proven else other).append(base)
+
+    for fid in db.execute(select(Finding.id).where(Finding.run_id == scope.run_id)).scalars().all():
+        for o in db.execute(
+            select(FindingObservation).where(FindingObservation.finding_id == fid)
+        ).scalars().all():
+            sample = (o.detail or {}).get("sample")
+            if not isinstance(sample, list):
+                continue
+            _is_proven = (o.source_tool == "self_register")
+            for u in sample:
+                _consider(u, _is_proven)
+    return (proven + other)[:cap]
+
+
 def detect_login_url(db: Session, scope: RunScope, *, base_url: str) -> str | None:
     """Best-guess login-form URL for one base (scheme://host[:port]), taken from what the
     recon/probe discovery ALREADY found — so an authenticated scan can log itself in without
@@ -575,7 +623,16 @@ def detect_login_url(db: Session, scope: RunScope, *, base_url: str) -> str | No
     except ValueError:
         base_port = 443 if _parsed_base.scheme == "https" else 80
     cands: list[str] = []
+    # URLs from the `self_register` observation are the auth routes a successful
+    # self-registration/login ACTUALLY used (harvested from the app's JS bundle) — a
+    # proof, not a crawl guess. They outrank every hint-matched candidate so a real
+    # route like /rest/user/login wins over a 404 guess like /api/auth/login that only
+    # happens to rank first in _LOGIN_URL_HINTS (run d120152e: the guess was dispatched,
+    # the real route never was). Within the proven set we still prefer a login-hint
+    # match, then the shortest path.
+    proven: list[str] = []
     seen: set[str] = set()
+    seen_proven: set[str] = set()
     for fid in db.execute(select(Finding.id).where(Finding.run_id == scope.run_id)).scalars().all():
         for o in db.execute(
             select(FindingObservation).where(FindingObservation.finding_id == fid)
@@ -583,6 +640,7 @@ def detect_login_url(db: Session, scope: RunScope, *, base_url: str) -> str | No
             sample = (o.detail or {}).get("sample")
             if not isinstance(sample, list):
                 continue
+            _is_proven = (o.source_tool == "self_register")
             for u in sample:
                 u = str(u).strip()
                 if not u:
@@ -594,15 +652,34 @@ def detect_login_url(db: Session, scope: RunScope, *, base_url: str) -> str | No
                     cand_port = pu.port or (443 if pu.scheme == "https" else 80)
                 except ValueError:
                     continue
-                if pu.hostname != base_host or cand_port != base_port or url in seen:
+                if pu.hostname != base_host or cand_port != base_port:
+                    continue
+                # `proven` is deduped independently of `cands`: a route the crawl ALSO
+                # found (so it's already in `seen`) must still enter `proven` when a
+                # self_register observation names it — otherwise the proven set loses
+                # exactly the real routes discovery raced it to (e.g. /rest/user/login,
+                # which arjun targets first), and a weaker proven URL like /login wins.
+                if _is_proven and url not in seen_proven:
+                    seen_proven.add(url)
+                    proven.append(url)
+                if url in seen:
                     continue
                 seen.add(url)
                 cands.append(url)
-    for hint in _LOGIN_URL_HINTS:
-        matches = [c for c in cands if urlparse(c).path.rstrip("/").lower().endswith(hint)]
-        if matches:
-            return sorted(matches, key=lambda c: len(urlparse(c).path))[0]
-    return None
+
+    def _pick(pool: list[str]) -> str | None:
+        for hint in _LOGIN_URL_HINTS:
+            matches = [c for c in pool
+                       if urlparse(c).path.rstrip("/").lower().endswith(hint)]
+            if matches:
+                return sorted(matches, key=lambda c: len(urlparse(c).path))[0]
+        return None
+
+    # Proven routes first: a login-hint match among them, else the shortest proven URL.
+    if proven:
+        return _pick(proven) or sorted(
+            proven, key=lambda c: len(urlparse(c).path))[0]
+    return _pick(cands)
 
 
 # Ports that actually front a TLS service — a tls_check (testssl.sh) only makes sense

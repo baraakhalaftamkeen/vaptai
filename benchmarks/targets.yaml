@@ -63,6 +63,21 @@ targets:
       - {type: rce}                # matches 'remote code execution' / 'rce'
     exhaustive: false
 
+  - id: juice_shop
+    note: >
+      OWASP Juice Shop — the canonical deliberately-vulnerable web app (self-hosted
+      container, NOT the public demo). Broad, well-known vuln set; a head-to-head
+      reference against DarkMoon's published "57 vulns on Juice Shop" benchmark.
+      Labels below are the subset a black-box run should realistically surface;
+      non-exhaustive, so extra real findings are "unexpected", not FP.
+    deploy: {tool: docker, image: "bkimminich/juice-shop", port: 3001, container_port: 3000}
+    expected:
+      - {type: sqli}                 # login/search SQL injection
+      - {type: xss}                  # reflected/DOM XSS (search, etc.)
+      - {type: security_headers}     # missing CSP/HSTS/etc.
+      - {type: outdated}             # vulnerable/outdated components (nuclei)
+    exhaustive: false
+
   # ── Negative targets (clean/hardened — measure PRECISION / FP rate) ──────────
   # IMPORTANT: adjust image tags/ports to patched builds you can actually deploy.
   # The scorer treats every confirmed finding here as a false positive.

@@ -1087,6 +1087,64 @@ def _record_test_account(db, run_id: str, login_url: str, username: str, passwor
             pass
 
 
+def _persist_auth_endpoints(db, run_id: str, base_url: str,
+                            login_url: str = "") -> int:
+    """Write the REAL auth routes self-registration proved into discovery.
+
+    `web_login` harvests an SPA/REST app's actual auth routes from its JS bundle
+    (e.g. OWASP Juice Shop's ``/api/Users`` + ``/rest/user/login``) and logs in
+    through them — but that knowledge lived only in web_login's in-process cache and
+    never reached the DB. Downstream auth-aware tiers read discovery from Finding
+    observation `detail.sample` lists (``phases.detect_login_url`` /
+    ``discovered_endpoint_urls``), so without this they fall back to the static seed
+    guesses (``/api/auth/login`` …), which 404 on apps like Juice Shop and consume the
+    SQLi-on-login budget before the real route is ever reached (run d120152e:
+    ``/rest/user/login`` was never probed).
+
+    Records ONE info observation (source_tool ``self_register``) whose `sample` holds
+    the harvested login+register URLs plus the login_url the attempt returned. Since
+    `detect_login_url` matches these against `_LOGIN_URL_HINTS` (which includes
+    ``/user/login``), ``/rest/user/login`` is then returned FIRST and dispatched ahead
+    of the guesses. Best-effort; never breaks the run. Returns the URL count recorded."""
+    try:
+        from vapt_agents import web_login as _wl
+        reg_urls, login_urls = _wl.get_harvested_auth_urls(base_url)
+        # login URLs first (strongest SQLi-on-login signal), then register, then the
+        # returned login_url. Deduped, order-preserving.
+        urls = list(dict.fromkeys(
+            [u for u in ([login_url] if login_url else []) + login_urls + reg_urls
+             if isinstance(u, str) and u.lower().startswith(("http://", "https://"))]
+        ))
+        if not urls:
+            return 0
+        from vapt_persistence.models import (
+            Finding as _F, FindingObservation as _FO)
+        _f = _F(
+            run_id=run_id,
+            title=f"auth endpoints discovered (self-register): {len(urls)} route(s)",
+            status="candidate",
+            severity="info",
+            description=(
+                "Authentication routes harvested from the target's JS bundle and "
+                "confirmed by a successful self-registration/login. Persisted so "
+                "authenticated-scan tiers target the real login/register endpoints."),
+        )
+        db.add(_f)
+        db.flush()
+        db.add(_FO(
+            finding_id=_f.id,
+            source_tool="self_register",
+            detail={"sample": urls[:30], "base_url": base_url}))
+        db.flush()
+        return len(urls)
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return 0
+
+
 def build_engagement_graph(
     *,
     db: Session,
@@ -1320,6 +1378,17 @@ def build_engagement_graph(
                                            f"via {_login_url} (user: {_reg_user})")
                                 _record_test_account(db, scope.run_id, _login_url,
                                                      _reg_user, _reg_pw, role="user")
+                                # Persist the REAL auth routes the harvest proved (e.g.
+                                # /rest/user/login) so the SQLi-on-login / IDOR tiers
+                                # target them instead of 404 guesses. See run d120152e.
+                                _n_auth = _persist_auth_endpoints(
+                                    db, scope.run_id, _bb_base, _login_url)
+                                if _n_auth:
+                                    ledger.record_event(
+                                        db, scope.run_id, "intake.auth_endpoints",
+                                        {"count": _n_auth, "base": _bb_base,
+                                         "note": "harvested auth routes persisted to "
+                                                 "discovery for authenticated tiers"})
                                 try:          # persist auth + test account immediately
                                     db.commit()
                                 except Exception:
@@ -5597,17 +5666,29 @@ def build_engagement_graph(
             re.IGNORECASE,
         )
         _auth_bases: list[str] = []
+        # Discovery-derived bases FIRST (the self_register-proven base, then crawled
+        # ones): a thin port scan can leave web_ports_from_findings empty, which used to
+        # collapse the list to the wrong https://<host>:443 and skip the real app
+        # entirely (run 1ca6e0e8: Juice Shop :3001 had no port finding). Discovery
+        # recorded :3001, so this keeps the auth tier pointed at the real web port.
+        for _db_base in phases.discovered_web_bases(db, scope):
+            if _db_base not in _auth_bases:
+                _auth_bases.append(_db_base)
         if "80" in open_ports:
-            if _waf_on and "443" in open_ports:
-                _auth_bases.append(f"https://{scope.target}")
-            else:
-                _auth_bases.append(f"http://{scope.target}")
+            _b80 = (f"https://{scope.target}"
+                    if (_waf_on and "443" in open_ports)
+                    else f"http://{scope.target}")
+            if _b80 not in _auth_bases:
+                _auth_bases.append(_b80)
         for _p, _s in phases.web_ports_from_findings(db, scope.run_id):
             _sch = "https" if (_p.isdigit() and int(_p) in phases._TLS_PORTS) else "http"
-            _auth_bases.append(f"{_sch}://{scope.target}:{_p}")
+            _pb = f"{_sch}://{scope.target}:{_p}"
+            if _pb not in _auth_bases:
+                _auth_bases.append(_pb)
         if not _auth_bases:
             _auth_bases.append(f"https://{scope.target}")
         _seen_auth: set[tuple] = set()  # dedup by (url, param)
+        _seen_auth_json: set[str] = set()  # dedup the JSON-body probe by url
         # Fire sqli_detect per (login-URL, PARAM) pair. Previously the tier
         # only probed `username`; the DineHub 2026-10-27 run confirmed SQLi
         # on `username` but the SAME login form was vulnerable on `password`
@@ -5635,6 +5716,30 @@ def build_engagement_graph(
 
         def _dispatch_sqli_auth(url: str, params: list[str]) -> None:
             nonlocal sqli_idx
+            # JSON-body SQLi pass FIRST. Modern SPA/REST login APIs (e.g. OWASP Juice
+            # Shop's POST /rest/user/login) parse a JSON body with an `email`/`login`
+            # field, so the form-encoded sqli_detect tier below posts
+            # `username=1&password=1` as x-www-form-urlencoded and never reaches the SQL
+            # layer — the field names don't exist and the body isn't even parsed. One
+            # deterministic web_param_probe per auth URL covers the JSON case: its
+            # boolean-differential confirms the classic `' OR 1=1--` auth bypass (true
+            # payload returns a token/200, false payload 401). The pinned param is tried
+            # first, then the probe's built-in SQLi param list (which already includes
+            # email/username/password), so a single task per URL suffices.
+            if url not in _seen_auth_json and sqli_idx < 10:
+                _seen_auth_json.add(url)
+                _id_params = [p for p in params if p.lower() in (
+                    "email", "login", "username", "user", "identifier", "mail")]
+                _pin = _id_params[0] if _id_params else (
+                    params[0] if params else "email")
+                plan.append((
+                    "web_param_probe",
+                    {"target": scope.target, "url": url, "param": _pin,
+                     "method": "post", "content_type": "application/json",
+                     "classes": "sqli"},
+                    f"webvuln-sqli-authjson-{sqli_idx}",
+                ))
+                sqli_idx += 1
             for _p in params:
                 if sqli_idx >= 10:
                     return
@@ -8695,7 +8800,10 @@ def build_engagement_graph(
                     "impacket_getuserspns, impacket_getnpusers, impacket_finddelegation, "
                     "ad_enum, impacket_getadusers\n"
                     "- certipy_find output → certipy_analyzer (finds ESC1-ESC8)\n"
-                    "- bloodhound_python output → bloodhound_analyzer (finds ACL abuse paths)\n"
+                    "- bloodhound_python output → bloodhound_analyzer (raw ACL/GPO/delegation "
+                    "abuse paths) AND ghosthound_analyzer (correlation + 0-1000 risk score + "
+                    "MITRE + prioritized attack-path chains like Kerberoastable+DA=CRITICAL) — "
+                    "run BOTH, they complement each other\n"
                     "- Kerberoast hashes found → hashcat_kerberoast or john_kerberoast\n"
                     "- AS-REP hashes found → hashcat_asrep or john_asrep\n"
                     "- SMB/RPC open → coercer_scan (PetitPotam, PrinterBug, DFSCoerce)\n"
