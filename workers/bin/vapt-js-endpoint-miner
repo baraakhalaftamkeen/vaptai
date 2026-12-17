@@ -76,6 +76,29 @@ _JS_EXCLUDE_RE = re.compile(
     """
 )
 
+# Relative API-call strings. Angular/axios/fetch clients commonly write the
+# path WITHOUT a leading slash and let the HttpClient/axios base prepend the
+# origin, e.g. "rest/user/change-password", "api/Users", "v1/orders/{id}".
+# _URL_IN_JS_RE requires a leading "/", so it misses these entirely — on OWASP
+# Juice Shop that is the WHOLE /rest surface (change-password, products/reviews,
+# basket, etc.), which left the BOLA/NoSQL/URL-fetch/takeover probes starved of
+# real targets (run 715be5f5, 2026-12-17). We match quoted strings whose FIRST
+# segment is a CONVENTIONAL API root (rest/api/graphql/services/internal/vN)
+# followed by at least one more path segment, then normalise with a leading "/".
+# Convention-based roots only — not app-specific endpoint names — so this stays
+# a discovery heuristic, not a hardcoded path list.
+_REL_API_IN_JS_RE = re.compile(
+    r"""['"`]
+        (
+          (?:rest|api|graphql|services|internal|v[1-9])
+          /
+          [a-zA-Z][a-zA-Z0-9_\-./{}:$]{1,160}
+        )
+        ['"`]
+    """,
+    re.VERBOSE | re.IGNORECASE,
+)
+
 # API-spec endpoints we probe speculatively. Keep this list small + standard
 # names only — a hit is a huge win (full endpoint inventory for free), a miss
 # costs one 2-sec HEAD/GET.
@@ -167,6 +190,17 @@ def _mine_js(body: str, base_host: str) -> list[str]:
             continue
         # Drop paths with no alpha chars at all (e.g. /123/456).
         if not re.search(r"[a-zA-Z]", head.lstrip("/")):
+            continue
+        hits.add(path)
+    # Second pass: relative API-call strings (no leading slash). Normalise to an
+    # absolute path so the caller joins them with the base like any other hit.
+    for m in _REL_API_IN_JS_RE.finditer(body):
+        rel = m.group(1).strip()
+        head = rel.split("?", 1)[0]
+        if head.count("/") > 20:
+            continue
+        path = "/" + rel
+        if _JS_EXCLUDE_RE.match(path.split("?", 1)[0]):
             continue
         hits.add(path)
     return sorted(hits)

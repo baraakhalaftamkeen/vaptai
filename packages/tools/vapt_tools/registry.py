@@ -1095,6 +1095,262 @@ _SHIPPED_ACCESS_CONTROL_PROBE_BIN = os.path.join(
     "workers", "bin", "vapt-access-control-probe",
 )
 
+_SHIPPED_REST_BOLA_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-rest-bola-probe",
+)
+
+_SHIPPED_SENSITIVE_FILE_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-sensitive-file-probe",
+)
+
+_SHIPPED_MASS_ASSIGN_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-mass-assign-probe",
+)
+
+_SHIPPED_NOSQL_BODY_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-nosql-body-probe",
+)
+
+_SHIPPED_AUTH_TAKEOVER_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-auth-takeover-probe",
+)
+
+_SHIPPED_URL_FETCH_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-url-fetch-probe",
+)
+
+_SHIPPED_DOMXSS_VERIFY_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-domxss-verify-probe",
+)
+
+
+def _build_domxss_verify_probe(args: dict) -> list[str]:
+    """Argv for the headless DOM/reflected-XSS verifier. `urls` is the discovered surface
+    (the probe swaps payloads into query params and derives the SPA #/search route). Loads
+    each in real headless Chrome and confirms only on actual sink execution."""
+    binary = os.environ.get("VAPT_DOMXSS_VERIFY_PROBE_BIN", _SHIPPED_DOMXSS_VERIFY_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    urls_raw = str(args.get("urls", "")).strip()
+    if not urls_raw:
+        raise ValueError("domxss_verify_probe needs comma-separated urls")
+    _reject_option_like(urls_raw)
+    kept: list[str] = []
+    for u in urls_raw.split(","):
+        u = u.strip()
+        if not u.lower().startswith(("http://", "https://")):
+            continue
+        if urlparse(u).hostname != target:
+            continue
+        if u not in kept:
+            kept.append(u)
+        if len(kept) >= 60:
+            break
+    if not kept:
+        raise ValueError("domxss_verify_probe: no in-scope urls to probe")
+    cmd = [binary, "--target", target, "--urls", ",".join(kept)]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_url_fetch_probe(args: dict) -> list[str]:
+    """Argv for the SSRF/LFI server-side URL-fetch probe. `urls` is the discovered
+    surface (the probe picks URL-accepting endpoints/fields itself); optional oast_url
+    enables blind-SSRF confirmation. In-scope URLs only."""
+    binary = os.environ.get("VAPT_URL_FETCH_PROBE_BIN", _SHIPPED_URL_FETCH_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    urls_raw = str(args.get("urls", "")).strip()
+    if not urls_raw:
+        raise ValueError("url_fetch_probe needs comma-separated urls")
+    _reject_option_like(urls_raw)
+    kept: list[str] = []
+    for u in urls_raw.split(","):
+        u = u.strip()
+        if not u.lower().startswith(("http://", "https://")):
+            continue
+        if urlparse(u).hostname != target:
+            continue
+        if u not in kept:
+            kept.append(u)
+        if len(kept) >= 120:
+            break
+    if not kept:
+        raise ValueError("url_fetch_probe: no in-scope urls to probe")
+    cmd = [binary, "--target", target, "--urls", ",".join(kept)]
+    oast = str(args.get("oast_url", "")).strip()
+    if oast:
+        _reject_option_like(oast)
+        cmd += ["--oast-url", oast]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_auth_takeover_probe(args: dict) -> list[str]:
+    """Argv for the change-password-without-current account-takeover probe. `urls` is the
+    discovered surface (the probe picks register/login/change-password endpoints itself and
+    only touches a throwaway account it creates). In-scope URLs only."""
+    binary = os.environ.get("VAPT_AUTH_TAKEOVER_PROBE_BIN", _SHIPPED_AUTH_TAKEOVER_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    urls_raw = str(args.get("urls", "")).strip()
+    if not urls_raw:
+        raise ValueError("auth_takeover_probe needs comma-separated urls")
+    _reject_option_like(urls_raw)
+    kept: list[str] = []
+    for u in urls_raw.split(","):
+        u = u.strip()
+        if not u.lower().startswith(("http://", "https://")):
+            continue
+        if urlparse(u).hostname != target:
+            continue
+        if u not in kept:
+            kept.append(u)
+        if len(kept) >= 120:
+            break
+    if not kept:
+        raise ValueError("auth_takeover_probe: no in-scope urls to probe")
+    cmd = [binary, "--target", target, "--urls", ",".join(kept)]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_nosql_body_probe(args: dict) -> list[str]:
+    """Argv for the NoSQL path/body operator-injection probe. `urls` is the discovered
+    surface; the probe derives object-id paths and mutable-collection write endpoints
+    itself. mode=read (path-only, safe) or read_write (adds body selector test)."""
+    binary = os.environ.get("VAPT_NOSQL_BODY_PROBE_BIN", _SHIPPED_NOSQL_BODY_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    mode = str(args.get("mode", "read")).strip().lower()
+    if mode not in ("read", "read_write"):
+        raise ValueError(f"nosql_body_probe: invalid mode {mode!r}")
+    urls_raw = str(args.get("urls", "")).strip()
+    if not urls_raw:
+        raise ValueError("nosql_body_probe needs comma-separated urls")
+    _reject_option_like(urls_raw)
+    kept: list[str] = []
+    for u in urls_raw.split(","):
+        u = u.strip()
+        if not u.lower().startswith(("http://", "https://")):
+            continue
+        if urlparse(u).hostname != target:
+            continue
+        if u not in kept:
+            kept.append(u)
+        if len(kept) >= 120:
+            break
+    if not kept:
+        raise ValueError("nosql_body_probe: no in-scope urls to probe")
+    cmd = [binary, "--target", target, "--urls", ",".join(kept), "--mode", mode]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_mass_assign_probe(args: dict) -> list[str]:
+    """Argv for the mass-assignment / privilege-escalation probe. `urls` is the
+    discovered surface; the probe keeps create/register-shaped endpoints and only
+    creates throwaway accounts. In-scope URLs only."""
+    binary = os.environ.get("VAPT_MASS_ASSIGN_PROBE_BIN", _SHIPPED_MASS_ASSIGN_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    urls_raw = str(args.get("urls", "")).strip()
+    if not urls_raw:
+        raise ValueError("mass_assign_probe needs comma-separated urls")
+    _reject_option_like(urls_raw)
+    kept: list[str] = []
+    for u in urls_raw.split(","):
+        u = u.strip()
+        if not u.lower().startswith(("http://", "https://")):
+            continue
+        if urlparse(u).hostname != target:
+            continue
+        if u not in kept:
+            kept.append(u)
+        if len(kept) >= 60:
+            break
+    if not kept:
+        raise ValueError("mass_assign_probe: no in-scope urls to probe")
+    cmd = [binary, "--target", target, "--urls", ",".join(kept)]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_sensitive_file_probe(args: dict) -> list[str]:
+    """Argv for the sensitive-file / directory-listing / null-byte-traversal probe.
+    `urls` is the discovered endpoint set (the probe derives directories + files and
+    tries the %2500 extension-filter bypass itself). GET-only; in-scope URLs only."""
+    binary = os.environ.get("VAPT_SENSITIVE_FILE_PROBE_BIN", _SHIPPED_SENSITIVE_FILE_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    urls_raw = str(args.get("urls", "")).strip()
+    if not urls_raw:
+        raise ValueError("sensitive_file_probe needs comma-separated urls")
+    _reject_option_like(urls_raw)
+    kept: list[str] = []
+    for u in urls_raw.split(","):
+        u = u.strip()
+        if not u.lower().startswith(("http://", "https://")):
+            continue
+        if urlparse(u).hostname != target:
+            continue
+        if u not in kept:
+            kept.append(u)
+        if len(kept) >= 200:
+            break
+    if not kept:
+        raise ValueError("sensitive_file_probe: no in-scope urls to probe")
+    cmd = [binary, "--target", target, "--urls", ",".join(kept)]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_rest_bola_probe(args: dict) -> list[str]:
+    """Argv for the authenticated REST BOLA / excessive-data-exposure probe.
+
+    Loads ONE low-privilege session from Redis (`vapt:webcookie:<run_id>:B|C|A`) and
+    walks the discovered REST surface, flagging collection roots a normal user can
+    read in full and objects it can read/write but does not own. `urls` is the
+    discovered endpoint set (the probe derives collection/object candidates itself and
+    synthesizes non-owned ids), filtered here to in-scope http(s) URLs.
+
+    args: target (REQUIRED), urls (comma-sep, REQUIRED), mode (read|read_write),
+          insecure (bool).
+    """
+    binary = os.environ.get("VAPT_REST_BOLA_PROBE_BIN", _SHIPPED_REST_BOLA_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    mode = str(args.get("mode", "read")).strip().lower()
+    if mode not in ("read", "read_write"):
+        raise ValueError(f"rest_bola_probe: invalid mode {mode!r} (expected read|read_write)")
+    urls_raw = str(args.get("urls", "")).strip()
+    if not urls_raw:
+        raise ValueError("rest_bola_probe needs comma-separated urls")
+    _reject_option_like(urls_raw)
+    kept: list[str] = []
+    for u in urls_raw.split(","):
+        u = u.strip()
+        if not u.lower().startswith(("http://", "https://")):
+            continue
+        if urlparse(u).hostname != target:
+            continue
+        if u not in kept:
+            kept.append(u)
+        if len(kept) >= 150:
+            break
+    if not kept:
+        raise ValueError("rest_bola_probe: no in-scope urls to probe")
+    cmd = [binary, "--target", target, "--urls", ",".join(kept), "--mode", mode]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
 
 def _build_auth_bypass_probe(args: dict) -> list[str]:
     binary = os.environ.get("VAPT_AUTH_BYPASS_PROBE_BIN", _SHIPPED_AUTH_BYPASS_PROBE_BIN)
@@ -2683,6 +2939,126 @@ REGISTRY.register(
                     "cross-tenant diff detection. mode=read (default) for GET-based "
                     "view IDOR; mode=delete for POST/DELETE destructive IDOR. "
                     "Requires approval.",
+    )
+)
+# rest_bola_probe: authenticated Broken Object/Function-Level Authorization probe.
+# Complements idor_probe (which targets unguessable object TOKENS harvested from a
+# user's own listings) by walking the REST surface with ONE low-privilege session:
+# collection roots a normal user can read wholesale (/api/Users → every user) and
+# object refs it can read/write but does not own (/rest/basket/1). Catches the OWASP
+# API1/API5 class that dominates Juice Shop (payment cards, addresses, baskets, …).
+# Normalizer: shared {findings,trace} JSON parser.
+REGISTRY.register(
+    ToolSpec(
+        id="rest_bola_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_rest_bola_probe,
+        timeout_s=240,
+        description="Authenticated REST BOLA / excessive-data-exposure probe — one "
+                    "low-priv session vs discovered collection/object endpoints, "
+                    "owner-independent multi-tenant detection. mode=read (default) or "
+                    "read_write (benign value-preserving PUT authz check). Requires approval.",
+    )
+)
+# sensitive_file_probe: directory listings, confidential/backup/secret files, and the
+# poison-null-byte (%2500.<ext>) extension-filter bypass. GET-only, discovery-driven.
+REGISTRY.register(
+    ToolSpec(
+        id="sensitive_file_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_sensitive_file_probe,
+        timeout_s=180,
+        description="Sensitive-file / directory-listing / null-byte-traversal probe — "
+                    "enumerates directory listings and fetches confidential/backup/secret "
+                    "files, including the %2500 extension-filter bypass. GET-only.",
+    )
+)
+# mass_assign_probe: privilege-escalation via mass-assignment on create/register
+# endpoints (attacker sets role/isAdmin/… the UI never exposes). Creates only
+# throwaway random accounts. Normalizer: shared {findings,trace}.
+REGISTRY.register(
+    ToolSpec(
+        id="mass_assign_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_mass_assign_probe,
+        timeout_s=120,
+        description="Mass-assignment / privilege-escalation probe — baseline vs "
+                    "escalated create on register endpoints, confirms attacker-set "
+                    "privileged fields (role/isAdmin/…). Requires approval.",
+    )
+)
+# nosql_body_probe: NoSQL operator injection on REST path ids + JSON write bodies
+# (complements nosqli_probe's login-form bypass). Confirms via result-count delta.
+REGISTRY.register(
+    ToolSpec(
+        id="nosql_body_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_nosql_body_probe,
+        timeout_s=150,
+        description="NoSQL operator-injection probe (REST path ids + JSON body "
+                    "selectors) — confirms via result/affected-count delta. mode=read "
+                    "(safe) or read_write (body mass-effect test). Requires approval.",
+    )
+)
+# auth_takeover_probe: change-password-without-current broken-auth, PROVEN by
+# re-login with the new password on a throwaway account. Normalizer: shared shape.
+REGISTRY.register(
+    ToolSpec(
+        id="auth_takeover_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_auth_takeover_probe,
+        timeout_s=120,
+        description="Account-takeover probe — tests change-password without the current "
+                    "password on a throwaway account and proves it by re-login. "
+                    "Requires approval.",
+    )
+)
+# url_fetch_probe: SSRF / LFI on server-side URL-fetch fields (image-url, webhook,
+# import). Confirms via fetched-content markers or OAST; else reports a candidate surface.
+REGISTRY.register(
+    ToolSpec(
+        id="url_fetch_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_url_fetch_probe,
+        timeout_s=150,
+        description="SSRF/LFI probe for server-side URL-fetch fields — injects file:// + "
+                    "cloud-metadata + OAST URLs, confirms via content markers/OAST. "
+                    "Requires approval.",
+    )
+)
+# domxss_verify_probe: headless-Chrome DOM/reflected XSS verifier. Loads the SPA route
+# and query params in a real browser, hooks alert/prompt/confirm, confirms only on
+# actual sink execution — catches the Angular hash-route DOM-XSS static tools miss.
+REGISTRY.register(
+    ToolSpec(
+        id="domxss_verify_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_domxss_verify_probe,
+        timeout_s=420,
+        description="Headless-browser DOM/reflected XSS verifier — executes payloads in "
+                    "real Chrome (SPA #/search route + query params), confirms on actual "
+                    "alert/prompt/confirm sink firing. Requires approval.",
     )
 )
 # dalfox: XSS fuzzer (reflected + DOM via headless Chrome). Covers the DOM-XSS gap our

@@ -19,3 +19,6 @@ langchain-openai==1.6.7
 httpx==0.28.1
 email-validator==2.3.0
 python-multipart==0.0.32
+# Headless-browser DOM/reflected-XSS verifier (domxss_verify_probe). Drives a
+# matched chrome-for-testing + chromedriver pair resolved via Selenium Manager.
+selenium==4.55.0

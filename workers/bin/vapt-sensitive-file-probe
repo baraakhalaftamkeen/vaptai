@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""Sensitive-file / directory-listing / null-byte-traversal probe.
+
+Catches the "exposed files" class the platform under-reports: directory listings
+(``/ftp``, ``/encryptionkeys``), confidential/backup/secret files reachable
+directly, and files behind an extension filter that a **poison-null-byte**
+(``%2500.<allowed_ext>``) bypass unlocks (OWASP Juice Shop's coupons/backup/
+KeePass files are the canonical example).
+
+Discovery-driven (no hardcoded app paths):
+  1. From the discovered URLs, collect candidate DIRECTORIES (every parent path)
+     and candidate FILES (paths with an extension).
+  2. For each directory: GET it and detect a directory listing (HTML index with
+     multiple file links, or a JSON filename array). Enumerate the files it lists.
+  3. For every file (listed or discovered): GET it. If it's blocked by an
+     extension filter (403/451), retry the null-byte bypass
+     ``<file>%2500.<allowed>`` for a few benign allowed extensions.
+  4. Classify by name/extension; report an accessible SENSITIVE file, and report
+     the null-byte TRAVERSAL separately when the bypass is what unlocked it.
+
+Emits the shared probe shape: {"findings":[{type,severity,url,evidence,confirmed}],
+"trace":[...]}. GET-only, bounded budget, in-scope host only, never raises.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from urllib.parse import urljoin, urlparse
+
+try:
+    import requests
+except Exception as e:  # pragma: no cover
+    print(json.dumps({"error": f"requests not available: {e}", "findings": []}))
+    sys.exit(0)
+
+_UA = "vapt-sensitive-file-probe/1.0 (authorized assessment)"
+_TIMEOUT = 10
+_BLOCK = {401, 403, 451}
+_ALLOWED_EXT = ("md", "pdf", "txt")          # extensions Juice-Shop-style filters allow
+_NULLBYTE = ("%2500", "%00")
+
+# Sensitive by extension (secrets / backups / dumps / configs).
+_SENS_EXT = {
+    "bak": ("backup file", "high"), "old": ("backup file", "medium"),
+    "kdbx": ("KeePass credential database", "critical"),
+    "key": ("private key", "critical"), "pem": ("private key", "critical"),
+    "pfx": ("key store", "critical"), "p12": ("key store", "critical"),
+    "sql": ("database dump", "high"), "sqlite": ("database file", "high"),
+    "env": ("environment secrets", "high"), "yml": ("config", "medium"),
+    "yaml": ("config", "medium"), "conf": ("config", "medium"),
+    "config": ("config", "medium"), "ini": ("config", "low"),
+    "log": ("log file", "medium"), "gz": ("archive", "medium"),
+    "zip": ("archive", "medium"), "tar": ("archive", "medium"),
+    "dump": ("memory/db dump", "high"), "pcap": ("packet capture", "high"),
+}
+# Sensitive by name hint.
+_SENS_NAME = re.compile(
+    r"(acquisition|confidential|secret|private|credential|password|incident|"
+    r"legal|internal|employee|salary|payroll|encrypted|announcement|quarantine)",
+    re.IGNORECASE)
+_HREF = re.compile(r'href\s*=\s*["\']([^"\'?#]+)["\']', re.IGNORECASE)
+
+
+def _session(cookie: str = ""):
+    s = requests.Session()
+    s.headers.update({"User-Agent": _UA, "Accept": "*/*"})
+    if cookie:
+        if cookie.startswith("Authorization=Bearer "):
+            s.headers["Authorization"] = cookie.split("=", 1)[1]
+        else:
+            s.headers["Cookie"] = cookie
+    return s
+
+
+def _redis_any_cookie(run_id: str) -> str:
+    if not run_id:
+        return ""
+    try:
+        import redis
+        r = redis.Redis.from_url(
+            os.environ.get("VAPT_REDIS_URL", "redis://localhost:6379/0"), socket_timeout=3)
+        for slot in ("A", "B", "C"):
+            v = r.get(f"vapt:webcookie:{run_id}:{slot}")
+            if v:
+                return v.decode() if isinstance(v, bytes) else str(v)
+    except Exception:
+        pass
+    return ""
+
+
+def _get(sess, url, budget):
+    if budget[0] <= 0:
+        return None
+    budget[0] -= 1
+    for _ in range(3):
+        try:
+            r = sess.get(url, timeout=_TIMEOUT, allow_redirects=False)
+            time.sleep(0.1)
+            return r
+        except Exception:
+            time.sleep(0.4)
+    return None
+
+
+def _ext(path: str) -> str:
+    base = path.rstrip("/").rsplit("/", 1)[-1]
+    return base.rsplit(".", 1)[-1].lower() if "." in base else ""
+
+
+def _classify(path: str):
+    """Return (label, severity) if the file name/extension is sensitive, else None."""
+    e = _ext(path)
+    if e in _SENS_EXT:
+        return _SENS_EXT[e]
+    if _SENS_NAME.search(path):
+        return ("confidential document", "high")
+    return None
+
+
+def _is_listing(resp):
+    """Directory listing: HTML autoindex with relative file links, or a JSON
+    array of names.
+
+    Guards against single-page-app catch-all routes (Angular/React/Vue), which
+    return the app's index.html (200 + full HTML document) for ANY path. That
+    shell's off-site <link>/<script> hrefs (fonts.googleapis.com, CDN assets)
+    otherwise count as "files" and every SPA route gets flagged as a directory
+    listing — the Juice Shop 2026-12-17 false positives on /2fa/, /address/,
+    /assets/. Fix: only RELATIVE hrefs count, and an HTML application shell is
+    never a listing unless the server emits an explicit autoindex marker.
+    Real autoindex pages announce themselves — Apache/nginx "Index of", Express
+    serve-index "listing directory" — which stays the reliable positive signal
+    (verified against Juice Shop's genuine /ftp listing)."""
+    if resp is None or resp.status_code != 200:
+        return []
+    ct = resp.headers.get("content-type", "").lower()
+    body = resp.text or ""
+    if "json" in ct:
+        try:
+            j = resp.json()
+            if isinstance(j, list) and len(j) >= 3 and all(isinstance(x, str) for x in j[:3]):
+                return j
+        except Exception:
+            pass
+    low = body.lower()
+    # Relative hrefs only — off-site absolute links in a SPA shell are NOT dir
+    # entries. The _HREF regex already strips query/fragment; also drop schemes.
+    hrefs = [h for h in _HREF.findall(body)
+             if h not in (".", "..", "/")
+             and not h.lower().startswith(
+                 ("http://", "https://", "//", "?", "#",
+                  "mailto:", "javascript:", "data:", "tel:"))]
+    files = [h for h in hrefs if "." in h.rsplit("/", 1)[-1]]
+    # Autoindex servers announce themselves — the reliable positive signal.
+    if any(m in low for m in ("index of /", "listing directory", "parent directory")):
+        return files
+    # No autoindex marker: an HTML application document (SPA catch-all route
+    # serving index.html for every path) is never a directory listing.
+    if "<app-root" in low or ("<script" in low and "<!doctype html" in low):
+        return []
+    return files if len(files) >= 3 else []
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--target", required=True)
+    ap.add_argument("--urls", default="")
+    ap.add_argument("--insecure", action="store_true")
+    args = ap.parse_args()
+
+    host = urlparse(args.target if "://" in args.target else "//" + args.target).hostname or args.target
+    sess = _session(_redis_any_cookie(os.environ.get("VAPT_RUN_ID", "").strip()))
+    if args.insecure:
+        sess.verify = False
+    budget = [120]
+    findings, trace, seen = [], [], set()
+
+    urls = [u.strip() for u in args.urls.split(",") if u.strip()
+            and u.strip().lower().startswith(("http://", "https://"))]
+    urls = [u for u in urls if (urlparse(u).hostname or "").lower() == host.lower()]
+
+    dirs, files = [], []
+    for u in urls:
+        u = u.split("?")[0].split("#")[0]
+        p = urlparse(u)
+        base = f"{p.scheme}://{p.netloc}"
+        segs = [s for s in p.path.split("/") if s]
+        if _ext(p.path):
+            files.append(u)
+        # every parent path is a candidate directory to list
+        for i in range(1, len(segs)):
+            d = base + "/" + "/".join(segs[:i]) + "/"
+            if d not in dirs:
+                dirs.append(d)
+        if p.path.endswith("/") and u not in dirs:
+            dirs.append(u)
+
+    def _report_file(url, label, sev, via=""):
+        if url in seen:
+            return
+        seen.add(url)
+        findings.append({
+            "type": "path_traversal_nullbyte" if via else "sensitive_file_exposure",
+            "severity": sev, "url": url, "param": "", "confirmed": True,
+            "evidence": (f"{label} accessible" + (f" via null-byte bypass ({via})" if via else "")
+                         + " (HTTP 200)"),
+        })
+
+    # ---- directories: detect listing + enumerate files ----
+    for d in dirs[:25]:
+        r = _get(sess, d, budget)
+        if r is None:
+            continue
+        listed = _is_listing(r)
+        trace.append({"url": d, "status": r.status_code, "listed": len(listed)})
+        if listed:
+            findings.append({
+                "type": "directory_listing", "severity": "medium", "url": d,
+                "param": "", "confirmed": True,
+                "evidence": f"directory listing exposes {len(listed)} entries, e.g. {listed[:4]}"})
+            for name in listed:
+                files.append(urljoin(d, name))
+
+    # ---- files: direct access + null-byte bypass, then classify ----
+    for u in list(dict.fromkeys(files))[:80]:
+        cls = _classify(urlparse(u).path)
+        if not cls:
+            continue
+        label, sev = cls
+        r = _get(sess, u, budget)
+        if r is not None and r.status_code == 200 and int(r.headers.get("content-length", "1") or "1") != 0:
+            _report_file(u, label, sev)
+            continue
+        if r is not None and r.status_code in _BLOCK:        # blocked by filter → try bypass
+            for nb in _NULLBYTE:
+                for ae in _ALLOWED_EXT:
+                    cand = f"{u}{nb}.{ae}"
+                    rb = _get(sess, cand, budget)
+                    if rb is not None and rb.status_code == 200:
+                        _report_file(cand, label, "high" if sev in ("low", "medium") else sev,
+                                     via=f"{nb}.{ae}")
+                        break
+                else:
+                    continue
+                break
+
+    print(json.dumps({"findings": findings, "trace": trace[:30],
+                      "budget_used": 120 - budget[0],
+                      "dirs": len(dirs), "files": len(set(files))}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

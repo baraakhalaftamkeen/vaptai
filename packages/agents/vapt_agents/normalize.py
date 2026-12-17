@@ -275,7 +275,9 @@ def normalize(tool_id: str, result_observations: list[dict]) -> list[Observation
         return _stack_fingerprint(text)
     if tool_id in ("nosqli_probe", "session_probe", "csrf_probe", "pii_probe", "ssjs_probe", "auth_bypass_probe",
                     "auth_lifecycle_probe", "webhook_probe", "api_audit_probe",
-                    "ssrf_probe", "access_control_probe", "service_audit"):
+                    "ssrf_probe", "access_control_probe", "service_audit", "rest_bola_probe",
+                    "sensitive_file_probe", "mass_assign_probe", "nosql_body_probe",
+                    "auth_takeover_probe", "url_fetch_probe", "domxss_verify_probe"):
         return _json_findings_probe(text, tool_id)
     if tool_id == "wafw00f":
         return _wafw00f_scan(text)
