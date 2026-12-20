@@ -123,14 +123,25 @@ def _test_field(sess: requests.Session, url: str, method: str,
         return None
 
     body = r.text or ""
+    is_2xx = 200 <= r.status_code < 300
     trace.append({
         "url": url, "field": target_field,
         "payload": payload_info["name"],
         "status": r.status_code,
+        "is_2xx": is_2xx,
         "body_len": len(body),
         "expect_found": payload_info["expect"] in body,
         "raw_found": payload_info["raw_must_be_absent"] in body,
     })
+
+    # A non-2xx response is an error page, not a successful evaluation of the
+    # input. Phantom/unmatched endpoints on the Juice Shop 2026-12-20 run
+    # returned 500 error bodies that happened to contain the small arithmetic
+    # result digit (e.g. '8') but not the raw '4*2' — false-confirming SSJS on
+    # six non-existent endpoints. A real eval sink returns the computed value in
+    # a normal (2xx) response.
+    if not is_2xx:
+        return None
 
     if payload_info["expect"] in body and payload_info["raw_must_be_absent"] not in body:
         return {
@@ -195,14 +206,21 @@ def main() -> int:
         arith = payloads[0]
         hit = _test_field(sess, url, args.method, fields, fname, arith, out["trace"])
         if hit:
+            # Require the string-concat confirmation before reporting. A small
+            # arithmetic result (a 1-2 digit number) can appear in a 2xx page by
+            # coincidence; a unique 9-char concat result ('vaptprobe') appearing
+            # without its raw expression is near-impossible unless the server
+            # actually evaluated the input. This second payload is the real
+            # false-positive gate, not optional flavor text.
             confirm = payloads[1]
             confirm_hit = _test_field(sess, url, args.method, fields, fname,
                                       confirm, out["trace"])
-            if confirm_hit:
-                hit["evidence"] += (
-                    f" Confirmed with string-concat payload "
-                    f"('{confirm['payload']}' → '{confirm['expect']}')."
-                )
+            if not confirm_hit:
+                continue
+            hit["evidence"] += (
+                f" Confirmed with string-concat payload "
+                f"('{confirm['payload']}' → '{confirm['expect']}')."
+            )
             out["findings"].append(hit)
 
     print(json.dumps(out))

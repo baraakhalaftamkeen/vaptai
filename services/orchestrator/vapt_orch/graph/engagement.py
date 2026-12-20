@@ -6718,7 +6718,64 @@ def build_engagement_graph(
         # vuln classes (logic bugs vs default creds). Bounded at 3 forms.
         _abp_seen: set[str] = set()
         _abp_dispatched = 0
-        _abp_budget = 3
+        _abp_budget = 5
+
+        # PRIORITY: always test the REAL harvested/detected login endpoint for
+        # auth bypass (incl. SQLi tautology → JWT), even when the form map is
+        # dominated by other (possibly phantom) login-shaped endpoints. On the
+        # Juice Shop run b12c8a9c the 3-form budget was spent on /api/auth/login
+        # etc. and the genuine /rest/user/login was never tested, missing the
+        # signature SQLi auth bypass. Dispatch the real login(s) first.
+        _abp_login_urls: list[str] = []
+        try:
+            for _ab in _auth_bases[:3]:
+                _lu = phases.detect_login_url(db, scope, base_url=_ab)
+                if _lu and _lu not in _abp_login_urls:
+                    _abp_login_urls.append(_lu)
+            from vapt_agents import web_login as _wl_abp
+            for _ab in _auth_bases[:3]:
+                _, _logins = _wl_abp.get_harvested_auth_urls(_ab)
+                for _lu in _logins:
+                    if _lu not in _abp_login_urls:
+                        _abp_login_urls.append(_lu)
+        except Exception:
+            pass
+        _SIGNUP_HINTS_PRIO = ("/register", "/signup", "/sign-up", "/sign_up",
+                              "/create-account", "/create_account", "/join")
+        from urllib.parse import urlparse as _up_prio
+        for _lu in _abp_login_urls:
+            if _abp_dispatched >= _abp_budget:
+                break
+            if _lu in _abp_seen:
+                continue
+            if any(h in (_up_prio(_lu).path or "").lower() for h in _SIGNUP_HINTS_PRIO):
+                continue
+            _abp_seen.add(_lu)
+            # Fields + content-type from the form map when known, else the
+            # SPA/REST convention (JSON, email/password).
+            _uf, _pf, _ct = "email", "password", "json"
+            for _em in _fm:
+                if _lu in (_em.url or ""):
+                    for _form in _em.forms:
+                        if _form.method.lower() != "post":
+                            continue
+                        _pwf = [f for f in _form.fields if f.type == "password"]
+                        _usf = [f for f in _form.fields if f.type in ("text", "email")]
+                        if _pwf:
+                            _pf = _pwf[0].name
+                        if _usf:
+                            _uf = _usf[0].name
+                        if _form.enctype == "application/json":
+                            _ct = "json"
+                        break
+                    break
+            plan.append(("auth_bypass_probe", {
+                "target": scope.target, "url": _lu,
+                "username_field": _uf, "password_field": _pf,
+                "extra_fields": "", "content_type": _ct,
+            }, f"webvuln-authbypass-{_abp_dispatched}"))
+            _abp_dispatched += 1
+
         for _em in _fm:
             if _abp_dispatched >= _abp_budget:
                 break
@@ -7345,7 +7402,15 @@ def build_engagement_graph(
         # (attacker sets role/isAdmin the UI never exposes). The probe keeps only
         # create-shaped endpoints from the discovered surface and creates throwaway
         # accounts. Also seed the self-register-harvested register routes explicitly.
-        _ma_urls: list[str] = list(_sf_urls)
+        # Harvested register routes FIRST: these are the endpoints self-register
+        # actually used to create an account, i.e. the REAL registration route
+        # (Juice Shop's POST /api/Users). The phantom create-shaped entries from
+        # the API-probe wordlist (/api/users lowercase, /api/register, …) flooded
+        # the discovered surface on run 33474ca0 and crowded the genuine endpoint
+        # out of the probe's per-run candidate cap, so mass-assignment regressed
+        # to "no issues". Prepending the proven register route(s) guarantees the
+        # real endpoint is probed first.
+        _ma_urls: list[str] = []
         try:
             from vapt_agents import web_login as _wl_ma
             for _ab in _auth_bases[:3]:
@@ -7355,6 +7420,9 @@ def build_engagement_graph(
                         _ma_urls.append(_ru)
         except Exception:
             pass
+        for _u in _sf_urls:
+            if _u not in _ma_urls:
+                _ma_urls.append(_u)
         if _ma_urls:
             plan.append(("mass_assign_probe",
                          {"target": scope.target, "urls": ",".join(_ma_urls[:60])},
@@ -7514,6 +7582,20 @@ def build_engagement_graph(
         # (which only flags presence/absence of the endpoint). Fed the discovered
         # surface + harvested register/login routes so it can establish its own account.
         _at_urls: list[str] = []
+        # Seed the REAL detected login(s) FIRST so their change-password sibling
+        # is derived and ordered ahead of any phantom login-shaped endpoints.
+        # On the Juice Shop run 33474ca0 the siblings were derived only from the
+        # phantom /api/auth/login (→ /api/auth/change-password, all 500) and the
+        # genuine /rest/user/login → /rest/user/change-password was never tested.
+        # phases.detect_login_url returns the real login (same source the
+        # auth_bypass priority dispatch uses).
+        for _base in _auth_bases[:3]:
+            try:
+                _lu_real = phases.detect_login_url(db, scope, base_url=_base)
+            except Exception:
+                _lu_real = None
+            if _lu_real and _lu_real not in _at_urls:
+                _at_urls.append(_lu_real)
         for _base in _auth_bases[:3]:
             for _u in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=60):
                 if _u not in _at_urls:
@@ -7527,6 +7609,21 @@ def build_engagement_graph(
                         _at_urls.append(_u)
         except Exception:
             pass
+        # Derive the sibling change-password endpoint from any discovered login
+        # route (…/login → …/change-password), so account takeover is testable
+        # even when the JS miner did not surface change-password directly (the
+        # Juice Shop run b12c8a9c missed it this way). The probe still proves
+        # exploitability (self-register → change pw without current → re-login);
+        # a derived candidate that 404s is simply dropped by the probe.
+        _login_like = [_u for _u in _at_urls
+                       if re.search(r"/(login|signin|sign-in|authenticate)(?:[/?]|$)",
+                                    _u, re.IGNORECASE)]
+        for _lu in _login_like:
+            for _repl in ("change-password", "changePassword", "change_password"):
+                _cand = re.sub(r"/(login|signin|sign-in|authenticate)(?=[/?]|$)",
+                               "/" + _repl, _lu, count=1, flags=re.IGNORECASE)
+                if _cand != _lu and _cand not in _at_urls:
+                    _at_urls.append(_cand)
         if any(re.search(r"(change[-_]?password|password[-_]?change|update[-_]?password)",
                          _u, re.IGNORECASE) for _u in _at_urls):
             plan.append(("auth_takeover_probe",

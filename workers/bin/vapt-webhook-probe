@@ -72,6 +72,17 @@ def _in_scope(target: str, url: str) -> bool:
         return False
 
 
+def _looks_like_app_shell(body: str) -> bool:
+    """True if the response is a single-page-app / HTML document shell. A SPA
+    catch-all route serves index.html (200) for ANY path, which otherwise makes
+    every guessed webhook path look 'accepted' — the Juice Shop 2026-12-20 run
+    false-confirmed 19 webhooks this way. A real webhook returns JSON / an ack,
+    never an HTML application document."""
+    low = (body or "").lower()
+    return ("<app-root" in low or "<!doctype html" in low
+            or ("<html" in low and "<script" in low))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Webhook security probe")
     ap.add_argument("--target", required=True)
@@ -103,6 +114,26 @@ def main() -> int:
     t_start = time.time()
     discovered_webhooks: list[str] = []
 
+    # Catch-all detection: POST a random path that cannot exist. If the server
+    # answers it with a success status (and/or an app shell), it 200s every
+    # path, so a 200 on a guessed webhook path proves nothing — suppress the
+    # unsigned-accept confirmation in that case.
+    catch_all = False
+    try:
+        import secrets as _secrets
+        _junk = f"/__vapt_noexist_{_secrets.token_hex(6)}/hook"
+        _cr = requests.post(base_url + _junk, json=_FORGERY_PAYLOADS[0],
+                            headers={"User-Agent": _UA, "Accept": "*/*",
+                                     "Content-Type": "application/json"},
+                            timeout=_REQ_TIMEOUT, allow_redirects=False, verify=False)
+        _cbody = (_cr.text or "")[:2048]
+        if _cr.status_code in (200, 201, 202, 204) or _looks_like_app_shell(_cbody):
+            catch_all = True
+        trace.append({"catch_all_probe": _junk, "status": _cr.status_code,
+                      "catch_all": catch_all})
+    except Exception as e:
+        trace.append({"catch_all_probe_error": str(e)[:120]})
+
     for path in all_paths:
         if time.time() - t_start >= _TOTAL_BUDGET_S:
             break
@@ -131,6 +162,9 @@ def main() -> int:
         is_express_404 = "Cannot POST" in body or "Cannot GET" in body
         if status == 404 or is_express_404:
             continue
+        # An HTML application shell is the SPA catch-all, not a webhook endpoint.
+        if _looks_like_app_shell(body):
+            continue
 
         discovered_webhooks.append(path)
 
@@ -147,7 +181,7 @@ def main() -> int:
                 })
                 break
 
-        if status in (200, 201, 202, 204):
+        if status in (200, 201, 202, 204) and not catch_all:
             has_signature_header = False
             for h in ("x-hub-signature", "x-hub-signature-256",
                       "x-whatsapp-signature", "stripe-signature",
