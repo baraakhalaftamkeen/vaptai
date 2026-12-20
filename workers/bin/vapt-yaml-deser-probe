@@ -130,12 +130,14 @@ def main() -> int:
     # Baseline latency — a harmless `!!str hello` so the server runs its
     # dispatch path once before we try to measure a slow one.
     base_body = "!!str hello\n"
+    baseline_resp_body = ""
     for ct in ("application/yaml", "text/yaml", ""):
-        s, _, elapsed = _submit(url, cookie, base_body, args.field, ct)
+        s, b0, elapsed = _submit(url, cookie, base_body, args.field, ct)
         trace.append({"url": url, "status": s, "ct": ct or "form",
                       "elapsed": round(elapsed, 2), "note": "baseline"})
         if s > 0:
             baseline = elapsed
+            baseline_resp_body = b0 or ""
             effective_ct = ct
             break
     else:
@@ -171,6 +173,16 @@ def main() -> int:
                   "elapsed": round(e3, 2), "note": "getcwd"})
     if s3 > 0 and body3:
         import re
+        low3 = body3.lower()
+        # SPA/HTML catch-all guard. A single-page-app catch-all route returns
+        # the app's index.html (a full HTML document) for EVERY path, and that
+        # static shell often contains unix-shaped strings (/app, /assets, …)
+        # that are NOT a leaked cwd — the Juice Shop 2026-12-20 run false-
+        # confirmed 16 criticals on /about/config, /.git/config, … this way.
+        # A real YAML endpoint echoing os.getcwd() does not return an HTML
+        # application shell.
+        is_html_shell = ("<app-root" in low3 or "<!doctype html" in low3
+                         or ("<html" in low3 and "<script" in low3))
         # A unix-shaped absolute path NOT present in a static page template
         # — simple regex catches /app, /var/www, /home/<user>, etc. Avoid
         # trivial false positives by requiring the path to be followed by
@@ -181,6 +193,13 @@ def main() -> int:
             path = m.group(1)
             if "." in path.rsplit("/", 1)[-1]:
                 continue  # looks like a file, not a cwd
+            if is_html_shell:
+                continue  # catch-all HTML shell, not an echoed cwd value
+            # The value must be INJECTED by our payload: if the same path is
+            # already in the baseline (harmless !!str) response, it belongs to
+            # the page template, not to os.getcwd() execution.
+            if path in baseline_resp_body:
+                continue
             findings.append({
                 "type": "yaml_deserialization", "severity": "critical",
                 "url": url,

@@ -121,6 +121,42 @@ def _classify(path: str):
     return None
 
 
+# Convention-based content-discovery wordlist (generic, framework-agnostic —
+# NOT app-specific endpoint names). Served directories that commonly leak files.
+_COMMON_SENSITIVE_DIRS = (
+    "/ftp/", "/backup/", "/backups/", "/uploads/", "/upload/", "/files/",
+    "/data/", "/db/", "/dump/", "/dumps/", "/logs/", "/log/", "/tmp/",
+    "/temp/", "/private/", "/secret/", "/secrets/", "/.git/", "/.svn/",
+    "/config/", "/conf/", "/old/", "/bak/", "/archive/",
+)
+# Well-known sensitive files that disclose secrets/config/source.
+_COMMON_SENSITIVE_FILES = (
+    "/.env", "/.env.local", "/.env.production", "/.git/config",
+    "/.git/HEAD", "/.svn/entries", "/.htpasswd", "/.htaccess",
+    "/.DS_Store", "/.npmrc", "/config.json", "/config.yml", "/config.yaml",
+    "/settings.py", "/credentials.json", "/secrets.json", "/backup.zip",
+    "/backup.sql", "/backup.tar.gz", "/dump.sql", "/database.sql",
+    "/db.sqlite", "/id_rsa", "/.aws/credentials", "/wp-config.php.bak",
+    "/composer.lock", "/yarn.lock",
+)
+
+
+def _is_app_shell(resp):
+    """True if the response is a single-page-app / HTML document shell. A SPA
+    catch-all returns index.html (200) for ANY path, so a non-existent sensitive
+    file (/.env, /backup.sql, …) resolves to the shell and would otherwise be
+    reported as 'exposed'. Real sensitive files (.env/.sql/.kdbx/.md/dotfiles)
+    are never an HTML application document."""
+    try:
+        ct = resp.headers.get("content-type", "").lower()
+        low = (resp.text or "").lower()
+    except Exception:
+        return False
+    if "text/html" in ct and ("<app-root" in low or "<!doctype html" in low):
+        return True
+    return "<app-root" in low or ("<html" in low and "<script" in low)
+
+
 def _is_listing(resp):
     """Directory listing: HTML autoindex with relative file links, or a JSON
     array of names.
@@ -184,10 +220,13 @@ def main() -> int:
     urls = [u for u in urls if (urlparse(u).hostname or "").lower() == host.lower()]
 
     dirs, files = [], []
+    bases: list[str] = []
     for u in urls:
         u = u.split("?")[0].split("#")[0]
         p = urlparse(u)
         base = f"{p.scheme}://{p.netloc}"
+        if base not in bases:
+            bases.append(base)
         segs = [s for s in p.path.split("/") if s]
         if _ext(p.path):
             files.append(u)
@@ -198,6 +237,25 @@ def main() -> int:
                 dirs.append(d)
         if p.path.endswith("/") and u not in dirs:
             dirs.append(u)
+
+    # Content discovery: well-known sensitive directories/files are typically
+    # UNLINKED (not reachable by crawling or JS mining — e.g. OWASP Juice Shop's
+    # /ftp with its KeePass DB), so a convention-based wordlist is the only way
+    # to surface them. These are generic, framework-agnostic conventions (VCS
+    # metadata, backups, dumps, dotfiles, served upload/ftp dirs) — NOT app-
+    # specific endpoint names — probed against every discovered base. The _ext
+    # filter + autoindex/SPA-shell guards above keep false positives out.
+    if not bases:
+        bases = [f"http://{host}"]
+    for b in bases:
+        for d in _COMMON_SENSITIVE_DIRS:
+            du = b + d
+            if du not in dirs:
+                dirs.append(du)
+        for fpath in _COMMON_SENSITIVE_FILES:
+            fu = b + fpath
+            if fu not in files:
+                files.append(fu)
 
     def _report_file(url, label, sev, via=""):
         if url in seen:
@@ -211,7 +269,9 @@ def main() -> int:
         })
 
     # ---- directories: detect listing + enumerate files ----
-    for d in dirs[:25]:
+    # Cap raised to fit the content-discovery wordlist alongside discovered
+    # dirs; the request budget below is the real limiter.
+    for d in dirs[:45]:
         r = _get(sess, d, budget)
         if r is None:
             continue
@@ -232,7 +292,9 @@ def main() -> int:
             continue
         label, sev = cls
         r = _get(sess, u, budget)
-        if r is not None and r.status_code == 200 and int(r.headers.get("content-length", "1") or "1") != 0:
+        if (r is not None and r.status_code == 200
+                and int(r.headers.get("content-length", "1") or "1") != 0
+                and not _is_app_shell(r)):
             _report_file(u, label, sev)
             continue
         if r is not None and r.status_code in _BLOCK:        # blocked by filter → try bypass
@@ -240,7 +302,7 @@ def main() -> int:
                 for ae in _ALLOWED_EXT:
                     cand = f"{u}{nb}.{ae}"
                     rb = _get(sess, cand, budget)
-                    if rb is not None and rb.status_code == 200:
+                    if rb is not None and rb.status_code == 200 and not _is_app_shell(rb):
                         _report_file(cand, label, "high" if sev in ("low", "medium") else sev,
                                      via=f"{nb}.{ae}")
                         break

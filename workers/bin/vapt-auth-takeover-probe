@@ -97,6 +97,19 @@ def main() -> int:
         print(json.dumps({"findings": [], "trace": [], "note": "no change-password endpoint discovered"}))
         return 0
 
+    # Dedup (preserving order) and rank exact change/update-password endpoints
+    # ahead of reset-password so the strongest takeover candidate is never
+    # crowded out of the per-run cap by phantom or weaker password endpoints.
+    _seen_cp: set[str] = set()
+    _ordered: list[str] = []
+    for _cp in chpws:
+        if _cp not in _seen_cp:
+            _seen_cp.add(_cp)
+            _ordered.append(_cp)
+    _CHANGE_RE = re.compile(r"(change[-_]?password|password[-_]?change|update[-_]?password)",
+                            re.IGNORECASE)
+    chpws = sorted(_ordered, key=lambda u: 0 if _CHANGE_RE.search(urlparse(u).path) else 1)
+
     sess = _s()
     if args.insecure:
         sess.verify = False
@@ -136,7 +149,7 @@ def main() -> int:
     auth = {"Authorization": f"Bearer {token}"}
 
     # 2. attempt change-password WITHOUT current, GET then POST
-    for cp in chpws[:4]:
+    for cp in chpws[:8]:
         for how in ("get_qs", "post_json"):
             if how == "get_qs":
                 r = req("GET", cp + "?" + urlencode({"new": pw_new, "repeat": pw_new}), headers=auth)
