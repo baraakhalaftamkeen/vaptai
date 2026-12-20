@@ -162,7 +162,34 @@ def main() -> int:
 
     # ---- BODY selector injection (mass effect) — write, gated ----
     if args.mode == "read_write":
+        # Candidate set: discovered URLs already ending in a mutable collection
+        # word, PLUS synthesized <root>/<mutable-word> under discovered REST
+        # roots. Mongo sub-collections like `.../reviews` are addressed from a
+        # templated client path (`rest/products/${id}/reviews`) that endpoint
+        # discovery cannot capture literally, so we expand the roots with the
+        # SAME mutable vocabulary _MUTABLE already encodes (a convention list,
+        # not an app-specific path). Dead candidates simply 404 — a finding is
+        # emitted only on a confirmed affected-row delta.
+        _MUTABLE_WORDS = ("reviews", "comments", "ratings", "feedbacks",
+                          "messages", "notes", "posts", "entries")
+        body_targets: list[str] = []
+        _roots: list[str] = []
         for u in urls[:50]:
+            p = urlparse(u.split("?")[0])
+            segs = [s for s in p.path.split("/") if s]
+            if segs and _MUTABLE.search(segs[-1]):
+                body_targets.append(u.split("?")[0])
+            # collect api/rest roots (strip a trailing id) for expansion
+            if segs and segs[0].lower() in ("api", "rest"):
+                rsegs = segs[:-1] if _ID_SEG.match(segs[-1]) else segs
+                if 1 <= len(rsegs) <= 3:
+                    _roots.append(f"{p.scheme}://{p.netloc}/" + "/".join(rsegs))
+        for root in list(dict.fromkeys(_roots))[:12]:
+            for w in _MUTABLE_WORDS:
+                cand = f"{root}/{w}"
+                if cand not in body_targets:
+                    body_targets.append(cand)
+        for u in list(dict.fromkeys(body_targets))[:60]:
             p = urlparse(u.split("?")[0])
             segs = [s for s in p.path.split("/") if s]
             if not segs or not _MUTABLE.search(segs[-1]):

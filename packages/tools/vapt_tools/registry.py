@@ -1115,6 +1115,16 @@ _SHIPPED_NOSQL_BODY_PROBE_BIN = os.path.join(
     "workers", "bin", "vapt-nosql-body-probe",
 )
 
+_SHIPPED_API_EXPOSURE_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-api-exposure-probe",
+)
+
+_SHIPPED_JWT_FORGE_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-jwt-forge-probe",
+)
+
 _SHIPPED_AUTH_TAKEOVER_PROBE_BIN = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
     "workers", "bin", "vapt-auth-takeover-probe",
@@ -1307,6 +1317,66 @@ def _build_sensitive_file_probe(args: dict) -> list[str]:
     if not kept:
         raise ValueError("sensitive_file_probe: no in-scope urls to probe")
     cmd = [binary, "--target", target, "--urls", ",".join(kept)]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_jwt_forge_probe(args: dict) -> list[str]:
+    """Argv for the JWT signature-bypass probe (alg:none forgery). Loads a valid
+    bearer token from Redis and replays a forged alg:none token against protected
+    endpoints from `urls`. args: target (REQUIRED), urls (comma-sep), insecure."""
+    binary = os.environ.get("VAPT_JWT_FORGE_PROBE_BIN", _SHIPPED_JWT_FORGE_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    cmd = [binary, "--target", target]
+    urls_raw = str(args.get("urls", "")).strip()
+    if urls_raw:
+        _reject_option_like(urls_raw)
+        kept: list[str] = []
+        for u in urls_raw.split(","):
+            u = u.strip()
+            if not u.lower().startswith(("http://", "https://")):
+                continue
+            if urlparse(u).hostname != target:
+                continue
+            if u not in kept:
+                kept.append(u)
+            if len(kept) >= 60:
+                break
+        if kept:
+            cmd += ["--urls", ",".join(kept)]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_api_exposure_probe(args: dict) -> list[str]:
+    """Argv for the API-exposure probe (CORS misconfig, unauth config/version
+    disclosure, CAPTCHA-answer leak). args: target (REQUIRED), base_url, urls
+    (comma-sep discovered surface), insecure (bool). GET-only, read-only."""
+    binary = os.environ.get("VAPT_API_EXPOSURE_PROBE_BIN", _SHIPPED_API_EXPOSURE_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    cmd = [binary, "--target", target]
+    base_url = str(args.get("base_url", "")).strip()
+    if base_url:
+        _reject_option_like(base_url)
+        cmd += ["--base-url", base_url]
+    urls_raw = str(args.get("urls", "")).strip()
+    if urls_raw:
+        _reject_option_like(urls_raw)
+        kept: list[str] = []
+        for u in urls_raw.split(","):
+            u = u.strip()
+            if not u.lower().startswith(("http://", "https://")):
+                continue
+            if urlparse(u).hostname != target:
+                continue
+            if u not in kept:
+                kept.append(u)
+            if len(kept) >= 120:
+                break
+        if kept:
+            cmd += ["--urls", ",".join(kept)]
     if bool(args.get("insecure")):
         cmd.append("--insecure")
     return cmd
@@ -2961,6 +3031,42 @@ REGISTRY.register(
                     "low-priv session vs discovered collection/object endpoints, "
                     "owner-independent multi-tenant detection. mode=read (default) or "
                     "read_write (benign value-preserving PUT authz check). Requires approval.",
+    )
+)
+# jwt_forge_probe: JWT signature-bypass (alg:none / unsigned-token forgery).
+# Loads a valid bearer token, forges an alg:none token with the same payload and
+# an empty signature, and replays it against a signature-protected endpoint;
+# a 2xx proves the signature is not verified (full authentication bypass).
+# Differential confirmation (valid 2xx / anon+garbage 401 / forged 2xx).
+REGISTRY.register(
+    ToolSpec(
+        id="jwt_forge_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_jwt_forge_probe,
+        timeout_s=120,
+        description="JWT signature-bypass probe — forges an alg:none / empty-signature "
+                    "token and replays it against a signature-protected endpoint; "
+                    "confirms when a public/always-200 endpoint cannot. Requires approval.",
+    )
+)
+# api_exposure_probe: CORS misconfiguration, unauthenticated config/version
+# disclosure, and CAPTCHA-answer leak — three lightweight API-surface checks the
+# injection/BOLA tiers don't cover. GET-only, discovery-driven, read-only.
+REGISTRY.register(
+    ToolSpec(
+        id="api_exposure_probe",
+        version="1.0",
+        policy_class=PolicyClass.P1_LOW_IMPACT,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_api_exposure_probe,
+        timeout_s=120,
+        description="API-exposure probe — CORS misconfiguration (wildcard/reflected "
+                    "origin + credentials), unauthenticated config/version disclosure, "
+                    "and CAPTCHA-answer leak. GET-only, read-only.",
     )
 )
 # sensitive_file_probe: directory listings, confidential/backup/secret files, and the
