@@ -179,11 +179,19 @@ def main() -> int:
             segs = [s for s in p.path.split("/") if s]
             if segs and _MUTABLE.search(segs[-1]):
                 body_targets.append(u.split("?")[0])
-            # collect api/rest roots (strip a trailing id) for expansion
+            # collect api/rest roots for expansion. A Mongo sub-collection like
+            # products/reviews hangs off the PARENT resource via a templated
+            # products/${id}/reviews path that discovery captures only as
+            # /rest/products or /rest/products/search — so emit every prefix
+            # (depth 2..3) as a root, not just the full path. This yields
+            # /rest/products from a discovered /rest/products/search, which the
+            # 2026-12-20 run needed to reach /rest/products/reviews. Prefixes of
+            # the discovered path only — still convention-based, no app path.
             if segs and segs[0].lower() in ("api", "rest"):
                 rsegs = segs[:-1] if _ID_SEG.match(segs[-1]) else segs
-                if 1 <= len(rsegs) <= 3:
-                    _roots.append(f"{p.scheme}://{p.netloc}/" + "/".join(rsegs))
+                for _depth in range(2, min(len(rsegs), 3) + 1):
+                    _roots.append(
+                        f"{p.scheme}://{p.netloc}/" + "/".join(rsegs[:_depth]))
         for root in list(dict.fromkeys(_roots))[:12]:
             for w in _MUTABLE_WORDS:
                 cand = f"{root}/{w}"

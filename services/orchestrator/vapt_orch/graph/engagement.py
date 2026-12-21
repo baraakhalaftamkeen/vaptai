@@ -7528,12 +7528,28 @@ def build_engagement_graph(
         if web_credentials.get_web_cookie(scope.run_id):
             _nq_urls: list[str] = []
             for _base in _auth_bases[:3]:
-                for _u in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=60):
+                for _u in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=120):
                     if _u not in _nq_urls:
                         _nq_urls.append(_u)
+            # Rank REST resource-collection roots first so the probe's root-based
+            # synthesis (<root>/reviews, …) sees real resources like /rest/products
+            # — the 2026-12-20 run fed only generic routes (data-export, profile,
+            # login) and never synthesized /rest/products/reviews. Same convention
+            # ranking BOLA uses; no app-specific path hardcoded.
+            import re as _re_nq
+            _nq_res_re = _re_nq.compile(
+                r"^/(?:api|rest)/[A-Za-z][A-Za-z0-9_-]{1,40}(?:/[A-Za-z0-9_-]{1,40}){0,2}/?$")
+
+            def _nq_rank(_u: str) -> int:
+                try:
+                    from urllib.parse import urlparse as _upnq
+                    return 0 if _nq_res_re.match(_upnq(_u).path or "") else 1
+                except Exception:
+                    return 1
+            _nq_urls.sort(key=_nq_rank)
             if _nq_urls:
                 plan.append(("nosql_body_probe",
-                             {"target": scope.target, "urls": ",".join(_nq_urls[:120]),
+                             {"target": scope.target, "urls": ",".join(_nq_urls[:150]),
                               "mode": "read_write"},
                              "webvuln-nosqlbody-0"))
 
