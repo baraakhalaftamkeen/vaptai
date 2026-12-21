@@ -31,6 +31,10 @@ _TOOL_PREFIXES = (
     "dom_xss_probe", "stored_xss_probe", "idor_probe", "weak_cred_probe",
     "sqli_detect", "web_param_probe", "ssti_detect", "sstimap", "dalfox", "wapiti",
     "nuclei", "nikto",
+    # webvuln probes (JSON-finding normalizer prepends "<tool>: <type> at <url>")
+    "rest_bola_probe", "mass_assign_probe", "jwt_forge_probe", "api_exposure_probe",
+    "sensitive_file_probe", "auth_takeover_probe", "domxss_verify_probe",
+    "nosql_body_probe", "url_fetch_probe", "yaml_deser_probe", "xxe_probe",
 )
 
 # severity: calibrated default. Use the LOWEST honest rating — enrichment/validate can
@@ -364,6 +368,213 @@ CATALOG: dict[str, dict] = {
                        "endpoint authenticates with bearer tokens (no ambient cookies).",
         "recommendation": "Use anti-CSRF tokens or SameSite cookies for cookie-authenticated, state-changing requests.",
         "cwe": ["CWE-352"], "owasp": ["OWASP A01:2021"],
+    },
+
+    # --- REST / API authorization (rest_bola_probe) --------------------------------
+    "bola_collection": {
+        "severity": "high",
+        "title": "Broken object-level authorization — collection readable by any user",
+        "description": "A REST collection endpoint returns every record to any authenticated (or "
+                       "unauthenticated) caller, instead of only the rows the caller owns. This is the "
+                       "OWASP API1 “BOLA” class and typically exposes other users' data wholesale.",
+        "recommendation": "Enforce per-object ownership on every read: scope collection queries to the "
+                          "authenticated principal and return 403/empty for records they do not own.",
+        "cwe": ["CWE-639", "CWE-285"], "owasp": ["OWASP API1:2023", "OWASP A01:2021"],
+    },
+    "bola_object": {
+        "severity": "high",
+        "title": "Broken object-level authorization — another user's record accessible (IDOR)",
+        "description": "An object endpoint returns a record belonging to a different user when its "
+                       "identifier is changed, with no ownership check (insecure direct object reference).",
+        "recommendation": "Verify the authenticated principal owns (or is explicitly authorized for) the "
+                          "requested object id on every request; do not rely on unguessable ids.",
+        "cwe": ["CWE-639"], "owasp": ["OWASP API1:2023", "OWASP A01:2021"],
+    },
+    "bola_write": {
+        "severity": "critical",
+        "title": "Broken object-level authorization — another user's record modifiable",
+        "description": "A write endpoint lets a caller modify a record owned by a different user by "
+                       "changing its identifier, with no ownership enforcement.",
+        "recommendation": "Enforce object ownership on every write (PUT/PATCH/POST) and reject updates "
+                          "to objects the authenticated principal does not own.",
+        "cwe": ["CWE-639", "CWE-285"], "owasp": ["OWASP API1:2023", "OWASP A01:2021"],
+    },
+    "bola_delete": {
+        "severity": "critical",
+        "title": "Broken object-level authorization — another user's record deletable",
+        "description": "A delete endpoint removes a record owned by a different user when its identifier "
+                       "is changed, with no ownership check — a destructive IDOR.",
+        "recommendation": "Enforce object ownership on DELETE and reject deletion of objects the "
+                          "authenticated principal does not own.",
+        "cwe": ["CWE-639"], "owasp": ["OWASP API1:2023", "OWASP A01:2021"],
+    },
+    "unauth_data_exposure": {
+        "severity": "high",
+        "title": "Sensitive data exposed without authentication",
+        "description": "An endpoint returns records containing sensitive fields (e.g. emails, tokens, "
+                       "account references) to callers with no authentication at all.",
+        "recommendation": "Require authentication and authorization before returning any sensitive "
+                          "record; remove sensitive fields from anonymous responses.",
+        "cwe": ["CWE-200", "CWE-306"], "owasp": ["OWASP API1:2023", "OWASP A01:2021"],
+    },
+
+    # --- Mass assignment / object property auth (mass_assign_probe) -----------------
+    "mass_assignment": {
+        "severity": "critical",
+        "title": "Mass assignment — privileged field accepted (privilege escalation)",
+        "description": "The API binds request body fields directly to the data model, so a client can "
+                       "set a field it should not control (e.g. role/isAdmin) and escalate privileges.",
+        "recommendation": "Bind only an explicit allow-list of client-settable fields; never trust "
+                          "client-supplied privileged attributes (role, isAdmin, owner, price).",
+        "cwe": ["CWE-915"], "owasp": ["OWASP API3:2023", "OWASP A08:2021"],
+    },
+
+    # --- Authentication (auth_bypass_probe / auth_takeover_probe) -------------------
+    "auth_bypass": {
+        "severity": "critical",
+        "title": "Authentication bypass",
+        "description": "Authentication can be bypassed, letting a caller obtain an authenticated session "
+                       "or access protected functionality without valid credentials.",
+        "recommendation": "Enforce authentication server-side on every protected route; parameterize "
+                          "login queries and reject tautology/injection inputs.",
+        "cwe": ["CWE-287"], "owasp": ["OWASP A07:2021"],
+    },
+    "sqli_auth_bypass": {
+        "severity": "critical",
+        "title": "SQL injection authentication bypass",
+        "description": "A SQL injection tautology in the login query returns a valid session/JWT without "
+                       "correct credentials — the login SQL concatenates user input unescaped.",
+        "recommendation": "Use parameterized queries for authentication; never build the login query by "
+                          "string concatenation. Add WAF/rate-limiting as defense in depth.",
+        "cwe": ["CWE-89", "CWE-287"], "owasp": ["OWASP A03:2021", "OWASP A07:2021"],
+    },
+    "password_change_without_current": {
+        "severity": "high",
+        "title": "Password change without current password (account takeover)",
+        "description": "The change-password endpoint does not require the current password, so anyone "
+                       "with a session (or a CSRF foothold) can set a new password and take over the account.",
+        "recommendation": "Require and verify the current password (or a re-authentication step) before "
+                          "accepting a password change.",
+        "cwe": ["CWE-620", "CWE-640"], "owasp": ["OWASP A07:2021"],
+    },
+
+    # --- JWT / token (jwt_forge_probe) ---------------------------------------------
+    "jwt_signature_not_verified": {
+        "severity": "critical",
+        "title": "JWT signature not verified (forged token accepted)",
+        "description": "The server accepts a JWT whose signature it does not verify (e.g. the "
+                       "“alg:none” algorithm or an unchecked signature), so any attacker can forge a "
+                       "token for any user, including an administrator.",
+        "recommendation": "Verify the JWT signature with a fixed server-side algorithm and key; reject "
+                          "“none” and any algorithm the server did not issue.",
+        "cwe": ["CWE-347"], "owasp": ["OWASP A02:2021", "OWASP A07:2021"],
+    },
+
+    # --- API information exposure (api_exposure_probe) ------------------------------
+    "config_disclosure": {
+        "severity": "high",
+        "title": "Application configuration disclosed",
+        "description": "An endpoint returns the application's configuration (feature flags, internal "
+                       "settings, sometimes secrets) to an unauthorized caller.",
+        "recommendation": "Restrict configuration endpoints to administrators; never expose secrets or "
+                          "internal settings to anonymous/low-privilege callers.",
+        "cwe": ["CWE-200"], "owasp": ["OWASP A05:2021"],
+    },
+    "version_disclosure": {
+        "severity": "low",
+        "title": "Software version disclosed",
+        "description": "An endpoint discloses the exact application/framework version, which helps an "
+                       "attacker match known CVEs to the target.",
+        "recommendation": "Suppress precise version strings in responses where they are not required.",
+        "cwe": ["CWE-200"], "owasp": ["OWASP A05:2021"],
+    },
+    "cors_misconfiguration": {
+        "severity": "medium",
+        "title": "CORS misconfiguration (overly permissive)",
+        "description": "The CORS policy reflects arbitrary origins or uses a wildcard, which (especially "
+                       "with credentials allowed) lets a malicious site read authenticated responses.",
+        "recommendation": "Allow only an explicit list of trusted origins; never reflect the Origin "
+                          "header with Access-Control-Allow-Credentials: true.",
+        "cwe": ["CWE-942"], "owasp": ["OWASP A05:2021"],
+    },
+    "captcha_answer_disclosure": {
+        "severity": "medium",
+        "title": "CAPTCHA answer disclosed in response",
+        "description": "The server returns the CAPTCHA's expected answer in its response, defeating the "
+                       "CAPTCHA entirely and enabling automation of the protected action.",
+        "recommendation": "Keep the CAPTCHA answer server-side only; verify it server-side and never "
+                          "include it in any response body.",
+        "cwe": ["CWE-200", "CWE-804"], "owasp": ["OWASP A04:2021"],
+    },
+
+    # --- File exposure / traversal (sensitive_file_probe) --------------------------
+    "sensitive_file_exposure": {
+        "severity": "high",
+        "title": "Sensitive file exposed",
+        "description": "A sensitive file (backup, key store, credentials, internal document) is "
+                       "retrievable over HTTP without authorization.",
+        "recommendation": "Remove sensitive files from the web root; require authorization and return "
+                          "404/403 for them; audit static-file serving.",
+        "cwe": ["CWE-538", "CWE-200"], "owasp": ["OWASP A05:2021"],
+    },
+    "path_traversal_nullbyte": {
+        "severity": "high",
+        "title": "Path traversal via null-byte / double-extension bypass",
+        "description": "A file-serving route can be tricked into returning an unintended file using a "
+                       "null-byte or appended-extension trick that bypasses its extension filter.",
+        "recommendation": "Canonicalize and validate requested paths against an allow-list; reject "
+                          "null bytes and traversal sequences; serve only from a fixed directory.",
+        "cwe": ["CWE-22"], "owasp": ["OWASP A01:2021", "OWASP A03:2021"],
+    },
+    "directory_listing": {
+        "severity": "medium",
+        "title": "Directory listing enabled",
+        "description": "A directory with no index file returns an auto-generated listing, exposing the "
+                       "names of files that were not meant to be enumerated.",
+        "recommendation": "Disable directory auto-indexing on the web server and require an explicit "
+                          "index for directories that should be browsable.",
+        "cwe": ["CWE-548"], "owasp": ["OWASP A05:2021"],
+    },
+
+    # --- Server-side request / file fetch (url_fetch_probe / ssrf_probe) -----------
+    "lfi": {
+        "severity": "critical",
+        "title": "Local file inclusion via server-side URL fetch (file://)",
+        "description": "A server-side URL-fetch field accepts a file:// URL and returns local file "
+                       "contents (e.g. /etc/passwd), disclosing arbitrary files on the host.",
+        "recommendation": "Allow only http(s) and an explicit host allow-list for server-side fetches; "
+                          "reject file://, gopher:// and internal addresses.",
+        "cwe": ["CWE-98", "CWE-73"], "owasp": ["OWASP A10:2021", "OWASP A03:2021"],
+    },
+    "lfi_file_scheme": {"alias": "lfi"},
+    "ssrf_lfi_surface": {
+        "severity": "medium",
+        "title": "Server-side URL fetch without scheme/host validation (SSRF/LFI surface)",
+        "description": "A field is fetched server-side and accepts dangerous values that a bogus scheme "
+                       "is rejected for, indicating missing validation — an SSRF/LFI surface pending OOB proof.",
+        "recommendation": "Validate the scheme and resolved host of any server-fetched URL against an "
+                          "allow-list; block internal/loopback addresses and non-http schemes.",
+        "cwe": ["CWE-918"], "owasp": ["OWASP A10:2021"],
+    },
+    "nosql_injection": {
+        "severity": "critical",
+        "title": "NoSQL injection",
+        "description": "A request field accepts NoSQL query operators (e.g. {\"$ne\": …}) that reach the "
+                       "database, letting an attacker alter query logic to read or modify data in bulk.",
+        "recommendation": "Reject object/operator values where a scalar is expected; cast and validate "
+                          "types server-side; use a strict query builder.",
+        "cwe": ["CWE-943"], "owasp": ["OWASP A03:2021"],
+    },
+
+    # --- Error handling (api_audit_probe) ------------------------------------------
+    "server_error_unhandled": {
+        "severity": "low",
+        "title": "Unhandled server error (stack trace / 500)",
+        "description": "An endpoint returns an unhandled 500 error, sometimes leaking a stack trace or "
+                       "internal details, and indicating missing input handling.",
+        "recommendation": "Handle errors gracefully, return generic error responses, and suppress stack "
+                          "traces/internal details in production.",
+        "cwe": ["CWE-209", "CWE-755"], "owasp": ["OWASP A05:2021"],
     },
 }
 

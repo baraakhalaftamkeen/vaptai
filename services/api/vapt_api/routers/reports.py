@@ -121,6 +121,46 @@ def regenerate_report(
     return _out(report)
 
 
+class ReportBuildRequest(BaseModel):
+    include_finding_ids: list[str] | None = None
+    severities: list[str] | None = None
+    title: str | None = None
+    summary: str | None = None
+    remediation: str | None = None
+
+
+@router.post("/{run_id}/report/build", response_model=ReportOut)
+def build_report_selection(
+    run_id: str,
+    body: ReportBuildRequest,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> ReportOut:
+    """Build a new draft report from a chosen subset of findings (the report wizard).
+
+    `include_finding_ids` selects exactly which findings go in; `severities` filters by
+    calibrated severity. Both None = every finding (same as regenerate). Narrative text
+    (summary/remediation) is carried from the previous report unless overridden."""
+    run, project_id = _run_project(db, run_id)
+    require_project_role(project_id, user, Role.ANALYST, Role.LEAD)
+    prev = _latest(db, run_id)
+    include = set(body.include_finding_ids) if body.include_finding_ids is not None else None
+    sevs = set(body.severities) if body.severities else None
+    report = build_and_store(
+        db, run_id,
+        summary=(body.summary if body.summary is not None else (prev.summary if prev else "")),
+        remediation=(body.remediation if body.remediation is not None
+                     else (prev.remediation if prev else "")),
+        generated_by=f"wizard:{user.id}",
+        title=(body.title or (prev.title if prev else "Assessment report")),
+        include_ids=include,
+        severities=sevs,
+    )
+    db.commit()
+    db.refresh(report)
+    return _out(report)
+
+
 class SignoffResult(ReportOut):
     pass
 

@@ -6693,6 +6693,16 @@ def build_engagement_graph(
                 if not any(h in _lp_fb for h in ("/register", "/signup",
                            "/sign-up", "/sign_up", "/create-account",
                            "/create_account", "/join")):
+                    # Discovered collection URLs to harvest real user emails from (the probe
+                    # also self-harvests the convention /api/Users), so weak-password attempts
+                    # target real accounts (e.g. admin@…:admin123), not guessed usernames.
+                    _hv_urls: list[str] = []
+                    try:
+                        from urllib.parse import urlparse as _up_hv
+                        _lb = f"{_up_hv(_login_fb).scheme}://{_up_hv(_login_fb).netloc}"
+                        _hv_urls = phases.discovered_endpoint_urls(db, scope, base_url=_lb, cap=40)
+                    except Exception:
+                        _hv_urls = []
                     plan.append(("weak_cred_probe", {
                         "target": scope.target,
                         "url": _login_fb,
@@ -6700,6 +6710,7 @@ def build_engagement_graph(
                         "password_field": "password",
                         "extra_fields": "",
                         "content_type": "json",
+                        "harvest_urls": ",".join(_hv_urls[:12]),
                     }, "webvuln-weakcred-0"))
                     _wcp_dispatched += 1
         if _wcp_dispatched and scope.run_id not in _wcp_logged:
@@ -7088,6 +7099,13 @@ def build_engagement_graph(
             plan.append((
                 "stored_xss_probe", _args,
                 f"webvuln-storedxss-{_stored_xss_idx}",
+            ))
+            # Also run the HEADLESS verifier on the same pair: for SPA apps the stored
+            # content renders client-side, so server-reflection misses it — the verifier
+            # submits then renders the view in real Chrome and confirms on sink execution.
+            plan.append((
+                "stored_xss_verify_probe", dict(_args),
+                f"webvuln-storedxssverify-{_stored_xss_idx}",
             ))
             _stored_xss_idx += 1
             return True
@@ -9370,10 +9388,13 @@ def build_engagement_graph(
         # node ran this early (before webvuln), so only the handful of findings that
         # existed then were covered; the bulk are created later in webvuln/attack. Re-run
         # here, where every finding exists, so titles/descriptions/severity are correct in
-        # the final findings list and the report. Deterministic for all; LLM refines top-N.
+        # the final findings list and the report. Deterministic for all; the LLM writes a
+        # clear human title/description for EVERY finding (operator choice) — cap via
+        # VAPT_REPORT_LLM_ENRICH_MAX (default 500 ≈ all). The reporting model is slow, so
+        # this adds time at the end of the run in exchange for clean, CVE-aware findings.
         try:
             from vapt_agents import enrichment as _enr
-            _llm_max = int(os.environ.get("VAPT_VALIDATE_LLM_ENRICH_MAX", "10"))
+            _llm_max = int(os.environ.get("VAPT_REPORT_LLM_ENRICH_MAX", "500"))
             _cal = _enr.calibrate_run(db, scope.run_id, gateway=gateway, llm_max=_llm_max)
             ledger.record_event(db, scope.run_id, "report.calibrated", _cal)
         except Exception as _exc:

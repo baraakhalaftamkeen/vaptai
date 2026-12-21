@@ -26,6 +26,7 @@ import {
   ShortId,
   StatusTag,
 } from "@/components/ui";
+import { ReportWizard } from "./ReportWizard";
 
 /* -------------------------------------------------------------------------- */
 /*  Constants                                                                  */
@@ -74,7 +75,7 @@ function groupFindings(findings: Finding[]): { key: string; severity: string; it
   const map = new Map<string, Finding[]>();
   const order: string[] = [];
   for (const f of sorted) {
-    const k = groupKey(f.title);
+    const k = groupKey(f.enrichment?.human_title || f.title);
     if (!map.has(k)) {
       map.set(k, []);
       order.push(k);
@@ -1667,13 +1668,14 @@ function SkillsUsedTab({ runId }: { runId: string }) {
 /*  Report panel                                                               */
 /* -------------------------------------------------------------------------- */
 
-function ReportPanel({ runId, active = false, runStatus = "", findingCount = 0 }: {
-  runId: string; active?: boolean; runStatus?: string; findingCount?: number;
+function ReportPanel({ runId, active = false, runStatus = "", findingCount = 0, findings = [] }: {
+  runId: string; active?: boolean; runStatus?: string; findingCount?: number; findings?: Finding[];
 }) {
   const [report, setReport] = useState<Report | null>(null);
   const [absent, setAbsent] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [wizardOpen, setWizardOpen] = useState(false);
 
   const load = useCallback(() => {
     api
@@ -1703,20 +1705,32 @@ function ReportPanel({ runId, active = false, runStatus = "", findingCount = 0 }
   }
 
   return (
+   <>
     <Panel
       title="Report"
       meta={report ? report.status : undefined}
       action={
-        report ? (
-          <a
-            href={api.reportDownloadUrl(runId, "html")}
-            target="_blank"
-            rel="noreferrer"
-            className="text-xs text-primary hover:underline"
-          >
-            Open full report
-          </a>
-        ) : undefined
+        <div className="flex items-center gap-3">
+          {findings.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setWizardOpen(true)}
+              className="text-xs text-primary hover:underline"
+            >
+              Report wizard
+            </button>
+          )}
+          {report && (
+            <a
+              href={api.reportDownloadUrl(runId, "html")}
+              target="_blank"
+              rel="noreferrer"
+              className="text-xs text-primary hover:underline"
+            >
+              Open full report
+            </a>
+          )}
+        </div>
       }
     >
       {absent && !report ? (
@@ -1768,6 +1782,15 @@ function ReportPanel({ runId, active = false, runStatus = "", findingCount = 0 }
         </div>
       )}
     </Panel>
+    {wizardOpen && (
+      <ReportWizard
+        runId={runId}
+        findings={findings}
+        onClose={() => setWizardOpen(false)}
+        onBuilt={(r) => { setReport(r); setAbsent(false); }}
+      />
+    )}
+   </>
   );
 }
 
@@ -1975,7 +1998,7 @@ export default function RunPage({ params }: { params: Promise<{ id: string }> })
 
       {tab === "overview" && (
         <div className="space-y-4">
-          <ReportPanel runId={id} active={active} runStatus={status} findingCount={findings.length} />
+          <ReportPanel runId={id} active={active} runStatus={status} findingCount={findings.length} findings={findings} />
 
           <Panel title="Findings" meta={findings.length ? `${findings.length}` : undefined}>
             {findings.length === 0 ? (

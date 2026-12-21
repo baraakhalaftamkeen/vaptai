@@ -39,6 +39,7 @@ except Exception:                                                   # pragma: no
     _framework_refs_for_tools = None  # type: ignore[assignment]
 
 SEVERITY_ORDER = ["critical", "high", "medium", "low", "info"]
+_SEV_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
 _MODE_LABEL = {"black_box": "Black Box", "gray_box": "Gray Box", "white_box": "White Box"}
 _TYPE_LABEL = {"web": "Web Application", "network": "Network Infrastructure", "source": "Source Code"}
 _SEV_COLOR = {
@@ -155,8 +156,11 @@ class ReportData:
     overall_risk: str = "info"
 
 
-def _extract_cvss(obs: list, severity: str) -> float:
-    """Extract CVSS score from observation details, or approximate from severity."""
+def _extract_cvss(obs: list, severity: str) -> float | None:
+    """Return a REAL CVSS base score from the observation detail, or None when none was
+    measured. We no longer fabricate a per-severity number (every finding showing 7.5/9.5
+    was misleading) — the report renders '—' when there is no real score, and the severity
+    column carries the rating."""
     for o in obs:
         d = o.detail if hasattr(o, "detail") else (o.get("detail") if isinstance(o, dict) else {})
         if isinstance(d, dict):
@@ -166,10 +170,22 @@ def _extract_cvss(obs: list, severity: str) -> float:
                     return float(cvss)
                 except (ValueError, TypeError):
                     pass
-    return _CVSS_FROM_SEV.get(severity, 0.0)
+    return None
 
 
-def gather(db: Session, run_id: str) -> ReportData:
+def _cvss_cell(cvss) -> str:
+    """CVSS value for a report cell: the real score, or '—' when none was measured."""
+    try:
+        return f"{float(cvss):.1f}" if cvss is not None else "—"
+    except (ValueError, TypeError):
+        return "—"
+
+
+def gather(db: Session, run_id: str, *, include_ids: set[str] | None = None,
+           severities: set[str] | None = None) -> ReportData:
+    """Assemble report data for a run. When `include_ids` is given, only those findings are
+    included (the report wizard's per-finding selection); when `severities` is given, only
+    findings at those calibrated severities are included. None = all (the default)."""
     from vapt_persistence.models import ScopeVersion
     run = db.get(Run, run_id)
     eng = db.get(Engagement, run.engagement_id) if run else None
@@ -198,13 +214,37 @@ def gather(db: Session, run_id: str) -> ReportData:
     by_sev: dict[str, list[dict]] = {s: [] for s in SEVERITY_ORDER}
     status_counts: dict[str, int] = {}
     for f in findings:
+        # Report-wizard selection: skip findings the user excluded / filtered out by severity.
+        if include_ids is not None and f.id not in include_ids:
+            continue
+        if severities is not None and (f.severity or "info") not in severities:
+            continue
         obs = db.execute(
             select(FindingObservation).where(FindingObservation.finding_id == f.id)
         ).scalars().all()
         # Drop 'no issue detected' probe placeholders — coverage noise, not findings.
         if _finding_catalog.is_noise_placeholder(f.title or "", obs[0].detail if obs else None):
             continue
+        # Drop findings an analyst marked as a false positive (triage or the report wizard).
+        if str(getattr(f, "resolution_status", "") or "") == "false_positive" \
+                or str(f.status or "") == "false_positive":
+            continue
+        _detail0 = obs[0].detail if obs else None
+        _ftype, _entry = _finding_catalog.lookup(f.title, _detail0)
         sev = f.severity if f.severity in by_sev else "info"
+        # Apply the catalog severity FLOOR at render time too, so a report built before the
+        # finding is re-enriched still shows a correctly-rated (never under-rated) severity.
+        if _entry and _entry.get("severity") in by_sev:
+            if _SEV_RANK.get(_entry["severity"], 0) > _SEV_RANK.get(sev, 0):
+                sev = _entry["severity"]
+        # Exclude info-severity records from the client report. After the floor above a real
+        # typed finding has already been promoted out of 'info'; what remains is coverage
+        # noise and low-value scanner/tech banners ("canary not reflected", "no vuln
+        # signature matched", "Owasp Juice Shop Detected", "robots.txt File Detected", …)
+        # that belong in the ledger/discovery view, not the findings report. is_noise_placeholder
+        # misses many of these, so this blanket info exclusion is the reliable cut.
+        if sev == "info":
+            continue
         source_tools = sorted({o.source_tool for o in obs if o.source_tool})
         if _framework_refs_for_tools and source_tools:
             try:
@@ -214,14 +254,26 @@ def gather(db: Session, run_id: str) -> ReportData:
         else:
             refs = {"mitre_attack": [], "cwe": [], "owasp": []}
         refs = _refine_refs_for_finding(f.title, refs)
+        # The catalog is the most accurate CWE/OWASP source (it knows the finding TYPE), so
+        # it overrides the tool-level refs when present (e.g. SQLi auth bypass → CWE-89/287,
+        # not the tool's CWE-203). MITRE tags from the tool refs are preserved.
+        if _entry:
+            if _entry.get("cwe"):
+                refs = {**refs, "cwe": list(_entry["cwe"])}
+            if _entry.get("owasp"):
+                refs = {**refs, "owasp": list(_entry["owasp"])}
         cvss_score = _extract_cvss(obs, sev)
         enr = f.enrichment if isinstance(f.enrichment, dict) else {}
         # Prefer the human title recorded by the validate/enrichment pass; fall back to the
         # catalog (so titles read clearly even for runs enriched before this existed).
         display_title = str(enr.get("human_title") or "").strip()
         if not display_title:
-            _ft, _ = _finding_catalog.lookup(f.title, obs[0].detail if obs else None)
-            display_title = _finding_catalog.human_title(_ft, f.title)
+            display_title = _finding_catalog.human_title(_ftype, f.title)
+        # Group identical finding TYPES together (all BOLA-object instances, all null-byte
+        # file reads, …) so the report shows one block with an affected-asset list instead
+        # of N near-duplicate blocks with divergent LLM titles. Fall back to the normalised
+        # title when there is no catalog type.
+        group_key = _ftype or _group_key(display_title)
         by_sev[sev].append({
             "title": display_title,
             "raw_title": f.title,
@@ -229,7 +281,9 @@ def gather(db: Session, run_id: str) -> ReportData:
             "severity": sev,
             "description": f.description or "",
             "enrichment": enr,
-            "group_key": _group_key(display_title),
+            "ftype": _ftype,
+            "catalog_title": (_entry.get("title") if _entry else ""),
+            "group_key": group_key,
             "observations": [{"source_tool": o.source_tool, "detail": o.detail or {}} for o in obs],
             "framework_refs": refs,
             "cvss": cvss_score,
@@ -275,7 +329,7 @@ def gather(db: Session, run_id: str) -> ReportData:
             gaps.append(f"{tool}: {reason}")
 
     counts = {
-        "total": len(findings),
+        "total": sum(len(v) for v in by_sev.values()),
         "confirmed": status_counts.get("confirmed", 0),
         "candidate": status_counts.get("candidate", 0),
         "inconclusive": status_counts.get("inconclusive", 0),
@@ -525,6 +579,10 @@ def _extract_evidence_blocks(f: dict) -> str:
     for obs in f.get("observations", []):
         d = obs.get("detail", {}) or {}
         tool = obs.get("source_tool", "")
+        # Skip Burp replay-confirmation observations ({"ok": true, "via": "burp", …}) — they
+        # confirm the request was replayed, not what the finding is, and read as noise.
+        if tool == "burp_request" or (isinstance(d, dict) and d.get("via") == "burp"):
+            continue
         excerpt = d.get("excerpt") or d.get("response") or d.get("output") or ""
         url = d.get("url") or d.get("target_url") or d.get("endpoint") or ""
         method = d.get("method") or "GET"
@@ -574,7 +632,15 @@ def _extract_evidence_blocks(f: dict) -> str:
             rendered = True
 
         # Request/response trace captured by the probe (status codes, bytes,
-        # the sequence of requests that led to the finding).
+        # the sequence of requests that led to the finding). A probe's directory-walk
+        # enumeration ({url,status,listed} rows) is the tool's scan log, not evidence of
+        # THIS specific file/record — it was being attached to every file finding — so we
+        # drop a trace that is predominantly those enumeration rows.
+        def _is_walk_row(t) -> bool:
+            return isinstance(t, dict) and set(t.keys()) <= {"url", "status", "listed", "len"} \
+                and "url" in t and ("status" in t or "listed" in t)
+        if trace and sum(1 for t in trace if _is_walk_row(t)) > len(trace) / 2:
+            trace = []
         if trace:
             lines = []
             for t in trace[:25]:
@@ -660,14 +726,16 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
         fid = f"F-{idx:02d}"
         refs = f.get("framework_refs") or {}
         cwe = _cwe_label(refs)
-        cvss = f.get("cvss", 0.0)
-        title_cell = _e(f["title"]) + (f' <span class="muted">(×{n})</span>' if n > 1 else "")
+        # For a multi-instance group use the generic catalog title so the one block that
+        # covers several assets/records is not labelled with a single instance's wording.
+        block_title = (f.get("catalog_title") or f["title"]) if n > 1 else f["title"]
+        title_cell = _e(block_title) + (f' <span class="muted">(×{n})</span>' if n > 1 else "")
         summary_rows.append(
             f'<tr>'
             f'<td>{fid}</td>'
             f'<td>{title_cell}</td>'
             f'<td>{_e(f["severity"].capitalize())}</td>'
-            f'<td>{cvss:.1f}</td>'
+            f'<td>{_cvss_cell(f.get("cvss"))}</td>'
             f'<td>{cwe}</td>'
             f'<td>{_e(f.get("target_url") or "—")}</td>'
             f'</tr>'
@@ -1070,7 +1138,9 @@ def _render_finding_block(f: dict, idx: int, members: list[dict] | None = None) 
     members = members or [f]
     sev = f["severity"]
     sev_cls = f"sev-{sev}"
-    cvss = f.get("cvss", 0.0)
+    cvss_cell = _cvss_cell(f.get("cvss"))
+    # Generic catalog title for a multi-instance group (see summary table).
+    block_title = (f.get("catalog_title") or f["title"]) if len(members) > 1 else f["title"]
     refs = f.get("framework_refs") or {}
     cwe = _cwe_label(refs)
     owasp = _owasp_label(refs)
@@ -1115,13 +1185,28 @@ def _render_finding_block(f: dict, idx: int, members: list[dict] | None = None) 
     evidence_html = _extract_evidence_blocks(f)
     references_html = _build_references(refs)
 
+    # CVE references from enrichment (NVD link + advisory refs) — a clickable "read more".
+    cve_id = str(enr.get("cve_id") or "").strip()
+    cve_refs = [r for r in (enr.get("references") or []) if isinstance(r, str) and r.strip()]
+    cve_html = ""
+    if cve_id or cve_refs:
+        links = "".join(
+            f'<li><a href="{_e(u)}">{_e(u)}</a></li>' for u in cve_refs[:8]
+        )
+        head = f'<p class="finding-desc">Identifier: <strong>{_e(cve_id)}</strong></p>' if cve_id else ""
+        cve_html = (
+            '<p class="finding-section-title">CVE / advisory</p>'
+            f'{head}'
+            + (f'<ul class="finding-refs">{links}</ul>' if links else "")
+        )
+
     return (
         f'<div class="finding-block">'
-        f'<p class="finding-title">{_e(fid)}: {_e(f["title"])}</p>'
+        f'<p class="finding-title">{_e(fid)}: {_e(block_title)}</p>'
         f'{_render_chips(refs)}'
         f'<table class="finding-meta">'
         f'<tr><td>Severity</td><td><span class="{sev_cls}">{_e(sev.capitalize())}</span></td></tr>'
-        f'<tr><td>CVSS v3.1</td><td>{cvss:.1f}</td></tr>'
+        f'<tr><td>CVSS v3.1</td><td>{cvss_cell}</td></tr>'
         f'<tr><td>CWE</td><td>{cwe}</td></tr>'
         f'<tr><td>OWASP category</td><td>{owasp}</td></tr>'
         f'<tr><td>Affected asset</td><td>{asset_cell}</td></tr>'
@@ -1138,6 +1223,7 @@ def _render_finding_block(f: dict, idx: int, members: list[dict] | None = None) 
         f'<p class="finding-desc">{_e(impact)}</p>'
         f'<p class="finding-section-title">Recommendation</p>'
         f'<p class="finding-desc">{_e(recommendation)}</p>'
+        f'{cve_html}'
         f'<p class="finding-section-title">References</p>'
         f'{references_html}'
         f'</div>'
@@ -1146,19 +1232,22 @@ def _render_finding_block(f: dict, idx: int, members: list[dict] | None = None) 
 
 def build_and_store(db: Session, run_id: str, *, summary: str = "",
                     attack_paths: str = "", remediation: str = "",
-                    generated_by: str = "reporting-agent", title: str = "Assessment report"):
+                    generated_by: str = "reporting-agent", title: str = "Assessment report",
+                    include_ids: set[str] | None = None, severities: set[str] | None = None):
     """Gather the run's findings, render the HTML report, and persist a new draft Report
     row. Returns the Report. A re-run creates a new draft; a reviewer signs off a specific
-    report via the API, and finals are never overwritten."""
+    report via the API, and finals are never overwritten. `include_ids`/`severities` scope
+    the report to a wizard-chosen subset (None = all)."""
     from vapt_persistence.models import Report
 
-    data = gather(db, run_id)
+    data = gather(db, run_id, include_ids=include_ids, severities=severities)
     content = render_html(data, summary=summary, attack_paths=attack_paths,
                           remediation=remediation, title=title)
     report = Report(
         run_id=run_id, fmt="html", status="draft", title=title,
         summary=summary or "", remediation=remediation or "", content=content,
-        stats={"counts": data.counts, "coverage_gaps": data.coverage_gaps},
+        stats={"counts": data.counts, "coverage_gaps": data.coverage_gaps,
+               "selected": (sorted(include_ids) if include_ids is not None else None)},
         generated_by=generated_by,
     )
     db.add(report)

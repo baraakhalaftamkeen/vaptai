@@ -686,10 +686,19 @@ def _probe_ssrf_localhost(sess: _Session, base_url: str, pinned_param: str) -> l
         return body
 
     def _param_is_inert(param: str, body: str) -> bool:
-        """True when the param has no effect on the response (not SSRF)."""
+        """True when we cannot prove the param changed the response (⇒ NOT SSRF).
+
+        The self-referencing heuristic (two <html> / leading non-HTML) matches any
+        single-page app, so it only earns a finding with POSITIVE differential proof:
+        a successful control fetch whose body differs materially from the loopback
+        probe. If the control cannot be fetched (budget exhausted, reset) we CANNOT
+        prove the param is active, so we suppress — the 2026-12-21 run emitted a
+        /.env?fetch= false positive precisely because a missing control was treated
+        as 'plausibly active'. Real SSRF with a service banner / metadata leak still
+        fires via the signature branch, which does not depend on this control."""
         ctrl = _control_body(param)
         if ctrl is None:
-            return False  # control errored — param plausibly active, don't suppress
+            return True  # control unavailable — cannot prove activity, so suppress
         # Near-identical length ⇒ the loopback URL changed nothing.
         tol = max(32, int(0.02 * max(len(body), 1)))
         return abs(len(ctrl) - len(body)) <= tol

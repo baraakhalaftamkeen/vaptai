@@ -2435,7 +2435,7 @@ _PROOF_SOURCE_TOOLS = {"sstimap", "web_param_probe", "dalfox", "idor_probe",
                        "ssrf_probe", "access_control_probe", "rest_bola_probe",
                        "sensitive_file_probe", "mass_assign_probe", "nosql_body_probe",
                        "auth_takeover_probe", "url_fetch_probe", "domxss_verify_probe",
-                       "api_exposure_probe", "jwt_forge_probe",
+                       "api_exposure_probe", "jwt_forge_probe", "stored_xss_verify_probe",
                        "recon_agent.body_scanner"}
 
 # ---------------------------------------------------------------------------
