@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""API-exposure probe — three lightweight, high-signal API-surface checks that
+the injection/BOLA tiers don't cover:
+
+  1. CORS misconfiguration — reflect an attacker Origin and flag a wildcard
+     `Access-Control-Allow-Origin: *` or a reflected-origin ACAO, especially
+     with `Access-Control-Allow-Credentials: true` (cross-site credentialed
+     reads). Header-only, read-only.
+
+  2. Sensitive config / version disclosure — any discovered endpoint whose path
+     looks like a config/version/settings/application route and returns, WITHOUT
+     authentication, a JSON document carrying config-shaped keys (application,
+     config, version, secret, key, token, smtp, …). Flags unauthenticated
+     internal-config exposure (Juice Shop: /rest/admin/application-configuration,
+     /rest/admin/application-version).
+
+  3. CAPTCHA-answer leak — any discovered endpoint whose path looks like a
+     captcha/challenge route and returns the SOLUTION in its own response
+     (answer/solution/result alongside the challenge), which lets a client
+     auto-solve the anti-automation control (Juice Shop: /rest/captcha).
+
+Discovery-driven: operates on the supplied --urls (discovered surface) plus the
+--base-url for the CORS check. Path patterns are conventions, not app-specific
+paths. Emits the shared {findings, trace} shape. Bounded, in-scope only, GET-only,
+never raises (fail-safe empty).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from urllib.parse import urlparse
+
+try:
+    import requests
+except Exception as e:  # pragma: no cover
+    print(json.dumps({"error": f"requests not available: {e}", "findings": []}))
+    sys.exit(0)
+
+_UA = "vapt-api-exposure-probe/1.0 (authorized assessment)"
+_TIMEOUT = 10
+_EVIL_ORIGIN = "https://vapt-cors-probe.example"
+
+# Keyword appears ANYWHERE in the path (so /…/application-configuration and
+# /…/application-version both match); the content gate below is the real filter.
+_CONFIG_PATH_RE = re.compile(
+    r"(application-config|application-version|app-?config|app-?version|"
+    r"configuration|config|settings|build-?info|version|env|appinfo)",
+    re.IGNORECASE)
+_VERSION_PATH_RE = re.compile(r"version", re.IGNORECASE)
+_VERSION_VAL_RE = re.compile(r"\"version\"\s*:\s*\"?v?\d+\.\d+", re.IGNORECASE)
+_CONFIG_KEY_RE = re.compile(
+    r"\"(application|config|configuration|server|smtp|ftp|version|build|"
+    r"secret|secretkey|apikey|api_key|token|password|googleoauth|hmac|"
+    r"authentication|challenges?|ctf|database|db|redis)\"\s*:",
+    re.IGNORECASE)
+_CAPTCHA_PATH_RE = re.compile(r"/(captcha|challenge|antibot|recaptcha)(?:[/?]|$)",
+                              re.IGNORECASE)
+
+
+def _in_scope(target_host: str, url: str) -> bool:
+    try:
+        return (urlparse(url).hostname or "").lower() == (target_host or "").lower()
+    except Exception:
+        return False
+
+
+def _get(sess, url, budget, **kw):
+    if budget[0] <= 0:
+        return None
+    budget[0] -= 1
+    for _ in range(3):
+        try:
+            r = sess.get(url, timeout=_TIMEOUT, allow_redirects=False, **kw)
+            time.sleep(0.1)
+            return r
+        except Exception:
+            time.sleep(0.4)
+    return None
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--target", required=True)
+    ap.add_argument("--base-url", default="")
+    ap.add_argument("--urls", default="")
+    ap.add_argument("--insecure", action="store_true")
+    args = ap.parse_args()
+
+    host = urlparse(args.target if "://" in args.target else "//" + args.target).hostname or args.target
+    base_url = args.base_url.strip()
+    if base_url in ("", "__NONE__"):
+        base_url = f"https://{host}"
+
+    sess = requests.Session()
+    sess.headers.update({"User-Agent": _UA, "Accept": "*/*"})
+    if args.insecure:
+        sess.verify = False
+    try:
+        requests.packages.urllib3.disable_warnings()
+    except Exception:
+        pass
+
+    budget = [40]
+    findings: list[dict] = []
+    trace: list[dict] = []
+
+    urls = []
+    for u in (args.urls or "").split(","):
+        u = u.strip().split("#")[0]
+        if u.lower().startswith(("http://", "https://")) and _in_scope(host, u):
+            if u not in urls:
+                urls.append(u)
+
+    # ---- 1. CORS misconfiguration (header-only) ----
+    r = _get(sess, base_url + "/", budget, headers={"Origin": _EVIL_ORIGIN})
+    if r is not None:
+        acao = r.headers.get("Access-Control-Allow-Origin", "")
+        acac = r.headers.get("Access-Control-Allow-Credentials", "")
+        trace.append({"cors_base": base_url, "acao": acao, "acac": acac})
+        reflected = acao.strip() == _EVIL_ORIGIN
+        wildcard = acao.strip() == "*"
+        if reflected or wildcard:
+            creds = acac.strip().lower() == "true"
+            if reflected and creds:
+                sev, how = "high", (f"reflects arbitrary Origin ({_EVIL_ORIGIN}) "
+                                    f"WITH Access-Control-Allow-Credentials: true "
+                                    f"— any site can read credentialed responses")
+            elif reflected:
+                sev, how = "medium", f"reflects arbitrary Origin ({_EVIL_ORIGIN})"
+            else:
+                sev, how = ("medium" if creds else "low"), "wildcard Access-Control-Allow-Origin: *"
+            findings.append({
+                "type": "cors_misconfiguration", "severity": sev, "url": base_url + "/",
+                "param": "Origin", "confirmed": True,
+                "evidence": f"CORS {how} (ACAO={acao!r}, ACAC={acac!r}).",
+            })
+
+    # ---- 2. Sensitive config / version disclosure (unauth) ----
+    cfg_done = 0
+    for u in urls:
+        if cfg_done >= 12 or budget[0] <= 0:
+            break
+        if not _CONFIG_PATH_RE.search(urlparse(u).path or ""):
+            continue
+        cfg_done += 1
+        rr = _get(sess, u.split("?")[0], budget)   # UNAUTH (no cookie set)
+        if rr is None or rr.status_code != 200:
+            continue
+        ct = rr.headers.get("content-type", "").lower()
+        body = (rr.text or "")[:20000]
+        trace.append({"config_url": u, "status": rr.status_code, "ct": ct[:30]})
+        # Must be a JSON/config document (not the SPA HTML shell) with >=2
+        # config-shaped keys, so a catch-all 200 HTML page is not mistaken for
+        # exposed configuration.
+        if "<app-root" in body.lower() or "<!doctype html" in body.lower():
+            continue
+        if "json" not in ct and not body.lstrip().startswith("{"):
+            continue
+        keys = {m.group(1).lower() for m in _CONFIG_KEY_RE.finditer(body)}
+        secretish = keys & {"secret", "secretkey", "apikey", "api_key", "token",
+                            "password", "googleoauth", "hmac", "smtp", "ftp"}
+        if len(keys) >= 2:
+            findings.append({
+                "type": "config_disclosure",
+                "severity": "high" if secretish else "medium",
+                "url": u.split("?")[0], "param": "", "confirmed": True,
+                "evidence": (f"unauthenticated GET returned a configuration "
+                             f"document (keys={sorted(keys)[:8]}"
+                             + (f"; SECRET-SHAPED={sorted(secretish)}" if secretish else "")
+                             + ")."),
+            })
+        elif (_VERSION_PATH_RE.search(urlparse(u).path or "")
+              and _VERSION_VAL_RE.search(body) and len(body) < 400):
+            # A dedicated version endpoint leaking the exact build (fingerprint
+            # for CVE lookup) — lower value than full config, flagged info/low.
+            _mv = _VERSION_VAL_RE.search(body)
+            findings.append({
+                "type": "version_disclosure", "severity": "low",
+                "url": u.split("?")[0], "param": "", "confirmed": True,
+                "evidence": (f"unauthenticated endpoint discloses the exact "
+                             f"application version ({_mv.group(0)}…), aiding "
+                             f"version-specific CVE targeting."),
+            })
+
+    # ---- 3. CAPTCHA-answer leak ----
+    cap_done = 0
+    for u in urls:
+        if cap_done >= 6 or budget[0] <= 0:
+            break
+        if not _CAPTCHA_PATH_RE.search(urlparse(u).path or ""):
+            continue
+        cap_done += 1
+        rr = _get(sess, u.split("?")[0], budget)
+        if rr is None or rr.status_code != 200:
+            continue
+        try:
+            doc = rr.json()
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        low = {k.lower(): v for k, v in doc.items()}
+        trace.append({"captcha_url": u, "keys": sorted(low.keys())[:10]})
+        has_challenge = any(k in low for k in ("captcha", "question", "challenge",
+                                               "image", "expr", "problem"))
+        answer_keys = [k for k in ("answer", "solution", "result", "captchaanswer",
+                                   "expected") if k in low]
+        if has_challenge and answer_keys:
+            findings.append({
+                "type": "captcha_answer_disclosure", "severity": "medium",
+                "url": u.split("?")[0], "param": "", "confirmed": True,
+                "evidence": (f"CAPTCHA endpoint returns the solution to the client "
+                             f"(answer field(s)={answer_keys}); the anti-automation "
+                             f"control can be auto-solved."),
+            })
+
+    print(json.dumps({"findings": findings, "trace": trace[:30],
+                      "budget_used": 40 - budget[0]}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

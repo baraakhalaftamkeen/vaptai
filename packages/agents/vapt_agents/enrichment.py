@@ -18,6 +18,53 @@ from . import finding_catalog as _cat
 
 _SEV = ("info", "low", "medium", "high", "critical")
 
+_CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.I)
+_NVD_URL = "https://nvd.nist.gov/vuln/detail/{}"
+
+
+def _find_cve(title: str, pairs: list[tuple[str, dict]]) -> str:
+    """Best-effort CVE id from a finding's observation detail or its title."""
+    for _tool, d in pairs or []:
+        for k in ("cve", "cve_id", "cveid"):
+            v = d.get(k)
+            if isinstance(v, str):
+                m = _CVE_RE.search(v)
+                if m:
+                    return m.group(0).upper()
+        # some probes stash the CVE inside template/evidence strings
+        for k in ("template", "evidence", "info", "name"):
+            v = d.get(k)
+            if isinstance(v, str):
+                m = _CVE_RE.search(v)
+                if m:
+                    return m.group(0).upper()
+    m = _CVE_RE.search(str(title or ""))
+    return m.group(0).upper() if m else ""
+
+
+def _cve_context(cve_id: str) -> dict:
+    """NVD description + references for a CVE (cached 24h, offline-safe → {})."""
+    if not cve_id:
+        return {}
+    try:
+        from .cve import lookup_cve
+        info = lookup_cve(cve_id) or {}
+    except Exception:
+        return {}
+    if not info:
+        return {}
+    refs = list(info.get("references") or [])
+    nvd = _NVD_URL.format(cve_id)
+    if nvd not in refs:
+        refs = [nvd, *refs]
+    return {
+        "cve_id": cve_id,
+        "cvss": info.get("cvss"),
+        "cve_severity": info.get("severity"),
+        "cve_description": info.get("description") or "",
+        "references": refs[:8],
+    }
+
 _IMPACT_BY_SEV = {
     "critical": "Exploitation could lead to full compromise, large-scale data exposure or takeover.",
     "high": "Could allow significant unauthorized access or data exposure if exploited.",
@@ -100,6 +147,15 @@ def deterministic_enrichment(title: str, severity: str, description: str,
         cal_sev = severity if severity in _SEV else "info"
         rationale = "No catalog entry; kept scanner severity."
 
+    # CVE-aware (offline): put the id in the title and seed an NVD reference link. The richer
+    # NVD description/refs are attached in generate_enrichment (network path).
+    cve_id = _find_cve(title, pairs)
+    references: list[str] = []
+    if cve_id:
+        if cve_id not in human:
+            human = f"{human} ({cve_id})"
+        references = [_NVD_URL.format(cve_id)]
+
     enrichment = {
         "human_title": human,
         "description": desc,
@@ -108,13 +164,15 @@ def deterministic_enrichment(title: str, severity: str, description: str,
         "recommendations": rec,
         "evidence_summary": _evidence_summary(pairs),
         "severity_rationale": rationale,
+        "cve_id": cve_id,
+        "references": references,
     }
     return enrichment, cal_sev, rationale
 
 
 def _llm_refine(base: dict, title: str, severity: str, status: str, description: str,
                 target_url: str, pairs: list[tuple[str, dict]], cal_sev: str,
-                *, gateway=None, profile_id=None) -> tuple[dict, str, str] | None:
+                *, gateway=None, profile_id=None, cve: dict | None = None) -> tuple[dict, str, str] | None:
     """Ask the reporting model to clarify wording and re-rate severity. Returns
     (enrichment, severity, rationale) or None on any failure (caller keeps deterministic)."""
     try:
@@ -124,16 +182,34 @@ def _llm_refine(base: dict, title: str, severity: str, status: str, description:
             gateway = LLMGateway(profiles)
             profile_id = "reporting" if "reporting" in profiles else next(iter(profiles))
         obs_text = "\n".join(f"- [{t}] {_json.dumps(d, default=str)[:300]}" for t, d in pairs)
+        cve = cve or {}
+        cve_block = ""
+        if cve.get("cve_id"):
+            cve_block = (
+                f"\nThis finding corresponds to {cve['cve_id']}"
+                + (f" (CVSS {cve['cvss']})" if cve.get("cvss") is not None else "")
+                + ".\n"
+                f"NVD description: {cve.get('cve_description') or '(unavailable)'}\n"
+                "Put the vulnerability's human name followed by the CVE id in parentheses in "
+                f"human_title, e.g. 'Remote code execution in <component> ({cve['cve_id']})'.\n"
+            )
         prompt = (
-            "You are a senior penetration tester writing a client finding. Rewrite it clearly "
-            "and RE-RATE its severity honestly (do not inflate). Severity scale: "
-            "info < low < medium < high < critical.\n\n"
-            f"Title: {title}\nCurrent severity: {severity}\nSuggested severity: {cal_sev}\n"
+            "You are a senior penetration tester writing a client-facing finding for a report. "
+            "Rewrite it clearly and RE-RATE its severity honestly (do not inflate). "
+            "Severity scale: info < low < medium < high < critical.\n\n"
+            "TITLE RULES: human_title must be plain professional English that a non-expert reader "
+            "understands. NO tool names, NO snake_case/underscores, NO raw scanner identifiers "
+            "(e.g. not 'rest_bola_probe: bola_collection' and not just 'Mass assignment' — say what "
+            "it means, like 'Any user can read every user record (broken object-level "
+            "authorization)'). Keep it under ~90 characters.\n"
+            f"{cve_block}\n"
+            f"Raw title: {title}\nCurrent severity: {severity}\nSuggested severity: {cal_sev}\n"
             f"Status: {status}\nDescription: {description or '(none)'}\n"
             f"Target: {target_url or '(unknown)'}\n\nEvidence:\n{obs_text or '(none)'}\n\n"
-            "Return JSON with: human_title, description (2-3 sentences), impact, "
-            "steps_to_reproduce, recommendations, evidence_summary, severity (one of "
-            "info/low/medium/high/critical), severity_rationale (one sentence)."
+            "Return JSON with: human_title, description (2-3 sentences, what it is and why it "
+            "matters for THIS target), impact, steps_to_reproduce, recommendations, "
+            "evidence_summary, severity (one of info/low/medium/high/critical), "
+            "severity_rationale (one sentence)."
         )
         resp = gateway.invoke(
             profile_id=profile_id,
@@ -158,6 +234,9 @@ def _llm_refine(base: dict, title: str, severity: str, status: str, description:
             v = parsed.get(k)
             if isinstance(v, str) and v.strip():
                 enrichment[k] = v.strip()
+        # Ensure the CVE id survives in the LLM title even if the model dropped it.
+        if cve.get("cve_id") and cve["cve_id"] not in enrichment.get("human_title", ""):
+            enrichment["human_title"] = f"{enrichment.get('human_title', '').strip()} ({cve['cve_id']})".strip()
         return enrichment, sev, enrichment.get("severity_rationale", "LLM re-rated.")
     except Exception:
         return None
@@ -169,25 +248,68 @@ def generate_enrichment(title: str, severity: str, status: str, description: str
     """Full enrichment: deterministic catalog base, then LLM refine when reachable.
     Returns (enrichment_dict, calibrated_severity, rationale)."""
     base, cal_sev, rationale = deterministic_enrichment(title, severity, description, observations)
+    pairs = _obs_pairs(observations)
+    # Catalog severity is the calibrated FLOOR ("lowest honest rating"); the LLM may RAISE
+    # a specific confirmed instance but must not drop a known finding below it. Without this
+    # floor the reporting model drifted identical findings apart and under-rated clear
+    # criticals (e.g. mass assignment to an admin role rated 'high').
+    _cat_floor = None
+    try:
+        _ft, _entry = _cat.lookup(title, pairs[0][1] if pairs else None)
+        if _entry and _entry.get("severity") in _SEV:
+            _cat_floor = _entry["severity"]
+    except Exception:
+        _cat_floor = None
+
+    def _clamp_floor(sev: str) -> str:
+        if _cat_floor and _SEV.index(sev) < _SEV.index(_cat_floor):
+            return _cat_floor
+        return sev
+    # Attach richer NVD context (description + references) when this is a CVE finding and the
+    # network is allowed (same gate as the LLM; lookup_cve is cached + offline-safe).
+    cve_ctx: dict = {}
     if allow_llm:
-        pairs = _obs_pairs(observations)
+        cve_ctx = _cve_context(base.get("cve_id") or _find_cve(title, pairs))
+        if cve_ctx:
+            base["cve_id"] = cve_ctx["cve_id"]
+            base["references"] = cve_ctx.get("references") or base.get("references") or []
+            if cve_ctx.get("cve_description") and len(base.get("description", "")) < 40:
+                base["description"] = cve_ctx["cve_description"]
+    if allow_llm:
         refined = _llm_refine(base, title, severity, status, description, target_url,
-                              pairs, cal_sev, gateway=gateway, profile_id=profile_id)
+                              pairs, cal_sev, gateway=gateway, profile_id=profile_id,
+                              cve=cve_ctx)
         if refined is not None:
-            return refined
-    return base, cal_sev, rationale
+            # preserve CVE refs/id the LLM step does not carry in its schema
+            refined[0].setdefault("cve_id", base.get("cve_id", ""))
+            refined[0].setdefault("references", base.get("references", []))
+            r_enr, r_sev, r_rat = refined
+            floored = _clamp_floor(r_sev)
+            if floored != r_sev:
+                r_rat = f"{r_rat} (not lowered below catalog floor '{_cat_floor}')"
+            return r_enr, floored, r_rat
+    return base, _clamp_floor(cal_sev), rationale
 
 
 _SEV_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
 
 
-def calibrate_run(db, run_id: str, *, gateway=None, llm_max: int = 10) -> dict:
+def calibrate_run(db, run_id: str, *, gateway=None, llm_max: int | None = None) -> dict:
     """Enrich EVERY finding of a run (clear title/description/reproduce) and recalibrate
     severity, persisting `enrichment` + the corrected `severity`. Deterministic for all
-    findings (fast, offline-safe); the LLM refines at most `llm_max` findings (highest
-    severity first), since the reporting model is slow and may time out. Returns counts."""
+    findings (fast, offline-safe); the LLM refines up to `llm_max` findings (highest severity
+    first). `llm_max=None` reads `VAPT_ENRICH_LLM_MAX` (default 500 — i.e. every finding gets
+    an LLM-written title/description when a gateway is reachable, per operator choice).
+    Returns counts."""
+    import os as _os
     from sqlalchemy import select
     from vapt_persistence.models import Finding, FindingObservation
+
+    if llm_max is None:
+        try:
+            llm_max = int(_os.environ.get("VAPT_ENRICH_LLM_MAX", "500"))
+        except ValueError:
+            llm_max = 500
 
     findings = db.execute(select(Finding).where(Finding.run_id == run_id)).scalars().all()
     # Highest severity first so the LLM budget goes to the findings that matter most.

@@ -48,6 +48,9 @@ class FindingOut(BaseModel):
 class FindingUpdate(BaseModel):
     resolution_status: str | None = None
     notes: str | None = None
+    # Manual report-wizard edits — override the LLM/catalog enrichment title/description.
+    human_title: str | None = None
+    description: str | None = None
 
 
 class EnrichmentOut(BaseModel):
@@ -224,6 +227,18 @@ def update_finding(
         f.resolution_status = body.resolution_status
     if body.notes is not None:
         f.notes = body.notes
+    # Manual edits to the finding's title/description (report wizard). Persisted into the
+    # enrichment overlay so they survive and win over catalog/LLM; `edited=True` marks them
+    # so a later regenerate can be told to preserve them.
+    if body.human_title is not None or body.description is not None:
+        enr = dict(f.enrichment) if isinstance(f.enrichment, dict) else {}
+        if body.human_title is not None:
+            enr["human_title"] = body.human_title.strip()
+        if body.description is not None:
+            enr["description"] = body.description.strip()
+            f.description = body.description.strip()
+        enr["edited"] = True
+        f.enrichment = enr
     db.commit()
     db.refresh(f)
     return _to_out(db, f, eng)
@@ -267,6 +282,69 @@ def enrich_finding(
         f.severity = cal_sev
     db.commit()
     return EnrichmentOut(finding_id=f.id, enrichment=enrichment)
+
+
+class BatchEnrichRequest(BaseModel):
+    finding_ids: list[str] | None = None   # None = every finding in the run
+    force: bool = True
+
+
+class BatchEnrichItem(BaseModel):
+    finding_id: str
+    enrichment: dict
+    severity: str
+
+
+class BatchEnrichOut(BaseModel):
+    run_id: str
+    results: list[BatchEnrichItem]
+
+
+@router.post("/runs/{run_id}/findings/enrich", response_model=BatchEnrichOut)
+def batch_enrich(
+    run_id: str,
+    body: BatchEnrichRequest | None = None,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> BatchEnrichOut:
+    """(Re)generate LLM enrichment for many findings at once — the report wizard's bulk
+    'regenerate names/info with LLM'. Each finding gets a clear human title + description +
+    CVE context, persisted. Offline-safe: degrades to the deterministic catalog per finding."""
+    run = _authz_run(db, user, run_id)
+    eng = db.get(Engagement, run.engagement_id)
+    require_project_role(eng.project_id, user, Role.ANALYST, Role.LEAD)
+
+    from vapt_agents.enrichment import generate_enrichment
+
+    q = select(Finding).where(Finding.run_id == run_id)
+    findings = db.execute(q).scalars().all()
+    want = set(body.finding_ids) if (body and body.finding_ids is not None) else None
+    force = body.force if body else True
+
+    results: list[BatchEnrichItem] = []
+    for f in findings:
+        if want is not None and f.id not in want:
+            continue
+        if f.enrichment and not force:
+            results.append(BatchEnrichItem(
+                finding_id=f.id, enrichment=f.enrichment, severity=str(f.severity or "info")))
+            continue
+        obs = db.execute(
+            select(FindingObservation).where(FindingObservation.finding_id == f.id)
+        ).scalars().all()
+        try:
+            enrichment, cal_sev, _ = generate_enrichment(
+                f.title or "", str(f.severity or "info"), str(f.status or ""),
+                f.description or "", f.target_url or "", obs, allow_llm=True)
+        except Exception:
+            continue
+        f.enrichment = enrichment
+        if cal_sev and cal_sev != str(f.severity or "").lower():
+            f.severity = cal_sev
+        results.append(BatchEnrichItem(
+            finding_id=f.id, enrichment=enrichment, severity=str(f.severity or "info")))
+    db.commit()
+    return BatchEnrichOut(run_id=run_id, results=results)
 
 
 def _clean_title(raw: str) -> str:

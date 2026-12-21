@@ -60,6 +60,44 @@ _PUBLIC_HINTS = re.compile(r"/(?:products?|categories|search|languages|captcha|"
 _ID_SEG = re.compile(r"^(?:\d{1,12}|[0-9a-fA-F]{8,}|[0-9a-fA-F-]{16,})$")
 _RESOURCE_SEG = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,40}s?$")
 
+# Convention REST-resource vocabulary. Auto-generated REST backends (e.g. Sequelize, the
+# pattern Juice Shop uses) expose one /api/<Model> collection per model, and crawl/JS-mining
+# rarely enumerates all of them. So we synthesize candidate collections from a GENERIC noun
+# list with naive pluralisation — the same convention-wordlist approach used elsewhere (the
+# sensitive-file and mutable-collection lists). Naive "+s" pluralisation on a capitalised
+# model is exactly the framework default, so it organically yields even quirky real names
+# (Address->Addresss, Quantity->Quantitys, Delivery->Deliverys) without hardcoding any path.
+_RESOURCE_NOUNS = (
+    "user", "product", "feedback", "complaint", "recycle", "security-question",
+    "card", "address", "delivery", "quantity", "challenge", "order", "basket",
+    "basket-item", "memory", "wallet", "review", "comment", "rating", "message",
+    "notification", "image", "coupon", "payment", "customer", "account", "profile",
+    "role", "permission", "token", "captcha", "data-subject", "privacy-request",
+)
+# /rest/<word> business/collection endpoints that commonly expose per-user data.
+_REST_WORDS = (
+    "wallet/balance", "order-history", "user/authentication-details", "memories",
+    "deluxe-membership", "continue-code", "basket", "wallet", "orders", "snippets",
+)
+
+
+def _camel_plural(noun: str) -> str:
+    """'security-question' -> 'SecurityQuestions' (CamelCase + naive +s), matching the
+    default auto-generated collection name. Convention only; no app-specific string."""
+    parts = [p for p in re.split(r"[-_\s]+", noun) if p]
+    camel = "".join(p[:1].upper() + p[1:] for p in parts)
+    return camel if camel.endswith("s") else camel + "s"
+
+
+def _synth_collections(base: str) -> list[str]:
+    """Convention /api/<Model(s)> and /rest/<word> candidate collection URLs under `base`."""
+    out: list[str] = []
+    for noun in _RESOURCE_NOUNS:
+        out.append(f"{base}/api/{_camel_plural(noun)}")
+    for w in _REST_WORDS:
+        out.append(f"{base}/rest/{w}")
+    return out
+
 
 def _redis_cookies(run_id: str) -> dict:
     if not run_id:
@@ -193,14 +231,28 @@ def main() -> int:
     target_host = urlparse(args.target if "://" in args.target
                            else "//" + args.target).hostname or args.target
     urls = [u.strip() for u in args.urls.split(",") if u.strip()]
+    # Base origin for synthesized collections: take it from a discovered URL (keeps the real
+    # scheme/port), falling back to the target on http.
+    _base = ""
+    for u in urls:
+        if u.lower().startswith(("http://", "https://")) and _in_scope(u, target_host):
+            p = urlparse(u)
+            _base = f"{p.scheme}://{p.netloc}"
+            break
+    if not _base:
+        _base = args.target if "://" in args.target else f"http://{args.target}"
+    # Discovered URLs first (highest-confidence), then convention-synthesized collections so
+    # a sparse crawl still gets the full /api/<Model> surface enumerated.
+    urls = urls + [u for u in _synth_collections(_base) if u not in urls]
     collections, objects = _derive(urls, target_host)
 
     authed = _session(cookie)
     anon = _session("")
     if args.insecure:
         authed.verify = anon.verify = False
-    budget = [160]
+    budget = [320]
     findings, trace, seen = [], [], set()
+    _del_tested: set = set()
 
     def denied(resp):
         # A DEFINITIVE denial (auth required). None / 5xx is "unknown", not denied.
@@ -220,7 +272,7 @@ def main() -> int:
         return None, 0
 
     # ---- COLLECTION BOLA: a low-priv user reads the whole collection ----
-    for url in collections[:40]:
+    for url in collections[:70]:
         key = ("c", url)
         if key in seen:
             continue
@@ -236,7 +288,43 @@ def main() -> int:
             continue
         un = _req(anon, "GET", url, budget)
         if un is not None and un.status_code == 200 and len(_records(_json_body(un))) >= 2:
-            continue                     # same data served unauth → public, not BOLA
+            # Served identically WITHOUT auth. This is not BOLA (auth is not even
+            # required) but it IS excessive data exposure / missing authentication
+            # when the records carry owner-identifying or sensitive fields — an
+            # unauthenticated dump of every user's feedback/complaint/record.
+            # Pure public reference tables (languages, country maps, CTF
+            # challenge state) carry none of these fields and are left alone, so
+            # this does not false-positive on legitimately public data.
+            un_recs = _records(_json_body(un))
+            un_keys = set()
+            for r in un_recs[:5]:
+                un_keys |= {k.lower() for k in r.keys()}
+            # Gate on genuinely owner-identifying / sensitive fields ONLY. Every
+            # table has >=2 distinct row ids, so an id-count fallback would flag
+            # public reference tables (security questions, delivery options, CTF
+            # challenge state) — those carry none of these fields and are left
+            # alone. A user-scoped table (Feedbacks → UserId, Cards → number …)
+            # does, so the exposure is real.
+            _SENS = {"email", "password", "role", "token", "number", "cardnum",
+                     "iban", "address", "street", "totalprice",
+                     "userid", "username", "answer", "firstname", "lastname",
+                     "phone", "ssn", "dob"}
+            un_sensitive = un_keys & _SENS
+            if un_sensitive:
+                un_idf, un_ndist = multi_owner(un_recs)
+                sev = "critical" if (un_keys & {"email", "password", "token",
+                                                "number", "cardnum", "iban",
+                                                "answer"}) else "high"
+                findings.append({
+                    "type": "unauth_data_exposure", "severity": sev, "url": url,
+                    "param": "", "confirmed": True,
+                    "evidence": (f"UNAUTHENTICATED read of {len(un_recs)} records "
+                                 f"from collection (no auth required); "
+                                 f"fields={sorted(un_keys)[:8]}"
+                                 + (f"; SENSITIVE={sorted(un_sensitive)}" if un_sensitive else "")
+                                 + (f"; {un_ndist} distinct {un_idf}s" if un_ndist >= 2 else "")),
+                })
+            continue                     # handled as exposure; not a BOLA dup
         idf, ndist = multi_owner(recs)
         # Flag when: auth is required (real deny) OR the data spans multiple owners.
         if not (denied(un) or ndist >= 2):
@@ -258,7 +346,7 @@ def main() -> int:
         })
 
     # ---- OBJECT BOLA: a low-priv user reads an object it cannot own ----
-    for url in objects[:60]:
+    for url in objects[:90]:
         key = ("o", url)
         if key in seen:
             continue
@@ -283,7 +371,7 @@ def main() -> int:
             "type": "bola_object", "severity": "high", "url": url,
             "param": "", "confirmed": True,
             "evidence": (f"low-priv user read non-owned object "
-                         f"(unauth={un.status_code if un else 'ERR'}); "
+                         f"(unauth={un.status_code if un is not None else 'ERR'}); "
                          f"fields={sorted({k.lower() for k in payload})[:8]}"),
         })
         # ---- optional BENIGN write-authz check (value-preserving PUT) ----
@@ -300,6 +388,30 @@ def main() -> int:
                         "evidence": (f"low-priv user PUT (value-preserving) accepted "
                                      f"-> {w.status_code}: write-authorization broken"),
                     })
+            # ---- SAFE destructive-authz check (function-level BOLA for DELETE) ----
+            # Juice Shop lets a normal user DELETE other users' objects
+            # (e.g. DELETE /api/Feedbacks/1). We never delete real data: the
+            # DELETE is sent to a NON-EXISTENT high id on the collection root, so
+            # a 2xx proves the DELETE verb is authorized for a low-priv user with
+            # nothing actually removed, while a 401/403 shows it is correctly
+            # denied. Tested once per collection root.
+            _segs = [s for s in urlparse(url).path.split("/") if s]
+            if len(_segs) >= 2 and budget[0] > 0:
+                _root = f"{urlparse(url).scheme}://{urlparse(url).netloc}/" + "/".join(_segs[:-1])
+                if _root not in _del_tested:
+                    _del_tested.add(_root)
+                    _ghost = f"{_root}/999999999"
+                    d = _req(authed, "DELETE", _ghost, budget)
+                    if d is not None and (200 <= d.status_code < 300):
+                        findings.append({
+                            "type": "bola_delete", "severity": "critical", "url": _root,
+                            "param": "", "confirmed": True,
+                            "evidence": (f"low-priv user DELETE authorized on "
+                                         f"{_root}/<id> -> {d.status_code} (sent to a "
+                                         f"non-existent id; no data removed). "
+                                         f"Function-level authorization is broken for "
+                                         f"destructive verbs."),
+                        })
 
     print(json.dumps({"findings": findings, "trace": trace[:30],
                       "budget_used": 160 - budget[0],

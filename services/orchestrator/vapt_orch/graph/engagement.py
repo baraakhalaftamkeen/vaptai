@@ -6693,6 +6693,16 @@ def build_engagement_graph(
                 if not any(h in _lp_fb for h in ("/register", "/signup",
                            "/sign-up", "/sign_up", "/create-account",
                            "/create_account", "/join")):
+                    # Discovered collection URLs to harvest real user emails from (the probe
+                    # also self-harvests the convention /api/Users), so weak-password attempts
+                    # target real accounts (e.g. admin@…:admin123), not guessed usernames.
+                    _hv_urls: list[str] = []
+                    try:
+                        from urllib.parse import urlparse as _up_hv
+                        _lb = f"{_up_hv(_login_fb).scheme}://{_up_hv(_login_fb).netloc}"
+                        _hv_urls = phases.discovered_endpoint_urls(db, scope, base_url=_lb, cap=40)
+                    except Exception:
+                        _hv_urls = []
                     plan.append(("weak_cred_probe", {
                         "target": scope.target,
                         "url": _login_fb,
@@ -6700,6 +6710,7 @@ def build_engagement_graph(
                         "password_field": "password",
                         "extra_fields": "",
                         "content_type": "json",
+                        "harvest_urls": ",".join(_hv_urls[:12]),
                     }, "webvuln-weakcred-0"))
                     _wcp_dispatched += 1
         if _wcp_dispatched and scope.run_id not in _wcp_logged:
@@ -7089,6 +7100,13 @@ def build_engagement_graph(
                 "stored_xss_probe", _args,
                 f"webvuln-storedxss-{_stored_xss_idx}",
             ))
+            # Also run the HEADLESS verifier on the same pair: for SPA apps the stored
+            # content renders client-side, so server-reflection misses it — the verifier
+            # submits then renders the view in real Chrome and confirms on sink execution.
+            plan.append((
+                "stored_xss_verify_probe", dict(_args),
+                f"webvuln-storedxssverify-{_stored_xss_idx}",
+            ))
             _stored_xss_idx += 1
             return True
 
@@ -7367,9 +7385,25 @@ def build_engagement_graph(
                 _bola_urls: list[str] = []
                 for ep_base in (_idor_bases or _auth_bases[:3]):
                     for ep_url in phases.discovered_endpoint_urls(
-                            db, scope, base_url=ep_base, cap=60):
+                            db, scope, base_url=ep_base, cap=80):
                         if ep_url not in _bola_urls:
                             _bola_urls.append(ep_url)
+                # Rank REST resource-collection roots (/api/<Resource>,
+                # /rest/<word>, optionally /<id>) ahead of everything else so the
+                # genuine resources survive the argv cap. On run 33474ca0 the
+                # phantom API-probe paths and crawl noise crowded real resources
+                # (Cards, Addresss, Feedbacks, Complaints, …) out of the list, so
+                # the BOLA tier only saw Users and BasketItems.
+                import re as _re_bola
+                _res_re = _re_bola.compile(
+                    r"^/(?:api|rest)/[A-Za-z][A-Za-z0-9_-]{1,40}(?:/(?:\d{1,12}|[0-9a-fA-F-]{8,}))?/?$")
+                def _bola_rank(_u: str) -> int:
+                    try:
+                        from urllib.parse import urlparse as _upb
+                        return 0 if _res_re.match(_upb(_u).path or "") else 1
+                    except Exception:
+                        return 1
+                _bola_urls.sort(key=_bola_rank)
                 if _bola_urls:
                     # read_write adds a BENIGN value-preserving PUT authz check
                     # (detects write-BOLA like product-price tamper) only when a
@@ -7380,6 +7414,40 @@ def build_engagement_graph(
                                   "urls": ",".join(_bola_urls[:150]),
                                   "mode": _bola_mode},
                                  "webvuln-bola-0"))
+
+                # (C2a) JWT signature-bypass (alg:none forgery). Replays a forged
+                # unsigned token against signature-protected endpoints; the probe
+                # needs protected object endpoints as oracles, so it is fed the
+                # same resource/object set (object-shaped URLs rank first for it).
+                import re as _re_jwt
+                from urllib.parse import urlparse as _up_jwt
+                _jwt_obj_re = _re_jwt.compile(
+                    r"/(?:api|rest)/[A-Za-z][A-Za-z0-9_-]{1,40}/(?:\d{1,12}|[0-9a-fA-F-]{8,})/?$")
+                _jwt_urls = sorted(
+                    _bola_urls,
+                    key=lambda _u: 0 if _jwt_obj_re.search(_up_jwt(_u).path or "") else 1)
+                plan.append(("jwt_forge_probe",
+                             {"target": scope.target,
+                              "urls": ",".join(_jwt_urls[:60])},
+                             "webvuln-jwtforge-0"))
+
+        # (C2b) API-exposure probe — CORS misconfig, unauthenticated config/
+        # version disclosure, CAPTCHA-answer leak. Unauthenticated, GET-only;
+        # fed the discovered surface (the probe keeps only config/version/captcha-
+        # shaped paths) + the base for the CORS header check.
+        _apix_urls: list[str] = []
+        for _base in _auth_bases[:3]:
+            for _u in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=80):
+                if _u not in _apix_urls:
+                    _apix_urls.append(_u)
+            for _u in phases.webvuln_seed_urls(db, scope, base_url=_base):
+                if _u not in _apix_urls:
+                    _apix_urls.append(_u)
+        _apix_base = (_auth_bases[0] if _auth_bases else f"http://{scope.target}")
+        plan.append(("api_exposure_probe",
+                     {"target": scope.target, "base_url": _apix_base,
+                      "urls": ",".join(_apix_urls[:120])},
+                     "webvuln-apiexposure-0"))
 
         # (C3) Sensitive-file / directory-listing / null-byte-traversal probe.
         # Unauthenticated: enumerates directory listings (/ftp, /encryptionkeys …)
@@ -7478,12 +7546,28 @@ def build_engagement_graph(
         if web_credentials.get_web_cookie(scope.run_id):
             _nq_urls: list[str] = []
             for _base in _auth_bases[:3]:
-                for _u in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=60):
+                for _u in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=120):
                     if _u not in _nq_urls:
                         _nq_urls.append(_u)
+            # Rank REST resource-collection roots first so the probe's root-based
+            # synthesis (<root>/reviews, …) sees real resources like /rest/products
+            # — the 2026-12-20 run fed only generic routes (data-export, profile,
+            # login) and never synthesized /rest/products/reviews. Same convention
+            # ranking BOLA uses; no app-specific path hardcoded.
+            import re as _re_nq
+            _nq_res_re = _re_nq.compile(
+                r"^/(?:api|rest)/[A-Za-z][A-Za-z0-9_-]{1,40}(?:/[A-Za-z0-9_-]{1,40}){0,2}/?$")
+
+            def _nq_rank(_u: str) -> int:
+                try:
+                    from urllib.parse import urlparse as _upnq
+                    return 0 if _nq_res_re.match(_upnq(_u).path or "") else 1
+                except Exception:
+                    return 1
+            _nq_urls.sort(key=_nq_rank)
             if _nq_urls:
                 plan.append(("nosql_body_probe",
-                             {"target": scope.target, "urls": ",".join(_nq_urls[:120]),
+                             {"target": scope.target, "urls": ",".join(_nq_urls[:150]),
                               "mode": "read_write"},
                              "webvuln-nosqlbody-0"))
 
@@ -7878,6 +7962,48 @@ def build_engagement_graph(
                                  f"webvuln-probe-{probe_idx}-post"))
                     probe_idx += 1
                     per_ep_used += 1
+        # TIER 2a-search — GET-param SQLi on search / listing routes. A
+        # search/filter route feeds its query term straight into a SQL/Mongo
+        # LIKE, so `?q=x'` error-based SQLi is a classic (Juice Shop:
+        # /rest/products/search?q=x' -> 500 SQLITE_ERROR). The generic per-
+        # endpoint tier only reaches it if the search route was crawled with its
+        # param; here we (1) probe any discovered endpoint whose path looks like
+        # a search/listing route and (2) synthesize <root>/search under
+        # discovered REST roots ("search" is a universal listing convention, not
+        # an app-specific path). The probe's sqli class pins q/search/query and
+        # matches SQL error signatures; dead candidates simply 200/404.
+        from urllib.parse import urlparse as _up_srch
+        _SEARCH_PATH_RE = re.compile(r"/(search|find|lookup|query|filter|list)(?:[/?]|$)",
+                                     re.IGNORECASE)
+        _search_targets: list[str] = []
+        _search_roots: list[str] = []
+        for base_url in bases_for_probe:
+            for ep_url in phases.discovered_endpoint_urls(db, scope, base_url=base_url, cap=60):
+                _pth = _up_srch(ep_url).path or ""
+                if _SEARCH_PATH_RE.search(_pth):
+                    _clean = ep_url.split("?")[0]
+                    if _clean not in _search_targets:
+                        _search_targets.append(_clean)
+                _segs = [s for s in _pth.split("/") if s]
+                if _segs and _segs[0].lower() in ("api", "rest"):
+                    _rs = _segs[:-1] if re.match(r"^(?:\d{1,12}|[0-9a-fA-F-]{8,})$", _segs[-1]) else _segs
+                    if 1 <= len(_rs) <= 2:
+                        _search_roots.append(f"{_up_srch(ep_url).scheme}://{_up_srch(ep_url).netloc}/" + "/".join(_rs))
+        for _root in list(dict.fromkeys(_search_roots))[:10]:
+            _cand = f"{_root}/search"
+            if _cand not in _search_targets:
+                _search_targets.append(_cand)
+        for _su in list(dict.fromkeys(_search_targets))[:12]:
+            _su_q = _su + "?q=test"
+            if ("web_param_probe", _su_q) in _admin_planned_tool_url:
+                continue
+            plan.append(("web_param_probe",
+                         {"target": scope.target, "url": _su_q,
+                          "param": "q", "classes": "sqli,xss"},
+                         f"webvuln-searchsqli-{probe_idx}"))
+            _admin_planned_tool_url.add(("web_param_probe", _su_q))
+            probe_idx += 1
+
         # TIER 2b — param spray on discovered endpoints that return 500.
         # Same technique as the admin-wordlist param spray above, but for
         # endpoints discovered by katana/feroxbuster that returned 500 when
@@ -8276,6 +8402,9 @@ def build_engagement_graph(
             "webvuln-nosqlbody-",
             "webvuln-urlfetch-",
             "webvuln-takeover-",
+            "webvuln-apiexposure-",
+            "webvuln-searchsqli-",
+            "webvuln-jwtforge-",
         )
 
         def _is_hoist(_tid: str) -> bool:
@@ -9259,10 +9388,13 @@ def build_engagement_graph(
         # node ran this early (before webvuln), so only the handful of findings that
         # existed then were covered; the bulk are created later in webvuln/attack. Re-run
         # here, where every finding exists, so titles/descriptions/severity are correct in
-        # the final findings list and the report. Deterministic for all; LLM refines top-N.
+        # the final findings list and the report. Deterministic for all; the LLM writes a
+        # clear human title/description for EVERY finding (operator choice) — cap via
+        # VAPT_REPORT_LLM_ENRICH_MAX (default 500 ≈ all). The reporting model is slow, so
+        # this adds time at the end of the run in exchange for clean, CVE-aware findings.
         try:
             from vapt_agents import enrichment as _enr
-            _llm_max = int(os.environ.get("VAPT_VALIDATE_LLM_ENRICH_MAX", "10"))
+            _llm_max = int(os.environ.get("VAPT_REPORT_LLM_ENRICH_MAX", "500"))
             _cal = _enr.calibrate_run(db, scope.run_id, gateway=gateway, llm_max=_llm_max)
             ledger.record_event(db, scope.run_id, "report.calibrated", _cal)
         except Exception as _exc:

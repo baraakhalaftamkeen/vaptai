@@ -96,6 +96,9 @@ export interface FindingEnrichment {
   recommendations: string;
   evidence_summary: string;
   human_title: string;
+  cve_id?: string;
+  references?: string[];
+  edited?: boolean;
 }
 
 export interface Finding {
@@ -571,19 +574,37 @@ export const api = {
   },
   engagementFindings: (engagementId: string) =>
     req<Finding[]>(`/api/v2/engagements/${engagementId}/findings`),
-  updateFinding: (findingId: string, body: { resolution_status?: string; notes?: string }) =>
+  updateFinding: (
+    findingId: string,
+    body: { resolution_status?: string; notes?: string; human_title?: string; description?: string },
+  ) =>
     req<Finding>(`/api/v2/findings/${findingId}`, { method: "PATCH", body: JSON.stringify(body) }),
   enrichFinding: (findingId: string, force = false) =>
     req<{ finding_id: string; enrichment: FindingEnrichment }>(`/api/v2/findings/${findingId}/enrich`, {
       method: "POST",
       body: JSON.stringify({ force }),
     }),
+  batchEnrich: (runId: string, body: { finding_ids?: string[]; force?: boolean }) =>
+    req<{ run_id: string; results: { finding_id: string; enrichment: FindingEnrichment; severity: string }[] }>(
+      `/api/v2/runs/${runId}/findings/enrich`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
   runDiscovery: (runId: string) => req<DiscoveryData>(`/api/v2/runs/${runId}/discovery`),
   runTestAccounts: (runId: string) => req<TestAccount[]>(`/api/v2/runs/${runId}/test-accounts`),
   dashboard: () => req<Dashboard>("/api/v2/dashboard"),
   getReport: (runId: string) => req<Report>(`/api/v2/runs/${runId}/report`),
   regenerateReport: (runId: string) =>
     req<Report>(`/api/v2/runs/${runId}/report/regenerate`, { method: "POST" }),
+  buildReport: (
+    runId: string,
+    body: {
+      include_finding_ids?: string[] | null;
+      severities?: string[] | null;
+      title?: string;
+      summary?: string;
+      remediation?: string;
+    },
+  ) => req<Report>(`/api/v2/runs/${runId}/report/build`, { method: "POST", body: JSON.stringify(body) }),
   signoffReport: (runId: string) =>
     req<Report>(`/api/v2/runs/${runId}/report/signoff`, { method: "POST" }),
   reportDownloadUrl: (runId: string, format: "html" | "pdf" = "html") =>

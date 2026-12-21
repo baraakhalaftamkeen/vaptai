@@ -1018,6 +1018,10 @@ _SHIPPED_STORED_XSS_PROBE_BIN = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
     "workers", "bin", "vapt-stored-xss-probe",
 )
+_SHIPPED_STORED_XSS_VERIFY_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-stored-xss-verify-probe",
+)
 _SHIPPED_CSP_CHECK_BIN = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
     "workers", "bin", "vapt-csp-check",
@@ -1113,6 +1117,16 @@ _SHIPPED_MASS_ASSIGN_PROBE_BIN = os.path.join(
 _SHIPPED_NOSQL_BODY_PROBE_BIN = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
     "workers", "bin", "vapt-nosql-body-probe",
+)
+
+_SHIPPED_API_EXPOSURE_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-api-exposure-probe",
+)
+
+_SHIPPED_JWT_FORGE_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-jwt-forge-probe",
 )
 
 _SHIPPED_AUTH_TAKEOVER_PROBE_BIN = os.path.join(
@@ -1307,6 +1321,66 @@ def _build_sensitive_file_probe(args: dict) -> list[str]:
     if not kept:
         raise ValueError("sensitive_file_probe: no in-scope urls to probe")
     cmd = [binary, "--target", target, "--urls", ",".join(kept)]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_jwt_forge_probe(args: dict) -> list[str]:
+    """Argv for the JWT signature-bypass probe (alg:none forgery). Loads a valid
+    bearer token from Redis and replays a forged alg:none token against protected
+    endpoints from `urls`. args: target (REQUIRED), urls (comma-sep), insecure."""
+    binary = os.environ.get("VAPT_JWT_FORGE_PROBE_BIN", _SHIPPED_JWT_FORGE_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    cmd = [binary, "--target", target]
+    urls_raw = str(args.get("urls", "")).strip()
+    if urls_raw:
+        _reject_option_like(urls_raw)
+        kept: list[str] = []
+        for u in urls_raw.split(","):
+            u = u.strip()
+            if not u.lower().startswith(("http://", "https://")):
+                continue
+            if urlparse(u).hostname != target:
+                continue
+            if u not in kept:
+                kept.append(u)
+            if len(kept) >= 60:
+                break
+        if kept:
+            cmd += ["--urls", ",".join(kept)]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_api_exposure_probe(args: dict) -> list[str]:
+    """Argv for the API-exposure probe (CORS misconfig, unauth config/version
+    disclosure, CAPTCHA-answer leak). args: target (REQUIRED), base_url, urls
+    (comma-sep discovered surface), insecure (bool). GET-only, read-only."""
+    binary = os.environ.get("VAPT_API_EXPOSURE_PROBE_BIN", _SHIPPED_API_EXPOSURE_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    cmd = [binary, "--target", target]
+    base_url = str(args.get("base_url", "")).strip()
+    if base_url:
+        _reject_option_like(base_url)
+        cmd += ["--base-url", base_url]
+    urls_raw = str(args.get("urls", "")).strip()
+    if urls_raw:
+        _reject_option_like(urls_raw)
+        kept: list[str] = []
+        for u in urls_raw.split(","):
+            u = u.strip()
+            if not u.lower().startswith(("http://", "https://")):
+                continue
+            if urlparse(u).hostname != target:
+                continue
+            if u not in kept:
+                kept.append(u)
+            if len(kept) >= 120:
+                break
+        if kept:
+            cmd += ["--urls", ",".join(kept)]
     if bool(args.get("insecure")):
         cmd.append("--insecure")
     return cmd
@@ -1762,6 +1836,51 @@ def _build_stored_xss_probe(args: dict) -> list[str]:
     return argv
 
 
+def _build_stored_xss_verify_probe(args: dict) -> list[str]:
+    """Argv for the HEADLESS stored-XSS verifier. Same (post_url, view_url, param) shape as
+    stored_xss_probe, but it renders the view in real headless Chrome with the authenticated
+    session injected and confirms ONLY on actual sink execution — the SPA client-render case
+    the server-reflection probe cannot see. argv-only, shell=False, scope-checked."""
+    binary = os.environ.get("VAPT_STORED_XSS_VERIFY_PROBE_BIN",
+                            _SHIPPED_STORED_XSS_VERIFY_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+
+    post_url = str(args.get("post_url", "")).strip()
+    if not post_url.lower().startswith(("http://", "https://")):
+        raise ValueError(f"stored_xss_verify_probe needs full http(s) post_url: {post_url!r}")
+    _reject_option_like(post_url)
+    if urlparse(post_url).hostname != target:
+        raise ValueError(f"stored_xss_verify_probe post_url off-scope: {post_url!r}")
+
+    view_url = str(args.get("view_url", "")).strip()
+    if not view_url.lower().startswith(("http://", "https://")):
+        raise ValueError(f"stored_xss_verify_probe needs full http(s) view_url: {view_url!r}")
+    _reject_option_like(view_url)
+    if urlparse(view_url).hostname != target:
+        raise ValueError(f"stored_xss_verify_probe view_url off-scope: {view_url!r}")
+
+    param = str(args.get("param", "")).strip()
+    if not param or not re.fullmatch(r"[A-Za-z0-9_.\-\[\]]{1,64}", param):
+        raise ValueError(f"invalid stored_xss_verify_probe param: {param!r}")
+
+    argv = [binary, "--target", target, "--post-url", post_url,
+            "--view-url", view_url, "--param", param]
+    data = str(args.get("data", "")).strip()
+    if data:
+        _reject_option_like(data)
+        if not re.fullmatch(
+            r"[A-Za-z0-9_.\-\[\]]+=[^&\s]+(?:&[A-Za-z0-9_.\-\[\]]+=[^&\s]+)*", data
+        ):
+            raise ValueError(f"invalid stored_xss_verify_probe data: {data!r}")
+        argv += ["--data", data]
+    ct = str(args.get("content_type", "")).strip().lower()
+    if ct == "json":
+        argv += ["--content-type", "json"]
+    if bool(args.get("insecure")):
+        argv.append("--insecure")
+    return argv
+
+
 def _build_weak_cred_probe(args: dict) -> list[str]:
     """Argv for the weak-credential probe.
 
@@ -1830,6 +1949,18 @@ def _build_weak_cred_probe(args: dict) -> list[str]:
     ct = str(args.get("content_type", "")).strip().lower()
     if ct == "json":
         argv += ["--content-type", "json"]
+    # Optional discovered collection URLs to harvest real user emails from (authed) for
+    # targeted weak-password attempts. Scope-checked; only in-scope http(s) URLs pass.
+    hv = str(args.get("harvest_urls", "")).strip()
+    if hv:
+        clean = []
+        for u in hv.split(","):
+            u = u.strip()
+            if u.lower().startswith(("http://", "https://")) and urlparse(u).hostname == target:
+                _reject_option_like(u)
+                clean.append(u)
+        if clean:
+            argv += ["--harvest-urls", ",".join(clean[:12])]
     return argv
 
 
@@ -2489,6 +2620,26 @@ REGISTRY.register(
                     "Requires approval.",
     )
 )
+# Headless stored-XSS verifier: for SPA apps the stored content renders CLIENT-SIDE, so the
+# server-reflection probe above can't see it. This one submits (authenticated), then loads
+# the view in real headless Chrome with the session injected and confirms on actual sink
+# execution — the true-positive counterpart to domxss_verify_probe for the stored flow.
+REGISTRY.register(
+    ToolSpec(
+        id="stored_xss_verify_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_stored_xss_verify_probe,
+        # submit (≤12s) × ≤4 payloads + a headless render (≤10s) each + browser startup.
+        timeout_s=420,
+        description="Headless stored-XSS verifier — submits a payload with the authenticated "
+                    "session, renders the view surface in real Chrome (session injected into "
+                    "localStorage + cookie), confirms only on actual alert/prompt/confirm "
+                    "sink firing. Requires approval.",
+    )
+)
 REGISTRY.register(
     ToolSpec(
         id="recon_fetch",
@@ -2961,6 +3112,42 @@ REGISTRY.register(
                     "low-priv session vs discovered collection/object endpoints, "
                     "owner-independent multi-tenant detection. mode=read (default) or "
                     "read_write (benign value-preserving PUT authz check). Requires approval.",
+    )
+)
+# jwt_forge_probe: JWT signature-bypass (alg:none / unsigned-token forgery).
+# Loads a valid bearer token, forges an alg:none token with the same payload and
+# an empty signature, and replays it against a signature-protected endpoint;
+# a 2xx proves the signature is not verified (full authentication bypass).
+# Differential confirmation (valid 2xx / anon+garbage 401 / forged 2xx).
+REGISTRY.register(
+    ToolSpec(
+        id="jwt_forge_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_jwt_forge_probe,
+        timeout_s=120,
+        description="JWT signature-bypass probe — forges an alg:none / empty-signature "
+                    "token and replays it against a signature-protected endpoint; "
+                    "confirms when a public/always-200 endpoint cannot. Requires approval.",
+    )
+)
+# api_exposure_probe: CORS misconfiguration, unauthenticated config/version
+# disclosure, and CAPTCHA-answer leak — three lightweight API-surface checks the
+# injection/BOLA tiers don't cover. GET-only, discovery-driven, read-only.
+REGISTRY.register(
+    ToolSpec(
+        id="api_exposure_probe",
+        version="1.0",
+        policy_class=PolicyClass.P1_LOW_IMPACT,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_api_exposure_probe,
+        timeout_s=120,
+        description="API-exposure probe — CORS misconfiguration (wildcard/reflected "
+                    "origin + credentials), unauthenticated config/version disclosure, "
+                    "and CAPTCHA-answer leak. GET-only, read-only.",
     )
 )
 # sensitive_file_probe: directory listings, confidential/backup/secret files, and the
