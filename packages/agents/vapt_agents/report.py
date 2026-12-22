@@ -599,12 +599,14 @@ _TPL_GREEN = "#A8C686"
 _TPL_GRAY = "#D5D5D5"
 _TPL_TEXT = "#333333"
 
+# Executive-summary severity bar chart — uses the report severity palette (same
+# as the .sev-* labels) so the exec-summary chart matches the rest of the report.
 _BAR_COLORS = {
-    "critical": _TPL_RED,
-    "high": _TPL_ORANGE,
-    "medium": _TPL_AMBER,
-    "low": _TPL_GREEN,
-    "info": _TPL_GRAY,
+    "critical": "#6e0801",
+    "high": "#e61102",
+    "medium": "#F5A623",
+    "low": "#008504",
+    "info": "#0ac8f7",
 }
 
 _IMPACT_TEMPLATE = {
@@ -1218,7 +1220,7 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
   <h2 class="section-title">1. Executive summary</h2>
   {exec_summary}
 
-  <p style="font-weight:700;color:{_TPL_ORANGE};margin:16px 0 4px;">
+  <p style="font-weight:700;color:#e61102;margin:16px 0 4px;">
     {crit_high} of {total} findings are Critical or High
   </p>
   {bar_chart_svg}
