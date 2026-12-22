@@ -1115,11 +1115,17 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
   .sev-info {{ color:#0ac8f7; font-weight:700; }}
 
   /* ===== FINDING BLOCKS ===== */
+  /* Findings flow across page boundaries so pages fill up. Previously each
+     block avoided internal breaks, so a tall block that didn't fit the
+     remaining space jumped wholesale to the next page, leaving the prior page
+     nearly blank. We now only keep small units (title+meta, a heading with its
+     first lines) together to avoid orphans. */
   .finding-block {{
-    margin:24px 0; page-break-inside:avoid;
+    margin:22px 0;
   }}
   .finding-title {{
     font-size:16px; font-weight:700; color:{_TPL_ORANGE}; margin:0 0 10px;
+    break-after:avoid; page-break-after:avoid;
   }}
   .chips {{ margin:0 0 12px; display:flex; flex-wrap:wrap; gap:6px; }}
   .chip {{
@@ -1132,6 +1138,7 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
   .chip-mitre {{ background:#f3e5f5; border-color:#ce93d8; color:#6a1b9a; }}
   .finding-meta {{
     width:100%; border-collapse:collapse; margin:0 0 14px; font-size:13px;
+    break-inside:avoid; page-break-inside:avoid;
   }}
   .finding-meta td {{
     padding:6px 12px; border-bottom:1px solid #eee; vertical-align:top;
@@ -1146,6 +1153,7 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
 
   .finding-section-title {{
     font-size:14px; font-weight:700; color:{_TPL_TEXT}; margin:14px 0 6px;
+    break-after:avoid; page-break-after:avoid;
   }}
   .finding-desc {{ font-size:13px; line-height:1.6; margin:0 0 6px; }}
   .finding-steps {{ padding-left:20px; margin:0 0 10px; }}
@@ -1172,12 +1180,22 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
 
   /* ===== PRINT ===== */
   .section-break {{ page-break-before:always; }}
+  /* Keep headings with the content that follows; don't strand single lines. */
+  h2.section-title {{ break-after:avoid; page-break-after:avoid; }}
+  p, li {{ orphans:3; widows:3; }}
+  /* Long evidence blocks and the summary/appendix tables MAY break across pages
+     (so they don't jump a whole block to the next page and blank the current one). */
+  .evidence-block {{ break-inside:auto; page-break-inside:auto; }}
+  .tpl-table, .tpl-table tr {{ page-break-inside:auto; }}
+  /* Short reference tables (methodology, risk model) stay whole so a single row
+     is never stranded on an otherwise-empty page; long tables (summary,
+     appendix) still break across pages. */
+  .tpl-table.nobreak {{ break-inside:avoid; page-break-inside:avoid; }}
   @media print {{
     body {{ font-size:12px; }}
     .cover {{ min-height:100vh; }}
     .cover-top {{ min-height:42vh; }}
     .section-break {{ page-break-before:always; }}
-    .finding-block {{ page-break-inside:avoid; }}
   }}
   @page {{
     size:A4; margin:15mm 15mm 20mm 15mm;
@@ -1249,7 +1267,7 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
 
   {methodology_svg}
 
-  <table class="tpl-table">
+  <table class="tpl-table nobreak">
     <thead><tr><th>Phase</th><th>Activities</th></tr></thead>
     <tbody>
       <tr><td>1. Planning &amp; scoping</td>
@@ -1270,7 +1288,7 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
   <h2 class="section-title">4. Risk rating model</h2>
   <p>Severity comes from the CVSS v3.1 base score. Testers may adjust it for business context,
   and must say why when they do.</p>
-  <table class="tpl-table">
+  <table class="tpl-table nobreak">
     <thead><tr><th>Severity</th><th>CVSS score</th><th>Meaning</th></tr></thead>
     <tbody>
       <tr><td><span class="sev-critical">Critical</span></td><td>9.0–10.0</td>
