@@ -994,12 +994,8 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
     # the client name only when it is a real one.
     _footer_name = "" if (data.project_name or "").strip().lower() in ("default", "—", "") \
         else data.project_name
-    page_footer_html = (
-        '<div class="page-footer">'
-        f'<span>{_e(_footer_name)}</span>'
-        '<span>Confidential</span>'
-        '</div>'
-    )
+    # CSS-string-safe (for the @page @bottom-left content string).
+    _footer_css = str(_footer_name).replace("\\", "\\\\").replace('"', '\\"')[:80]
 
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -1197,17 +1193,33 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
     .cover-top {{ min-height:42vh; }}
     .section-break {{ page-break-before:always; }}
   }}
+  /* Running header + footer on EVERY content page (margin boxes), so content
+     flows continuously without manual page-break/header divs that used to leave
+     pages blank or half-empty. */
   @page {{
-    size:A4; margin:15mm 15mm 20mm 15mm;
+    size:A4; margin:20mm 15mm 18mm 15mm;
+    @top-left {{
+      content: "Penetration Test Report";
+      font: 9px Arial, Helvetica, sans-serif; color:{_TPL_RED}; vertical-align:bottom;
+    }}
+    @top-right {{
+      content: "CONFIDENTIAL";
+      font: 9px Arial, Helvetica, sans-serif; color:{_TPL_RED}; vertical-align:bottom;
+    }}
+    @bottom-left {{
+      content: "{_footer_css}";
+      font: 9px Arial, Helvetica, sans-serif; color:#999;
+    }}
     @bottom-right {{
       content: "Page " counter(page) " of " counter(pages);
-      font: 10px Arial, Helvetica, sans-serif; color:#999;
+      font: 9px Arial, Helvetica, sans-serif; color:#999;
     }}
   }}
-  /* No page number on the cover. */
+  /* Cover page: no running header/footer. */
   @page :first {{
     margin:0;
-    @bottom-right {{ content: ""; }}
+    @top-left {{ content: ""; }}  @top-right {{ content: ""; }}
+    @bottom-left {{ content: ""; }}  @bottom-right {{ content: ""; }}
   }}
 </style></head>
 <body>
@@ -1231,8 +1243,7 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
   <div class="cover-footer">CONFIDENTIAL</div>
 </div>
 
-<!-- ==================== PAGE 2: EXEC SUMMARY + SCOPE ==================== -->
-{page_header}
+<!-- ==================== CONTENT (continuous flow; header/footer via @page) ==================== -->
 <div class="content">
 
   <h2 class="section-title">1. Executive summary</h2>
@@ -1252,13 +1263,6 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
   </table>
   <p><strong>Constraints and limitations:</strong> {'No denial-of-service testing. WAF left enabled. Automated testing time-boxed.' if data.testing_mode == 'black_box' else 'No denial-of-service testing. Authenticated scanning with provided credentials.'}</p>
 
-  {page_footer_html}
-</div>
-
-<!-- ==================== PAGE 3: METHODOLOGY + RISK RATING ==================== -->
-<div class="section-break"></div>
-{page_header}
-<div class="content">
 
   <h2 class="section-title">3. Methodology</h2>
   <p>Testing was performed {'manually, supported by automated tools' if data.testing_mode != 'black_box' else 'using automated tools'}, following the
@@ -1304,13 +1308,6 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
     </tbody>
   </table>
 
-  {page_footer_html}
-</div>
-
-<!-- ==================== PAGE 4+: FINDINGS ==================== -->
-<div class="section-break"></div>
-{page_header}
-<div class="content">
 
   <h2 class="section-title">5. Findings summary</h2>
   <table class="tpl-table">
@@ -1326,7 +1323,7 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
   <h2 class="section-title">6. Detailed findings</h2>
   {findings_detail_html}
 
-  <h2 class="section-title section-break">7. Positive observations and testing constraints</h2>
+  <h2 class="section-title">7. Positive observations and testing constraints</h2>
   <p style="font-weight:700;margin:8px 0 2px;">Positive observations</p>
   <ul style="padding-left:20px;margin:4px 0 12px;">
     {positive_items}
@@ -1349,7 +1346,6 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
     </tbody>
   </table>
 
-  {page_footer_html}
 </div>
 
 </body></html>"""
