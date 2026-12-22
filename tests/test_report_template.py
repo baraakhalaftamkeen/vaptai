@@ -86,4 +86,6 @@ def test_appendix_endpoints_table():
 
 def test_methodology_svg_padded_viewbox():
     svg = R._build_methodology_svg()
-    assert svg.startswith("<svg") and 'viewBox="-12 -12' in svg
+    assert svg.startswith("<svg") and 'viewBox="-14 -14' in svg
+    # Larger, bold labels + circular number badges.
+    assert 'font-weight="700"' in svg and "<circle" in svg

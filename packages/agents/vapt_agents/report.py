@@ -671,35 +671,40 @@ def _build_methodology_svg() -> str:
         ("6", "Reporting"),
     ]
     colors = ["#C41230", "#D42040", "#D83A3A", "#E05530", "#E8841A", "#F5A623"]
-    box_w, box_h, gap, arrow_w, pad = 112, 66, 18, 22, 12
-    line_h = 15
+    box_w, box_h, gap, arrow_w, pad, line_h = 116, 84, 12, 24, 14, 16
     total_w = len(phases) * box_w + (len(phases) - 1) * (gap + arrow_w)
     parts: list[str] = []
     for i, (num, label) in enumerate(phases):
         x = i * (box_w + gap + arrow_w)
-        lines = label.split("\n")
+        c = colors[i]
+        cx = x + box_w / 2
+        parts.append(f'<rect x="{x}" y="0" width="{box_w}" height="{box_h}" rx="9" fill="{c}"/>')
+        # White circular number badge, top-centre.
         parts.append(
-            f'<rect x="{x}" y="0" width="{box_w}" height="{box_h}" rx="6" fill="{colors[i]}"/>'
-            # step number badge, top-left, out of the way of the centered label
-            f'<text x="{x + 9}" y="18" font-size="11" font-weight="700" fill="#fff" '
-            f'fill-opacity="0.85" font-family="Arial,Helvetica,sans-serif">{num}</text>'
+            f'<circle cx="{cx:.0f}" cy="21" r="12" fill="#ffffff"/>'
+            f'<text x="{cx:.0f}" y="26" text-anchor="middle" font-size="14" font-weight="800" '
+            f'fill="{c}" font-family="Arial,Helvetica,sans-serif">{num}</text>'
         )
-        # Vertically centre the label block within the box (nudged down to clear the badge).
+        # Larger, bold label centred in the area below the badge.
+        lines = label.split("\n")
+        region_top, region_bot = 40, box_h - 8
         block_h = len(lines) * line_h
-        first_baseline = (box_h - block_h) / 2 + line_h - 2 + 4
+        start = region_top + ((region_bot - region_top) - block_h) / 2 + line_h - 4
         for li, line in enumerate(lines):
-            ty = first_baseline + li * line_h
+            ty = start + li * line_h
             parts.append(
-                f'<text x="{x + box_w / 2:.0f}" y="{ty:.0f}" text-anchor="middle" '
-                f'font-size="11" fill="#fff" font-family="Arial,Helvetica,sans-serif">{line}</text>'
+                f'<text x="{cx:.0f}" y="{ty:.0f}" text-anchor="middle" font-size="13" '
+                f'font-weight="700" fill="#fff" font-family="Arial,Helvetica,sans-serif">{line}</text>'
             )
         if i < len(phases) - 1:
-            ax = x + box_w + gap / 2          # centre the arrow in the gap
+            ax = x + box_w + gap / 2 - 3       # double chevron, centred in the gap
             ay = box_h / 2
-            parts.append(
-                f'<polygon points="{ax:.0f},{ay - 6:.0f} {ax + arrow_w:.0f},{ay:.0f} '
-                f'{ax:.0f},{ay + 6:.0f}" fill="{_TPL_ORANGE}"/>'
-            )
+            for dx in (0, 8):
+                parts.append(
+                    f'<path d="M {ax + dx:.0f},{ay - 7:.0f} L {ax + dx + 9:.0f},{ay:.0f} '
+                    f'L {ax + dx:.0f},{ay + 7:.0f}" fill="none" stroke="{_TPL_ORANGE}" '
+                    f'stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>'
+                )
     # viewBox padded on all sides so boxes/arrows never touch the edges.
     vb_w = total_w + 2 * pad
     vb_h = box_h + 2 * pad
