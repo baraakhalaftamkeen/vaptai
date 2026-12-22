@@ -3940,6 +3940,48 @@ def build_engagement_graph(
                 if _crawled_api:
                     _api_eps.extend(_probe_crawled_api_urls(
                         _crawled_api, scope.target))
+                # 5c. Prepend the app's REAL auth routes, harvested from its JS
+                # bundle (e.g. OWASP Juice Shop's /rest/user/login), as login/
+                # signup endpoints. _API_PROBE_PATHS above only GUESSES
+                # conventional paths (/api/auth/login, /api/v1/sessions, …); on a
+                # SPA like Juice Shop those 404/500, so the generic form_map
+                # consumers (weak_cred, stored_xss, csrf) brute-force phantom
+                # endpoints and never reach the real login. That is exactly why
+                # run ad173bd6's weak_cred_probe hit only /api/auth/* and missed
+                # admin123, even though auth_bypass (which pulls these via
+                # get_harvested_auth_urls) DID find the login SQLi. Prepending
+                # makes the real routes available to ALL form_map consumers, and
+                # ordered first so a dispatch budget reaches them. No-op when the
+                # harvest cache is empty (returns []), so this only ever adds the
+                # discovered real endpoints — never app-specific guesses.
+                _existing_urls = {ep["url"] for ep in _api_eps}
+                _harvested_eps: list[dict] = []
+                _seen_harvest: set[str] = set()
+                for _hbase in bases[:3]:
+                    try:
+                        _h_reg, _h_login = web_login.get_harvested_auth_urls(_hbase)
+                    except Exception:
+                        _h_reg, _h_login = [], []
+                    for _hcat, _hurls in (("login", _h_login), ("signup", _h_reg)):
+                        for _hurl in _hurls:
+                            if (not _hurl) or _hurl in _existing_urls \
+                                    or _hurl in _seen_harvest:
+                                continue
+                            _seen_harvest.add(_hurl)
+                            _harvested_eps.append({
+                                "url": _hurl,
+                                "category": _hcat,
+                                "get_status": 200,
+                                "post_status": 0,
+                                "fields": [
+                                    {"name": "email", "type": "email"},
+                                    {"name": "password", "type": "password"},
+                                ],
+                                "content_type": "application/json",
+                                "is_json_api": True,
+                            })
+                if _harvested_eps:
+                    _api_eps = _harvested_eps + _api_eps
                 _disc["api_probe"] = len(_api_eps)
 
                 if _api_eps:
