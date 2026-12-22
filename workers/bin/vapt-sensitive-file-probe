@@ -57,10 +57,19 @@ _SENS_EXT = {
     "zip": ("archive", "medium"), "tar": ("archive", "medium"),
     "dump": ("memory/db dump", "high"), "pcap": ("packet capture", "high"),
 }
-# Sensitive by name hint.
+# Sensitive by name hint. Deliberately EXCLUDES words that routinely name
+# public, non-confidential content and caused false positives / over-rating:
+#   - "legal"        -> public legal notices / terms (e.g. /ftp/legal.md is a
+#                       lorem-ipsum legal page, not a secret).
+#   - "announcement" -> public marketing announcements.
+#   - "encrypted"    -> an exposed *encrypted* blob (e.g. announcement_encrypted.md)
+#                       is opaque without the key, so it is not a meaningful data
+#                       exposure on its own.
+# The retained hints denote genuinely confidential material; real secrets are
+# also caught by extension via _SENS_EXT regardless of name.
 _SENS_NAME = re.compile(
     r"(acquisition|confidential|secret|private|credential|password|incident|"
-    r"legal|internal|employee|salary|payroll|encrypted|announcement|quarantine)",
+    r"internal|employee|salary|payroll|quarantine)",
     re.IGNORECASE)
 _HREF = re.compile(r'href\s*=\s*["\']([^"\'?#]+)["\']', re.IGNORECASE)
 

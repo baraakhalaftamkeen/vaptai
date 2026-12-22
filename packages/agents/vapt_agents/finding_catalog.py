@@ -489,7 +489,14 @@ CATALOG: dict[str, dict] = {
         "cwe": ["CWE-200"], "owasp": ["OWASP A05:2021"],
     },
     "cors_misconfiguration": {
-        "severity": "medium",
+        # Floor is LOW: a wildcard `Access-Control-Allow-Origin: *` WITHOUT
+        # `Access-Control-Allow-Credentials: true` cannot read authenticated
+        # responses (browsers refuse credentials with a wildcard), so it is a
+        # low-severity hardening gap. The probe already calibrates higher —
+        # medium when it reflects an arbitrary Origin, high when it does so WITH
+        # credentials — and those stay above this floor. A medium floor here was
+        # over-rating the common, low-risk wildcard-only case.
+        "severity": "low",
         "title": "CORS misconfiguration (overly permissive)",
         "description": "The CORS policy reflects arbitrary origins or uses a wildcard, which (especially "
                        "with credentials allowed) lets a malicious site read authenticated responses.",
