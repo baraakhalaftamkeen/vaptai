@@ -35,6 +35,7 @@ _TOOL_PREFIXES = (
     "rest_bola_probe", "mass_assign_probe", "jwt_forge_probe", "api_exposure_probe",
     "sensitive_file_probe", "auth_takeover_probe", "domxss_verify_probe",
     "nosql_body_probe", "url_fetch_probe", "yaml_deser_probe", "xxe_probe",
+    "stored_xss_verify_probe", "dep_audit_probe",
 )
 
 # severity: calibrated default. Use the LOWEST honest rating — enrichment/validate can
@@ -489,7 +490,14 @@ CATALOG: dict[str, dict] = {
         "cwe": ["CWE-200"], "owasp": ["OWASP A05:2021"],
     },
     "cors_misconfiguration": {
-        "severity": "medium",
+        # Floor is LOW: a wildcard `Access-Control-Allow-Origin: *` WITHOUT
+        # `Access-Control-Allow-Credentials: true` cannot read authenticated
+        # responses (browsers refuse credentials with a wildcard), so it is a
+        # low-severity hardening gap. The probe already calibrates higher —
+        # medium when it reflects an arbitrary Origin, high when it does so WITH
+        # credentials — and those stay above this floor. A medium floor here was
+        # over-rating the common, low-risk wildcard-only case.
+        "severity": "low",
         "title": "CORS misconfiguration (overly permissive)",
         "description": "The CORS policy reflects arbitrary origins or uses a wildcard, which (especially "
                        "with credentials allowed) lets a malicious site read authenticated responses.",
@@ -516,6 +524,27 @@ CATALOG: dict[str, dict] = {
         "recommendation": "Remove sensitive files from the web root; require authorization and return "
                           "404/403 for them; audit static-file serving.",
         "cwe": ["CWE-538", "CWE-200"], "owasp": ["OWASP A05:2021"],
+    },
+    # --- Software composition / vulnerable dependencies (dep_audit_probe) ----------
+    "vulnerable_dependency": {
+        "severity": "high",
+        "title": "Dependency with known vulnerabilities",
+        "description": "A third-party dependency is pinned to a version with published security "
+                       "advisories (matched against the OSV.dev database). Known-vulnerable "
+                       "components are directly exploitable when the affected code path is reachable.",
+        "recommendation": "Upgrade the dependency to a fixed release; adopt automated dependency "
+                          "scanning (e.g. Dependabot/Renovate + an SCA gate) in CI.",
+        "cwe": ["CWE-1035", "CWE-937"], "owasp": ["OWASP A06:2021"],
+    },
+    "dependency_manifest_exposed": {
+        "severity": "low",
+        "title": "Dependency manifest exposed",
+        "description": "A dependency manifest (package-lock.json, requirements.txt, composer.lock, "
+                       "…) is retrievable over HTTP, disclosing the exact component versions in use "
+                       "and handing an attacker a ready map of known-vulnerable dependencies.",
+        "recommendation": "Do not serve dependency manifests or their backups from the web root; "
+                          "return 404/403 and audit static-file serving.",
+        "cwe": ["CWE-538", "CWE-200"], "owasp": ["OWASP A05:2021", "OWASP A06:2021"],
     },
     "path_traversal_nullbyte": {
         "severity": "high",

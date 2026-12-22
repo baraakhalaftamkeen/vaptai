@@ -141,17 +141,28 @@ def _parse_extras(s: str) -> dict:
 def _submit(sess, post_url, param, payload, extras, json_mode, trace) -> bool:
     body = dict(extras)
     body[param] = payload
-    try:
-        if json_mode:
-            r = sess.post(post_url, json=body, timeout=_REQ_TIMEOUT, allow_redirects=False)
-        else:
-            r = sess.post(post_url, data=body, timeout=_REQ_TIMEOUT, allow_redirects=False)
-    except Exception as e:
-        trace.append({"phase": "submit", "url": post_url[:100], "error": str(e)[:120]})
-        return False
-    trace.append({"phase": "submit", "url": post_url[:100], "param": param,
-                  "status": r.status_code})
-    return 200 <= r.status_code < 400
+    # The storage endpoint is not always POST. Juice Shop creates a product
+    # review with PUT /rest/products/:id/reviews (POST there 500s), and some
+    # APIs use PATCH. Try POST first, then fall back to PUT/PATCH on a status
+    # that signals "wrong method/handler" (404/405/500) rather than giving up.
+    last_status = None
+    for method in ("POST", "PUT", "PATCH"):
+        try:
+            kw = {"json": body} if json_mode else {"data": body}
+            r = sess.request(method, post_url, timeout=_REQ_TIMEOUT,
+                             allow_redirects=False, **kw)
+        except Exception as e:
+            trace.append({"phase": "submit", "url": post_url[:100],
+                          "method": method, "error": str(e)[:120]})
+            return False
+        last_status = r.status_code
+        trace.append({"phase": "submit", "url": post_url[:100], "param": param,
+                      "method": method, "status": r.status_code})
+        if 200 <= r.status_code < 400:
+            return True
+        if r.status_code not in (404, 405, 500, 501):
+            break   # a 4xx like 400/401/403 means the method matched; don't thrash
+    return False
 
 
 def _inject_session_and_render(driver, origin, view_url, cookie, budget, trace) -> bool:

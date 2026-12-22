@@ -127,6 +127,36 @@ def _is_code_asset(url: str, content_type: str) -> bool:
     return path.endswith((".js", ".mjs", ".cjs", ".css", ".map"))
 
 
+_LOCALE_JSON_RE = re.compile(r"^[a-z]{2}([_-][a-z]{2})?\.json$")
+
+
+def _is_i18n_asset(url: str) -> bool:
+    """Locale / translation (i18n) bundles are full of UI strings like
+    ``"LABEL_PASSWORD": "Password"`` and ``"MANDATORY_PASSWORD": "Please provide
+    a password."``. The password-field/value and password-hash heuristics match
+    that *label text* and produce false positives (observed on
+    ``/assets/i18n/en.json``) — it is static UI copy, not leaked data. Detect by
+    the universal i18n convention: an ``/i18n/`` (or ``/locale(s)/``) path
+    segment, or a bare locale-code JSON filename (``en.json``, ``de_DE.json``).
+    This is a framework-agnostic convention, not an app-specific path."""
+    path = urlparse(url).path.lower()
+    if "/i18n/" in path or "/locales/" in path or "/locale/" in path:
+        return True
+    base = path.rsplit("/", 1)[-1]
+    return bool(_LOCALE_JSON_RE.match(base))
+
+
+def _looks_like_ui_text(val: str) -> bool:
+    """A captured ``password`` value that is natural-language UI copy (a label or
+    a sentence) is not a leaked credential. Real passwords/hashes are compact
+    tokens; sentences contain spaces and prose punctuation. Guards the value
+    heuristic even for non-i18n responses that embed such strings."""
+    v = val.strip()
+    if " " in v and re.fullmatch(r"[A-Za-z][A-Za-z ,.'!?-]{3,}", v):
+        return True
+    return False
+
+
 def _is_in_script_or_comment(body: str, match_start: int) -> bool:
     """Rough check: is the match inside <script> or <!-- comment -->?"""
     pre = body[max(0, match_start - 500):match_start].lower()
@@ -175,10 +205,10 @@ def main() -> int:
         if r.status_code != 200 or len(body) < 100:
             continue
 
-        is_code = _is_code_asset(url, ctype)
+        is_code = _is_code_asset(url, ctype) or _is_i18n_asset(url)
         if is_code:
             out["trace"].append({"url": url,
-                                 "note": "code asset (JS/CSS) — value/hash heuristics skipped"})
+                                 "note": "code/i18n asset — value/hash heuristics skipped"})
 
         for pattern_id, pattern_name, pattern_re, severity in _PII_PATTERNS:
             # The password-hash heuristic is too noisy against minified code;
@@ -220,6 +250,8 @@ def main() -> int:
                 continue
             val = m.group(1)
             if len(val) < 4 or val in ("true", "false", "null", "undefined", "none"):
+                continue
+            if _looks_like_ui_text(val):          # label/sentence, not a credential
                 continue
             dedup_key = f"password_value:{url}"
             if dedup_key in found_types:
