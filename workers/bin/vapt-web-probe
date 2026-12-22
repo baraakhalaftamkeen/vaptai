@@ -381,29 +381,42 @@ class _Session:
     def get(self, url: str, cls: str, allow_redirects: bool = False):
         if not self._reserve_budget():
             return None
-        try:
-            r = self.s.get(url, timeout=_TIMEOUT, allow_redirects=allow_redirects)
-            with self._lock:
-                self._record(url, r.status_code, cls)
-            return r
-        except Exception as e:
-            with self._lock:
-                self._record(url, None, cls, f"err:{type(e).__name__}")
-            return None
+        # Retry transient connection failures. On a long/heavy run the target
+        # resets or drops connections under load; a single dropped request used
+        # to silently yield status=None and skip detection (run ad173bd6 lost
+        # the search-SQLi payloads this way). Retries share the one reserved
+        # budget unit — this is the same logical request, not a new one.
+        last_exc = None
+        for _attempt in range(3):
+            try:
+                r = self.s.get(url, timeout=_TIMEOUT, allow_redirects=allow_redirects)
+                with self._lock:
+                    self._record(url, r.status_code, cls)
+                return r
+            except Exception as e:
+                last_exc = e
+                time.sleep(0.3 * (_attempt + 1))
+        with self._lock:
+            self._record(url, None, cls, f"err:{type(last_exc).__name__}")
+        return None
 
     def post(self, url: str, data, headers, cls: str):
         if not self._reserve_budget():
             return None
-        try:
-            r = self.s.post(url, data=data, headers=headers,
-                            timeout=_TIMEOUT, allow_redirects=False)
-            with self._lock:
-                self._record(url, r.status_code, cls)
-            return r
-        except Exception as e:
-            with self._lock:
-                self._record(url, None, cls, f"err:{type(e).__name__}")
-            return None
+        last_exc = None
+        for _attempt in range(3):
+            try:
+                r = self.s.post(url, data=data, headers=headers,
+                                timeout=_TIMEOUT, allow_redirects=False)
+                with self._lock:
+                    self._record(url, r.status_code, cls)
+                return r
+            except Exception as e:
+                last_exc = e
+                time.sleep(0.3 * (_attempt + 1))
+        with self._lock:
+            self._record(url, None, cls, f"err:{type(last_exc).__name__}")
+        return None
 
 
 # Params explicitly present in the probed URL's query string (filled in main()).
@@ -996,6 +1009,25 @@ def _probe_xxe(sess: _Session, base_url: str) -> list[dict]:
     return out
 
 
+def _url_with_params(base_url: str, params: dict) -> str:
+    """Build a GET URL, REPLACING any existing occurrences of these param keys in
+    base_url's query instead of appending duplicates. A dispatch that points us at
+    `/rest/products/search?q=1` with param `q` would otherwise yield
+    `/rest/products/search?q=1&q=<payload>`, which frameworks parse as q=['1','<payload>']
+    (an array) — the injection lands in the wrong place and the probe misses it (exactly
+    how run ad173bd6 missed the search SQLi). Other query params are preserved."""
+    from urllib.parse import urlsplit, urlunsplit, parse_qsl
+    try:
+        parts = urlsplit(base_url)
+        keep = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+                if k not in params]
+        q = urlencode(keep + list(params.items()))
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, q, parts.fragment))
+    except Exception:
+        # Fall back to the old append behaviour rather than dropping the request.
+        return f"{base_url}{'&' if '?' in base_url else '?'}{urlencode(params)}"
+
+
 def _send(sess: _Session, base_url: str, method: str, content_type: str,
           params: dict, cls: str, allow_redirects: bool = False):
     """Dispatch a request with the chosen method + content-type. GET puts params in the
@@ -1016,7 +1048,7 @@ def _send(sess: _Session, base_url: str, method: str, content_type: str,
             headers = {"Content-Type": "application/x-www-form-urlencoded"}
         return sess.post(base_url, data=body, headers=headers, cls=cls)
     # GET
-    url = f"{base_url}{'&' if '?' in base_url else '?'}{urlencode(params)}"
+    url = _url_with_params(base_url, params)
     return sess.get(url, cls=cls, allow_redirects=allow_redirects)
 
 
