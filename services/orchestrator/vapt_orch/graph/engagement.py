@@ -3737,6 +3737,31 @@ def build_engagement_graph(
                                 {"discovered": len(authed_urls),
                                  "sample": [u[-120:] for u in authed_urls[:10]],
                                  "authenticated": bool(cookie)})
+            # Deterministic seed: harvest the app's own API/REST route strings from
+            # its JS bundle (the SAME source that reveals /rest/user/login) and
+            # persist them as discovery seeds. The live crawl surfaces routes like
+            # /rest/products/search, /rest/products/reviews and /rest/memories only
+            # inconsistently (run 086c3a74 found memories/search in one run, not the
+            # next), so NoSQL / search-SQLi / PII coverage varied run-to-run. Seeding
+            # the bundle-named routes makes them probed on EVERY run.
+            try:
+                _harvested_api: list[str] = []
+                for _hb in bases[:3]:
+                    for _hu in web_login.get_harvested_api_paths(_hb):
+                        if _hu not in _harvested_api:
+                            _harvested_api.append(_hu)
+                if _harvested_api:
+                    _persist_authed_discovery(_harvested_api[:200])
+                    _disc["js_api_harvest"] = len(_harvested_api)
+                    ledger.record_event(db, scope.run_id, "webvuln.js_api_harvest",
+                                        {"harvested": len(_harvested_api),
+                                         "sample": _harvested_api[:12]})
+            except Exception as _hae:
+                try:
+                    ledger.record_event(db, scope.run_id, "webvuln.js_api_harvest",
+                                        {"error": str(_hae)[:200]})
+                except Exception:
+                    pass
         except Exception as e:
             try:
                 ledger.record_event(db, scope.run_id, "webvuln.authed_crawl",

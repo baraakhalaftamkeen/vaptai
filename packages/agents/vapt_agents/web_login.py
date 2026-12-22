@@ -971,6 +971,19 @@ _HARVEST_ASSET_SUFFIXES = (
 # Cache of harvested (register_paths, login_paths) per base URL so the discovery
 # runs once per self-register attempt and is shared across register→login→cookie.
 _harvested_auth_paths: dict[str, tuple[list[str], list[str]]] = {}
+# Cache of ALL high-value API/REST paths harvested from the same JS pass, so
+# discovery can be seeded with the app's own route strings deterministically
+# (not just auth). Populated alongside _harvested_auth_paths.
+_harvested_api_paths: dict[str, list[str]] = {}
+# A harvested path worth seeding into discovery: an /api/ or /rest/ route, or a
+# GraphQL endpoint. Framework-agnostic conventions, not app-specific paths.
+_API_PATH_RE = re.compile(r"^/(?:api|rest)/|^/graphql\b", re.IGNORECASE)
+# /api/ or /rest/ routes EMBEDDED anywhere in a string — SPAs build them as
+# template literals like `${this.hostServer}/rest/products/search?q=${t}`, where
+# the path is not at the string start so _JS_PATH_RE misses it. Stops at the
+# first template/query delimiter ($ { } ? # ` ' " space).
+_API_EMBEDDED_RE = re.compile(
+    r"/(?:api|rest)/[A-Za-z0-9._~\-]+(?:/[A-Za-z0-9._~\-]+)*", re.IGNORECASE)
 
 
 def _harvest_js_auth_endpoints(base_url: str, *, timeout_s: int = 6,
@@ -988,12 +1001,15 @@ def _harvest_js_auth_endpoints(base_url: str, *, timeout_s: int = 6,
     _lg = _lm.getLogger("vapt.web_login")
     reg: list[str] = []
     login: list[str] = []
+    api: list[str] = []
     seen_r: set[str] = set()
     seen_l: set[str] = set()
+    seen_a: set[str] = set()
     try:
         import requests as _req
     except Exception:
         _harvested_auth_paths[base] = ([], [])
+        _harvested_api_paths[base] = []
         return [], []
     try:
         sess = _req.Session()
@@ -1033,13 +1049,33 @@ def _harvest_js_auth_endpoints(base_url: str, *, timeout_s: int = 6,
                     if path not in seen_r:
                         seen_r.add(path)
                         reg.append(path)
+                # Independently collect every high-value API/REST route — these
+                # are the app's own sink strings (/rest/products/search,
+                # /rest/products/reviews, /rest/memories, /api/<Model>, …) that
+                # the live crawl surfaces only inconsistently.
+                if _API_PATH_RE.search(path) and path not in seen_a:
+                    seen_a.add(path)
+                    api.append(path)
+            # Second pass: /api/ or /rest/ routes embedded mid-string (template
+            # literals), e.g. `${host}/rest/products/search` — caught here but not
+            # by the quoted-literal loop above.
+            for m in _API_EMBEDDED_RE.finditer(body or ""):
+                path = m.group(0).rstrip("/")
+                low = path.lower()
+                if len(path) < 5 or low.endswith(_HARVEST_ASSET_SUFFIXES):
+                    continue
+                if path not in seen_a:
+                    seen_a.add(path)
+                    api.append(path)
         reg = reg[:max_each]
         login = login[:max_each]
-        _lg.info("harvest(%s) js_bodies=%d register=%s login=%s",
-                 base, len(bodies) - 1, reg[:5], login[:5])
+        api = api[:200]
+        _lg.info("harvest(%s) js_bodies=%d register=%s login=%s api=%d",
+                 base, len(bodies) - 1, reg[:5], login[:5], len(api))
     except Exception as _he:
         _lg.debug("harvest(%s) failed: %s", base, _he)
     _harvested_auth_paths[base] = (reg, login)
+    _harvested_api_paths[base] = api
     return reg, login
 
 
@@ -1073,6 +1109,26 @@ def get_harvested_auth_urls(base_url: str) -> tuple[list[str], list[str]]:
     reg_urls = [base + p for p in reg_paths]
     login_urls = [base + p for p in login_paths]
     return reg_urls, login_urls
+
+
+def get_harvested_api_paths(base_url: str, *, timeout_s: int = 6) -> list[str]:
+    """Absolute API/REST URLs harvested from the target's JS bundle for this base.
+
+    Unlike `get_harvested_auth_urls` (cache-only), this TRIGGERS a harvest if the
+    base has not been mined yet, so discovery can seed the app's own route strings
+    deterministically every run. These are the SAME source that reveals
+    `/rest/user/login` — extended to every `/api/` and `/rest/` route the bundle
+    names (`/rest/products/search`, `/rest/products/reviews`, `/rest/memories`,
+    `/api/<Model>`, …). Seeding them removes the run-to-run coverage variance where
+    NoSQL / search-SQLi / memories were probed only when the live crawl happened
+    to find them. Best-effort; returns [] when nothing could be harvested."""
+    base = base_url.rstrip("/")
+    if base not in _harvested_api_paths:
+        try:
+            _harvest_js_auth_endpoints(base, timeout_s=min(timeout_s, 6))
+        except Exception:
+            return []
+    return [base + p for p in _harvested_api_paths.get(base, [])]
 
 
 def try_api_register(base_url: str, *, timeout_s: int = 10
