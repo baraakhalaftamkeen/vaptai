@@ -686,6 +686,13 @@ def human_title(ftype: str, raw_title: str = "") -> str:
     tool-prefix-stripped raw title. 'no issue detected' placeholders → 'No issues detected'."""
     e = _resolve(ftype)
     if e and e.get("title"):
+        # Name the specific component for a vulnerable dependency, so each finding
+        # reads "Vulnerable dependency: adm-zip 0.5.16" instead of a generic title.
+        if ftype == "vulnerable_dependency":
+            m = re.search(r"\(param\s+([^)]+)\)", str(raw_title or ""))
+            if m:
+                pkg = m.group(1).strip().replace("@", " ")
+                return f"Vulnerable dependency: {pkg}"
         return e["title"]
     if _NO_ISSUE_RE.match(str(raw_title or "")):
         return "No issues detected"

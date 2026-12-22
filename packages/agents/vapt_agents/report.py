@@ -873,6 +873,41 @@ def _templatize_asset(url: str) -> str:
     return _ASSET_ID_SEG_RE.sub("/{id}", str(url))
 
 
+_ADVISORY_RE = re.compile(r"(?:GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}|CVE-\d{4}-\d{3,7})",
+                          re.IGNORECASE)
+
+
+def _dep_components_table(members: list[dict]) -> str:
+    """For a grouped vulnerable_dependency finding, list EACH affected component
+    (package, version, advisory IDs) in a table — so the report names every
+    vulnerable dependency instead of a single generic block."""
+    rows: list[str] = []
+    seen: set[str] = set()
+    for m in members:
+        param = ""
+        evidence = ""
+        for o in m.get("observations", []):
+            d = o.get("detail", {}) or {}
+            param = param or str(d.get("param", ""))
+            evidence = evidence or str(d.get("evidence", ""))
+        if not param or param in seen:
+            continue
+        seen.add(param)
+        pkg, _, ver = param.partition("@")
+        advisories = ", ".join(dict.fromkeys(_ADVISORY_RE.findall(evidence))) or "—"
+        rows.append(
+            f"<tr><td>{_e(pkg)}</td><td>{_e(ver or '—')}</td><td>{_e(advisories)}</td></tr>"
+        )
+    if not rows:
+        return ""
+    return (
+        '<p class="finding-section-title">Vulnerable components</p>'
+        '<table class="tpl-table"><thead><tr>'
+        '<th>Package</th><th>Version</th><th>Known advisories (OSV.dev)</th>'
+        '</tr></thead><tbody>' + "".join(rows) + '</tbody></table>'
+    )
+
+
 def _build_references(refs: dict) -> str:
     items: list[str] = []
     for cwe in refs.get("cwe", [])[:3]:
@@ -1474,6 +1509,10 @@ def _render_finding_block(f: dict, idx: int, members: list[dict] | None = None) 
 
     evidence_html = _extract_evidence_blocks(f)
     references_html = _build_references(refs)
+    # Vulnerable-dependency findings group many packages into one block; list each
+    # affected component (package, version, advisories) so the report names them.
+    components_html = (_dep_components_table(members)
+                       if f.get("ftype") == "vulnerable_dependency" else "")
 
     # CVE references from enrichment (NVD link + advisory refs) — a clickable "read more".
     cve_id = str(enr.get("cve_id") or "").strip()
@@ -1505,6 +1544,7 @@ def _render_finding_block(f: dict, idx: int, members: list[dict] | None = None) 
         f'</table>'
         f'<p class="finding-section-title">Description</p>'
         f'<p class="finding-desc">{_e(description)}</p>'
+        f'{components_html}'
         f'<p class="finding-section-title">Steps to reproduce</p>'
         f'<ol class="finding-steps">{steps_html}</ol>'
         f'<p class="finding-section-title">Evidence</p>'
