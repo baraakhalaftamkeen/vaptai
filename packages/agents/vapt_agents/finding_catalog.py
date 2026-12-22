@@ -696,6 +696,169 @@ def human_title(ftype: str, raw_title: str = "") -> str:
     return strip_tool_prefix(raw_title) or raw_title
 
 
+# Per-type CVSS v3.1 (base score + vector) and concrete reproduce steps. Kept in a
+# dedicated map so catalog entries stay compact; the report merges these into the
+# entry. `reproduce` steps use the `{url}` placeholder, filled with the finding's
+# real affected URL at render time, so each step names the exact method + path +
+# payload instead of a vague "send a request with a modified payload".
+_TYPE_CVSS_REPRO: dict[str, dict] = {
+    "auth_bypass": {
+        "cvss": 9.8, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+        "reproduce": [
+            "Send a POST request to {url} with a SQL-injection payload in the "
+            "identity field, e.g. JSON body {\"email\": \"' OR 1=1--\", \"password\": \"x\"}.",
+            "Observe an HTTP 200 response carrying a valid session / authentication "
+            "token — authentication was bypassed without valid credentials.",
+        ],
+    },
+    "sqli_auth_bypass": {
+        "cvss": 9.8, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+        "reproduce": [
+            "Send a POST request to {url} with a SQL-injection payload in the login "
+            "field, e.g. JSON body {\"email\": \"' OR 1=1--\", \"password\": \"x\"}.",
+            "Observe an HTTP 200 with a valid authentication token returned.",
+        ],
+    },
+    "mass_assignment": {
+        "cvss": 9.8, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+        "reproduce": [
+            "Send a POST request to {url} with an extra privileged field the UI never "
+            "exposes, e.g. JSON body {\"email\": \"attacker@test.local\", "
+            "\"password\": \"Passw0rd!\", \"role\": \"admin\"}.",
+            "Verify the returned user record shows role=admin — the server accepted the "
+            "attacker-controlled field.",
+            "Log in as that account and confirm it has administrative access.",
+        ],
+    },
+    "bola_write": {
+        "cvss": 9.1, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N",
+        "reproduce": [
+            "Authenticate as a low-privilege user (user A).",
+            "Send a PUT request to {url} — an object owned by a DIFFERENT user — with a "
+            "modified JSON body, e.g. {\"quantity\": 99}.",
+            "Observe an HTTP 200 and confirm the change persisted on the other user's "
+            "object: object-level write authorization is not enforced.",
+        ],
+    },
+    "bola_delete": {
+        "cvss": 9.1, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:H/A:H",
+        "reproduce": [
+            "Authenticate as a low-privilege user.",
+            "Send a DELETE request to {url} — an object owned by another user.",
+            "Observe an HTTP 2xx and confirm the other user's object was removed.",
+        ],
+    },
+    "bola_object": {
+        "cvss": 7.1, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
+        "reproduce": [
+            "Authenticate as a low-privilege user.",
+            "Send a GET request to {url} — an object you do NOT own.",
+            "Observe an HTTP 200 returning the other user's record: object-level read "
+            "authorization is not enforced.",
+        ],
+    },
+    "bola_collection": {
+        "cvss": 7.5, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
+        "reproduce": [
+            "Authenticate as a low-privilege user.",
+            "Send a GET request to {url}.",
+            "Observe the full collection (every user's records) returned instead of only "
+            "your own.",
+        ],
+    },
+    "unauth_data_exposure": {
+        "cvss": 7.5, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+        "reproduce": [
+            "Send an UNAUTHENTICATED GET request to {url} (no Authorization header).",
+            "Observe sensitive records returned in the response without any authentication.",
+        ],
+    },
+    "nosql_injection": {
+        "cvss": 9.1, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N",
+        "reproduce": [
+            "Authenticate as a low-privilege user.",
+            "Send a PATCH request to {url} with a NoSQL operator as the selector, e.g. "
+            "JSON body {\"id\": {\"$ne\": -1}, \"message\": \"x\"}.",
+            "Observe the response report many affected documents (e.g. {\"modified\": 29}) "
+            "— the operator matched every record instead of one.",
+        ],
+    },
+    "jwt_signature_not_verified": {
+        "cvss": 9.8, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+        "reproduce": [
+            "Take a valid JWT and re-encode its header with \"alg\":\"none\", dropping the "
+            "signature segment (token ends with a trailing dot).",
+            "Send a request to {url} with header Authorization: Bearer <unsigned-token>.",
+            "Observe an HTTP 200 while a token with a tampered HS256 signature is rejected "
+            "(401): the server accepts unsigned tokens — signature verification is skipped.",
+        ],
+    },
+    "config_disclosure": {
+        "cvss": 7.5, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+        "reproduce": [
+            "Send an unauthenticated GET request to {url}.",
+            "Observe the full application configuration returned in the response body.",
+        ],
+    },
+    "captcha_answer_disclosure": {
+        "cvss": 5.3, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+        "reproduce": [
+            "Send a GET request to {url}.",
+            "Observe the response includes both the CAPTCHA challenge and its expected "
+            "answer, defeating the control.",
+        ],
+    },
+    "sensitive_file_exposure": {
+        "cvss": 7.5, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+        "reproduce": [
+            "Send a GET request to {url}.",
+            "Observe the sensitive file's contents returned (HTTP 200) without "
+            "authentication.",
+        ],
+    },
+    "path_traversal_nullbyte": {
+        "cvss": 7.5, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+        "reproduce": [
+            "Send a GET request to {url} — a poison-null-byte / double-extension variant "
+            "of a filtered path.",
+            "Observe the unintended backup/source file returned, bypassing the server's "
+            "extension filter.",
+        ],
+    },
+    "password_change_without_current": {
+        "cvss": 8.1, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:N/I:H/A:N",
+        "reproduce": [
+            "Authenticate as a user.",
+            "Send a request to {url} supplying ONLY a new password (omit the current "
+            "password), e.g. ?new=NewPass123&repeat=NewPass123.",
+            "Observe the password changes successfully and log in with the new password — "
+            "no proof of the current password was required.",
+        ],
+    },
+    "vulnerable_dependency": {
+        "cvss": 8.1, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:L",
+        "reproduce": [
+            "Retrieve the application's dependency manifest (see {url}).",
+            "Match each pinned component version against the OSV.dev / NVD advisory "
+            "databases.",
+            "Confirm the listed version falls within a published advisory's affected range.",
+        ],
+    },
+    "directory_listing": {
+        "cvss": 5.3, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+        "reproduce": [
+            "Send a GET request to {url}.",
+            "Observe an auto-generated index listing the directory's files.",
+        ],
+    },
+}
+
+
+def cvss_repro(ftype: str) -> dict:
+    """CVSS (score + vector) and concrete reproduce steps for a finding type, or {}."""
+    return _TYPE_CVSS_REPRO.get(ftype or "", {})
+
+
 def lookup(title: str, detail: dict | None) -> tuple[str, dict | None]:
     """(finding_type, catalog_entry_or_None) for a finding."""
     ftype = finding_type(title, detail)

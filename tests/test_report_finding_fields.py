@@ -1,0 +1,82 @@
+"""Report finding-block rendering: CVSS (never blank + vector), CWE names,
+concrete per-type reproduce steps, request/response evidence, and step alignment.
+"""
+from __future__ import annotations
+
+import html as _html
+
+from vapt_agents import report as R
+
+
+def _block(f: dict) -> str:
+    return _html.unescape(R._render_finding_block(f, 1))
+
+
+def test_cvss_never_blank_uses_severity_fallback():
+    # No catalog cvss, no measured score -> severity-calibrated value + vector.
+    f = {"title": "x", "severity": "high", "framework_refs": {"cwe": ["CWE-200"]},
+         "observations": [], "cvss": None, "cvss_vector": ""}
+    # gather normally fills cvss; emulate the fallback path via _resolve_cvss.
+    score, vector = R._resolve_cvss([], None, {}, "high")
+    assert score is not None and vector.startswith("CVSS:3.1/")
+
+
+def test_cvss_cell_shows_score_and_vector():
+    cell = R._cvss_cell(9.8, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")
+    assert "9.8" in cell and "CVSS:3.1/" in cell
+
+
+def test_cwe_label_includes_name():
+    assert "SQL Injection" in R._cwe_label({"cwe": ["CWE-89"]})
+    assert R._cwe_label({"cwe": ["CWE-89"]}).startswith("CWE-89:")
+
+
+def test_bola_write_reproduce_is_concrete():
+    f = {"title": "bola_write", "severity": "critical",
+         "framework_refs": {"cwe": ["CWE-639"]}, "observations": [],
+         "cvss": 9.1, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N",
+         "reproduce": [s.replace("{url}", "{url}") for s in
+                       __import__("vapt_agents.finding_catalog", fromlist=["x"])
+                       .cvss_repro("bola_write")["reproduce"]],
+         "target_url": "http://localhost:3001/api/BasketItems/1"}
+    out = _block(f)
+    assert "PUT request to http://localhost:3001/api/BasketItems/1" in out
+    assert "quantity" in out
+
+
+def test_mass_assignment_reproduce_shows_role_admin():
+    from vapt_agents import finding_catalog as fc
+    f = {"title": "mass_assignment", "severity": "critical",
+         "framework_refs": {"cwe": ["CWE-915"]}, "observations": [],
+         "cvss": 9.8, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+         "reproduce": fc.cvss_repro("mass_assignment")["reproduce"],
+         "target_url": "http://localhost:3001/api/Users"}
+    out = _block(f)
+    assert "POST request to http://localhost:3001/api/Users" in out
+    assert '"role": "admin"' in out
+    assert "role=admin" in out       # the verify step
+
+
+def test_evidence_shows_request_body_and_response():
+    f = {"title": "mass_assignment", "severity": "critical",
+         "framework_refs": {"cwe": ["CWE-915"]},
+         "observations": [{"source_tool": "mass_assign_probe", "detail": {
+             "url": "http://x/api/Users", "method": "POST",
+             "request_body": '{"email":"a","password":"p","role":"admin"}',
+             "response": 'HTTP 201 {"role":"admin"}',
+             "confirmed": True, "evidence": "privilege escalation"}}],
+         "cvss": 9.8}
+    out = _block(f)
+    assert "Request body:" in out and '"role":"admin"' in out
+    assert "HTTP 201" in out
+
+
+def test_steps_alignment_splits_inline_numbering():
+    # Enrichment text with an inline "2." must become two aligned <li> items.
+    f = {"title": "x", "severity": "high", "framework_refs": {},
+         "observations": [], "cvss": 7.5,
+         "enrichment": {"steps_to_reproduce":
+                        "1. Do the first thing. 2. Verify the second thing."}}
+    out = _block(f)
+    assert out.count("<li>") >= 2
+    assert "Verify the second thing" in out

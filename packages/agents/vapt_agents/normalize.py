@@ -1298,14 +1298,21 @@ def _json_findings_probe(text: str, tool_id: str) -> list[Observation]:
                 title += f" (param {param})"
         else:
             title = f"{tool_id}: no issue detected at {url}"
-        out.append(Observation(tool_id, title[:300], sev, {
+        _detail = {
             "class": ftype,
             "url": url,
             "param": param,
             "evidence": evidence,
             "confirmed": confirmed,
             "trace": trace[:10],
-        }))
+        }
+        # Optional request/response fields a probe may emit so the report can show
+        # the exact request body + response in the evidence section.
+        for _k in ("method", "request_body", "response", "payload"):
+            _v = f.get(_k)
+            if _v:
+                _detail[_k] = str(_v)[:600]
+        out.append(Observation(tool_id, title[:300], sev, _detail))
     if not findings:
         out.append(Observation(
             tool_id,

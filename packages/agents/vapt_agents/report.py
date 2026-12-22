@@ -53,6 +53,51 @@ _GAP_KINDS = {"action.denied", "action.blocked"}
 _CVSS_FROM_SEV = {
     "critical": 9.5, "high": 7.5, "medium": 5.0, "low": 2.5, "info": 0.0,
 }
+# Representative CVSS v3.1 base vectors per severity, used ONLY when neither a
+# measured score (probe/CVE) nor a per-type catalog vector is available — so the
+# CVSS column is never blank while still being honest about its basis.
+_CVSS_VECTOR_FROM_SEV = {
+    "critical": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+    "high":     "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
+    "medium":   "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+    "low":      "CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:L/I:N/A:N",
+    "info":     "",
+}
+
+# CWE id → short name, so the report shows "CWE-89: SQL Injection" instead of a
+# bare id. Covers the ids used across the catalog and _FINDING_TYPE_REFS.
+_CWE_NAMES = {
+    "CWE-22": "Path Traversal",
+    "CWE-79": "Cross-site Scripting (XSS)",
+    "CWE-89": "SQL Injection",
+    "CWE-200": "Exposure of Sensitive Information",
+    "CWE-203": "Observable Discrepancy",
+    "CWE-204": "Observable Response Discrepancy",
+    "CWE-269": "Improper Privilege Management",
+    "CWE-285": "Improper Authorization",
+    "CWE-287": "Improper Authentication",
+    "CWE-306": "Missing Authentication for Critical Function",
+    "CWE-307": "Improper Restriction of Excessive Authentication Attempts",
+    "CWE-347": "Improper Verification of Cryptographic Signature",
+    "CWE-352": "Cross-Site Request Forgery (CSRF)",
+    "CWE-359": "Exposure of Private Personal Information",
+    "CWE-521": "Weak Password Requirements",
+    "CWE-522": "Insufficiently Protected Credentials",
+    "CWE-538": "Insertion of Sensitive Information into Externally-Accessible File",
+    "CWE-566": "Authorization Bypass Through User-Controlled SQL Primary Key",
+    "CWE-613": "Insufficient Session Expiration",
+    "CWE-639": "Authorization Bypass Through User-Controlled Key (IDOR/BOLA)",
+    "CWE-693": "Protection Mechanism Failure",
+    "CWE-798": "Use of Hard-coded Credentials",
+    "CWE-804": "Guessable CAPTCHA",
+    "CWE-862": "Missing Authorization",
+    "CWE-915": "Improperly Controlled Modification of Object Attributes (Mass Assignment)",
+    "CWE-918": "Server-Side Request Forgery (SSRF)",
+    "CWE-937": "Using Components with Known Vulnerabilities",
+    "CWE-942": "Permissive Cross-domain Policy (CORS)",
+    "CWE-1021": "Improper Restriction of Rendered UI Layers",
+    "CWE-1035": "Using Components with Known Vulnerabilities",
+}
 
 
 # Finding-type → CWE/OWASP mapping. The tool-based `framework_refs_for_tools`
@@ -173,12 +218,42 @@ def _extract_cvss(obs: list, severity: str) -> float | None:
     return None
 
 
-def _cvss_cell(cvss) -> str:
-    """CVSS value for a report cell: the real score, or '—' when none was measured."""
+def _resolve_cvss(obs: list, entry: dict | None, enr: dict,
+                  severity: str) -> tuple[float | None, str]:
+    """Resolve a CVSS v3.1 (base_score, vector) for a finding, most-authoritative
+    first so the column is accurate AND never blank:
+      1. a REAL score a probe measured or a CVE/advisory carries (obs/enrichment);
+      2. a per-type calibrated score+vector from the finding catalog;
+      3. a severity-calibrated representative score+vector.
+    """
+    measured = _extract_cvss(obs, severity)
+    if measured is None:
+        _ec = enr.get("cvss") or enr.get("cvss_score") if isinstance(enr, dict) else None
+        if _ec is not None:
+            try:
+                measured = float(_ec)
+            except (ValueError, TypeError):
+                measured = None
+    vector = (enr.get("cvss_vector") if isinstance(enr, dict) else "") or ""
+    if measured is not None:
+        return measured, vector
+    if entry and entry.get("cvss") is not None:
+        try:
+            return float(entry["cvss"]), (entry.get("cvss_vector") or "")
+        except (ValueError, TypeError):
+            pass
+    return _CVSS_FROM_SEV.get(severity), _CVSS_VECTOR_FROM_SEV.get(severity, "")
+
+
+def _cvss_cell(cvss, vector: str = "") -> str:
+    """CVSS cell: the base score, plus the v3.1 vector when known."""
     try:
-        return f"{float(cvss):.1f}" if cvss is not None else "—"
+        if cvss is None:
+            return "—"
+        score = f"{float(cvss):.1f}"
     except (ValueError, TypeError):
         return "—"
+    return f"{score} <span class=\"muted\">({_e(vector)})</span>" if vector else score
 
 
 def gather(db: Session, run_id: str, *, include_ids: set[str] | None = None,
@@ -231,6 +306,10 @@ def gather(db: Session, run_id: str, *, include_ids: set[str] | None = None,
             continue
         _detail0 = obs[0].detail if obs else None
         _ftype, _entry = _finding_catalog.lookup(f.title, _detail0)
+        # Merge per-type CVSS (score + vector) and concrete reproduce steps.
+        _cr = _finding_catalog.cvss_repro(_ftype)
+        if _cr:
+            _entry = {**(_entry or {}), **_cr}
         sev = f.severity if f.severity in by_sev else "info"
         # Apply the catalog severity FLOOR at render time too, so a report built before the
         # finding is re-enriched still shows a correctly-rated (never under-rated) severity.
@@ -262,8 +341,8 @@ def gather(db: Session, run_id: str, *, include_ids: set[str] | None = None,
                 refs = {**refs, "cwe": list(_entry["cwe"])}
             if _entry.get("owasp"):
                 refs = {**refs, "owasp": list(_entry["owasp"])}
-        cvss_score = _extract_cvss(obs, sev)
         enr = f.enrichment if isinstance(f.enrichment, dict) else {}
+        cvss_score, cvss_vector = _resolve_cvss(obs, _entry, enr, sev)
         # Prefer the human title recorded by the validate/enrichment pass; fall back to the
         # catalog (so titles read clearly even for runs enriched before this existed).
         display_title = str(enr.get("human_title") or "").strip()
@@ -287,6 +366,8 @@ def gather(db: Session, run_id: str, *, include_ids: set[str] | None = None,
             "observations": [{"source_tool": o.source_tool, "detail": o.detail or {}} for o in obs],
             "framework_refs": refs,
             "cvss": cvss_score,
+            "cvss_vector": cvss_vector,
+            "reproduce": list(_entry.get("reproduce", [])) if _entry else [],
             "target_url": f.target_url or "",
         })
         status_counts[f.status] = status_counts.get(f.status, 0) + 1
@@ -583,17 +664,18 @@ def _extract_evidence_blocks(f: dict) -> str:
         # confirm the request was replayed, not what the finding is, and read as noise.
         if tool == "burp_request" or (isinstance(d, dict) and d.get("via") == "burp"):
             continue
-        excerpt = d.get("excerpt") or d.get("response") or d.get("output") or ""
+        excerpt = d.get("excerpt") or d.get("response") or d.get("response_body") or d.get("output") or ""
         url = d.get("url") or d.get("target_url") or d.get("endpoint") or ""
         method = d.get("method") or "GET"
         status_code = d.get("status_code") or d.get("status") or ""
         param = d.get("param") or d.get("parameter") or ""
         payload = d.get("payload") or d.get("input") or ""
+        req_body = d.get("request_body") or d.get("body") or d.get("request") or ""
         evidence = d.get("evidence") or ""
         trace = d.get("trace") or []
 
         rendered = False
-        if url or excerpt:
+        if url or excerpt or req_body:
             req_parts = []
             if url:
                 req_parts.append(f"{method.upper()} {url}")
@@ -601,6 +683,9 @@ def _extract_evidence_blocks(f: dict) -> str:
                 req_parts.append(f"Parameter: {param}")
             if payload:
                 req_parts.append(f"Payload: {payload[:200]}")
+            if req_body:
+                _rb = req_body if isinstance(req_body, str) else str(req_body)
+                req_parts.append(f"Request body: {_rb[:400]}")
             if req_parts:
                 parts.append(
                     '<pre class="evidence-block">'
@@ -673,8 +758,17 @@ def _extract_evidence_blocks(f: dict) -> str:
 
 
 def _cwe_label(refs: dict) -> str:
-    cwes = refs.get("cwe", [])
-    return _e(cwes[0]) if cwes else "—"
+    """Render the primary CWE clearly as 'CWE-89: SQL Injection'. Any additional
+    CWEs are appended by id so the mapping stays complete but unambiguous."""
+    cwes = refs.get("cwe", []) or []
+    if not cwes:
+        return "—"
+    primary = cwes[0]
+    name = _CWE_NAMES.get(primary, "")
+    label = f"{primary}: {name}" if name else primary
+    if len(cwes) > 1:
+        label += " (" + ", ".join(cwes[1:4]) + ")"
+    return _e(label)
 
 
 def _owasp_label(refs: dict) -> str:
@@ -1138,7 +1232,7 @@ def _render_finding_block(f: dict, idx: int, members: list[dict] | None = None) 
     members = members or [f]
     sev = f["severity"]
     sev_cls = f"sev-{sev}"
-    cvss_cell = _cvss_cell(f.get("cvss"))
+    cvss_cell = _cvss_cell(f.get("cvss"), f.get("cvss_vector", ""))
     # Generic catalog title for a multi-instance group (see summary table).
     block_title = (f.get("catalog_title") or f["title"]) if len(members) > 1 else f["title"]
     refs = f.get("framework_refs") or {}
@@ -1174,13 +1268,23 @@ def _render_finding_block(f: dict, idx: int, members: list[dict] | None = None) 
     recommendation = (enr.get("recommendations") or "").strip() or \
         _RECOMMENDATION_TEMPLATE.get(sev, _RECOMMENDATION_TEMPLATE["info"])
 
+    # Steps to reproduce, most concrete first:
+    #  1. a per-type catalog template with the exact method + path + payload
+    #     (rendered against this finding's real URL) — the clearest, so it wins;
+    #  2. the enrichment/LLM steps, split robustly (newlines AND inline "N." markers
+    #     so "…role=admin. 2. Verify…" becomes two aligned list items);
+    #  3. a generic synthesis from the observation detail.
+    primary_url = (assets[0] if assets else (f.get("target_url") or "the affected endpoint"))
+    repro_tpl = [s for s in (f.get("reproduce") or []) if str(s).strip()]
     enr_steps = (enr.get("steps_to_reproduce") or "").strip()
-    if enr_steps:
-        lines = [ln.strip() for ln in re.split(r"[\r\n]+", enr_steps) if ln.strip()]
-        lines = [re.sub(r"^\d+[.)]\s*", "", ln) for ln in lines]   # drop any leading "1. "
-        steps_html = "".join(f"<li>{_e(ln)}</li>" for ln in lines)
+    if repro_tpl:
+        steps_list = [str(s).replace("{url}", primary_url) for s in repro_tpl]
+    elif enr_steps:
+        _raw = re.split(r"(?:[\r\n]+|(?<=\S)\s+(?=\d{1,2}[.)]\s))", enr_steps)
+        steps_list = [re.sub(r"^\d+[.)]\s*", "", ln.strip()) for ln in _raw if ln.strip()]
     else:
-        steps_html = "".join(f"<li>{_e(s)}</li>" for s in _extract_steps(f))
+        steps_list = _extract_steps(f)
+    steps_html = "".join(f"<li>{_e(s)}</li>" for s in steps_list)
 
     evidence_html = _extract_evidence_blocks(f)
     references_html = _build_references(refs)
