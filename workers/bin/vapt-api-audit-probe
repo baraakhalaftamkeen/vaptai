@@ -767,6 +767,20 @@ def main() -> int:
     _STATIC_RE_5XX = re.compile(
         r"\.(?:css|js|mjs|map|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot|pdf)(?:\?|$)",
         re.IGNORECASE)
+
+    def _err_sig(body: str) -> str:
+        """Normalize a 5xx body to a root-cause signature: lowercase, drop the
+        request-specific path/quoted tokens and digits, keep the error shape. A
+        framework catch-all (e.g. Express/Sequelize "Error: Unexpected path:
+        /api/<x>") yields the SAME signature for every unknown route."""
+        b = (body or "")[:400].lower()
+        b = re.sub(r"['\"][^'\"]*['\"]", "", b)      # drop quoted tokens (paths, ids)
+        b = re.sub(r"/[^\s<>\"']+", "", b)            # drop bare paths
+        b = re.sub(r"\d+", "", b)                     # drop line numbers / ids
+        b = re.sub(r"\s+", " ", b).strip()
+        return b[:120]
+
+    _5xx_hits: list[tuple[str, int, str]] = []       # (url, status, body_snip)
     for _p in (args.paths or "").split(","):
         if len(_5xx_probed) >= 25 or len(_5xx_seen) >= 8:
             break
@@ -782,18 +796,41 @@ def main() -> int:
         _st = _r.get("status", 0)
         if 500 <= _st < 600 and _u not in _5xx_seen:
             _5xx_seen.add(_u)
-            _snip = (_r.get("body", "") or "")[:160].replace("\n", " ")
+            _5xx_hits.append((_u, _st, (_r.get("body", "") or "")[:160].replace("\n", " ")))
+
+    # Collapse by error signature: many paths returning the SAME catch-all 500
+    # (e.g. "Unexpected path" for unknown routes) are ONE robustness issue, not
+    # one finding per guessed path. Run ad173bd6 reported 8 near-identical
+    # server_error_unhandled findings from conventional endpoint GUESSES
+    # (/api/auth/login, /api/v1/sessions, ...) that all hit the framework's
+    # unknown-route handler. Group them into a single finding listing the paths.
+    _by_sig: dict[str, list[tuple[str, int, str]]] = {}
+    for _hit in _5xx_hits:
+        _by_sig.setdefault(_err_sig(_hit[2]), []).append(_hit)
+    for _sig, _hits in _by_sig.items():
+        _urls = [h[0] for h in _hits]
+        _st0, _snip0 = _hits[0][1], _hits[0][2]
+        if len(_hits) >= 2:
             findings.append({
-                "type": "server_error_unhandled",
-                "severity": "low",
-                "url": _u,
-                "evidence": (f"Well-formed authenticated GET returned HTTP {_st} — an "
+                "type": "server_error_unhandled", "severity": "low",
+                "url": _urls[0],
+                "evidence": (f"{len(_hits)} paths returned an identical HTTP {_st0} "
+                             f"error — a single unknown-route/error-handling issue (the "
+                             f"app 5xxs instead of 404s on unhandled routes; error body "
+                             f"may leak internal detail). Affected: "
+                             f"{', '.join(_urls[:8])}. Snippet: {_snip0}"),
+                "confirmed": True,
+            })
+        else:
+            findings.append({
+                "type": "server_error_unhandled", "severity": "low", "url": _urls[0],
+                "evidence": (f"Well-formed authenticated GET returned HTTP {_st0} — an "
                              f"unhandled server error (robustness bug; error body may leak "
-                             f"internal detail). Response snippet: {_snip}"),
+                             f"internal detail). Response snippet: {_snip0}"),
                 "confirmed": True,
             })
     trace.append({"test": "server_error_5xx", "probed": len(_5xx_probed),
-                  "errors": len(_5xx_seen)})
+                  "errors": len(_5xx_seen), "groups": len(_by_sig)})
 
     print(json.dumps({"findings": findings, "trace": trace}))
     return 0
