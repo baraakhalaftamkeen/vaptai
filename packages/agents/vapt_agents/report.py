@@ -1199,19 +1199,21 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
   /* The red header BAR repeats on every content page as a RUNNING ELEMENT
      (keeps its background + layout, unlike a plain margin-box text string),
      placed into the @top-center margin box. */
+  /* Thin, full-bleed red header bar. Background lives on the ELEMENT (not the
+     @page margin box, which would fill the whole top margin and look huge), and
+     negative side margins bleed it past the 14mm page margins to the page edge. */
   .run-header {{
     position: running(pageHeader);
-    color:#fff; font-size:10px; width:100%;
+    background:{_TPL_RED}; color:#fff; font-size:10px; line-height:1.2;
+    box-sizing:border-box; margin:0 -14mm; padding:5px 14mm;
     print-color-adjust:exact; -webkit-print-color-adjust:exact;
   }}
   .run-header table {{ width:100%; border-collapse:collapse; }}
-  .run-header td {{ color:#fff; font-size:10px; padding:0 6px; border:0; }}
+  .run-header td {{ color:#fff; font-size:10px; padding:0; border:0; }}
   @page {{
-    size:A4; margin:22mm 14mm 16mm 14mm;
+    size:A4; margin:16mm 14mm 16mm 14mm;
     @top-center {{
-      content: element(pageHeader); width:100%; vertical-align:middle;
-      background:{_TPL_RED}; padding:4px 0; margin:0 -14mm;
-      print-color-adjust:exact; -webkit-print-color-adjust:exact;
+      content: element(pageHeader); width:100%; vertical-align:top;
     }}
     @bottom-left {{
       content: "{_footer_css}";
