@@ -54,3 +54,31 @@ def test_get_harvested_api_paths_empty_on_unreachable(monkeypatch):
     monkeypatch.setattr(wl, "_harvest_js_auth_endpoints",
                         lambda *a, **k: ([], []))
     assert wl.get_harvested_api_paths(base) == []
+
+
+def test_multiservice_auth_endpoint_synthesis(monkeypatch):
+    """Microservices SPA stores the route relative ("api/auth/signup") and the
+    service prefix separately ("identity/"); the harvest must synthesize the full
+    /identity/api/auth/signup (+ login) by joining discovered bases x routes."""
+    import requests
+    js = ('og="identity/",ig="workshop/",lg="community/";'
+          'var S={SIGNUP:"api/auth/signup",LOGIN:"api/auth/login"};'
+          'var routes=[{path:"/signup"},{path:"/login"}];')
+    html = '<script src="/static/js/main.deadbeef.js"></script>'
+
+    class _R:
+        def __init__(self, text):
+            self.text = text
+            self.status_code = 200
+            self.content = text.encode()
+
+    def _fake_get(self, url, **kw):
+        return _R(js) if url.endswith(".js") else _R(html)
+
+    monkeypatch.setattr(requests.Session, "get", _fake_get)
+    wl._harvested_auth_paths.pop("http://ms.test", None)
+    reg, login = wl._harvest_js_auth_endpoints("http://ms.test")
+    assert "/identity/api/auth/signup" in reg
+    assert "/identity/api/auth/login" in login
+    # service prefixes come from the bundle, not a hardcoded list
+    assert "/workshop/api/auth/signup" in reg

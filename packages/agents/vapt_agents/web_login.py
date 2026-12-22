@@ -985,6 +985,25 @@ _API_PATH_RE = re.compile(r"^/(?:api|rest)/|^/graphql\b", re.IGNORECASE)
 _API_EMBEDDED_RE = re.compile(
     r"/(?:api|rest)/[A-Za-z0-9._~\-]+(?:/[A-Za-z0-9._~\-]+)*", re.IGNORECASE)
 
+# RELATIVE route fragment (no leading slash) that a microservices SPA joins with a
+# service base at runtime, e.g. "api/auth/signup" + "identity/" -> /identity/api/
+# auth/signup. Multi-segment, path-safe chars only.
+_JS_REL_PATH_RE = re.compile(r"""['"`]((?:[A-Za-z0-9._-]+/){1,6}[A-Za-z0-9._-]+)['"`]""")
+# A service-base fragment the SPA prepends, e.g. "identity/", "workshop/",
+# "community/". Single short lowercase segment ending in '/'.
+_JS_SERVICE_BASE_RE = re.compile(r"""['"`]([a-z][a-z0-9_-]{1,24}/)['"`]""")
+# Common non-service directory names to ignore as "service bases".
+_SERVICE_BASE_STOP = frozenset({
+    "assets", "static", "img", "images", "image", "css", "js", "fonts", "font",
+    "public", "dist", "build", "media", "scripts", "styles", "vendor", "node_modules",
+    "http:", "https:", "www", "cdn",
+})
+# Service bases likely to front an auth API — tried first when synthesizing.
+_AUTH_BASE_HINTS = frozenset({
+    "identity", "auth", "api", "gateway", "account", "accounts", "user", "users",
+    "login", "sso", "oauth",
+})
+
 
 def _harvest_js_auth_endpoints(base_url: str, *, timeout_s: int = 6,
                                max_js: int = 8, max_each: int = 15
@@ -1067,8 +1086,43 @@ def _harvest_js_auth_endpoints(base_url: str, *, timeout_s: int = 6,
                 if path not in seen_a:
                     seen_a.add(path)
                     api.append(path)
-        reg = reg[:max_each]
-        login = login[:max_each]
+        # Third pass: microservices SPAs store the API route as a RELATIVE string
+        # ("api/auth/signup") and the service prefix as a separate base ("identity/"),
+        # joining them at runtime. Neither has a leading slash, so passes 1-2 miss
+        # them. Harvest both and synthesize <base>+<path> auth candidates so
+        # self-register/login can reach e.g. /identity/api/auth/signup. Convention
+        # based (join discovered bases × discovered auth routes) — no app path hardcoded.
+        bases: list[str] = []
+        rel_auth: list[tuple[str, str]] = []   # (category, relative_path)
+        for body in bodies:
+            for m in _JS_SERVICE_BASE_RE.finditer(body or ""):
+                b = m.group(1).strip("/").lower()
+                if b and b not in _SERVICE_BASE_STOP and b not in bases:
+                    bases.append(b)
+            for m in _JS_REL_PATH_RE.finditer(body or ""):
+                frag = m.group(1)
+                low = frag.lower()
+                if low.endswith(_HARVEST_ASSET_SUFFIXES) or "/" not in frag:
+                    continue
+                if _LOGIN_KW_RE.search(frag):
+                    rel_auth.append(("login", frag))
+                elif _REG_KW_RE.search(frag):
+                    rel_auth.append(("register", frag))
+        # Auth-fronting bases first, then the rest; bounded.
+        bases.sort(key=lambda b: 0 if b in _AUTH_BASE_HINTS else 1)
+        bases = bases[:8]
+        for cat, frag in rel_auth:
+            candidates = ["/" + frag.lstrip("/")] + [f"/{b}/{frag.lstrip('/')}" for b in bases]
+            for c in candidates:
+                c = re.sub(r"/{2,}", "/", c).rstrip("/") or c
+                if cat == "login" and c not in seen_l:
+                    seen_l.add(c)
+                    login.append(c)
+                elif cat == "register" and c not in seen_r:
+                    seen_r.add(c)
+                    reg.append(c)
+        reg = reg[:max_each * 3]
+        login = login[:max_each * 3]
         api = api[:200]
         _lg.info("harvest(%s) js_bodies=%d register=%s login=%s api=%d",
                  base, len(bodies) - 1, reg[:5], login[:5], len(api))
@@ -1152,11 +1206,18 @@ def try_api_register(base_url: str, *, timeout_s: int = 10
     email = f"{username}@test.local"
     base = base_url.rstrip("/")
 
+    # A throwaway phone number for APIs that require one at sign-up (e.g. OWASP
+    # crAPI's /identity/api/auth/signup rejects a blank `number`). Random-ish so
+    # repeat runs don't collide on a unique-phone constraint.
+    phone = "9" + secrets.token_hex(5)[:9]
     _reg_payloads = [
         {"username": username, "email": email, "password": password},
         {"username": username, "email": email, "password": password,
          "password_confirmation": password},
         {"name": username, "email": email, "password": password},
+        # crAPI-style: name + email + phone number + password.
+        {"name": username, "email": email, "number": phone, "password": password},
+        {"name": username, "email": email, "phone": phone, "password": password},
         {"name": username, "email": email, "password": password,
          "workspaceName": f"ws_{username}"},
         {"email": email, "password": password},
