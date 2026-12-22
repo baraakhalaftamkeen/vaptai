@@ -85,3 +85,29 @@ def test_catalog_clean_title_and_owasp_a06():
     assert "dep_audit_probe" not in title
     assert "dependency" in title.lower()
     assert any("A06" in o for o in (entry or {}).get("owasp", []))
+
+
+def test_human_title_names_the_package():
+    from vapt_agents import finding_catalog as fc
+    t = fc.human_title("vulnerable_dependency",
+                       "dep_audit_probe: vulnerable_dependency at http://x (param adm-zip@0.5.16)")
+    assert t == "Vulnerable dependency: adm-zip 0.5.16"
+
+
+def test_report_lists_vulnerable_components():
+    import html as _h
+    from vapt_agents import report as R
+    members = [{
+        "title": "vulnerable_dependency", "severity": "high", "ftype": "vulnerable_dependency",
+        "framework_refs": {"cwe": ["CWE-1035"]}, "cvss": 8.1,
+        "observations": [{"source_tool": "dep_audit_probe", "detail": {
+            "param": f"{pkg}@{ver}", "evidence": f"{pkg} {ver} (npm) has advisories: {adv}",
+            "confirmed": True}}],
+        "target_url": "http://x/ftp/package-lock.json",
+    } for pkg, ver, adv in (("adm-zip", "0.5.16", "GHSA-7q85-xj36-vmfc"),
+                            ("engine.io", "3.1.5", "CVE-2020-36048"))]
+    f = members[0]
+    out = _h.unescape(R._render_finding_block(f, 1, members))
+    assert "Vulnerable components" in out
+    assert "adm-zip" in out and "0.5.16" in out and "GHSA-7q85-xj36-vmfc" in out
+    assert "engine.io" in out and "CVE-2020-36048" in out

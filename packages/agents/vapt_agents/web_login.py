@@ -971,6 +971,38 @@ _HARVEST_ASSET_SUFFIXES = (
 # Cache of harvested (register_paths, login_paths) per base URL so the discovery
 # runs once per self-register attempt and is shared across register→login→cookie.
 _harvested_auth_paths: dict[str, tuple[list[str], list[str]]] = {}
+# Cache of ALL high-value API/REST paths harvested from the same JS pass, so
+# discovery can be seeded with the app's own route strings deterministically
+# (not just auth). Populated alongside _harvested_auth_paths.
+_harvested_api_paths: dict[str, list[str]] = {}
+# A harvested path worth seeding into discovery: an /api/ or /rest/ route, or a
+# GraphQL endpoint. Framework-agnostic conventions, not app-specific paths.
+_API_PATH_RE = re.compile(r"^/(?:api|rest)/|^/graphql\b", re.IGNORECASE)
+# /api/ or /rest/ routes EMBEDDED anywhere in a string — SPAs build them as
+# template literals like `${this.hostServer}/rest/products/search?q=${t}`, where
+# the path is not at the string start so _JS_PATH_RE misses it. Stops at the
+# first template/query delimiter ($ { } ? # ` ' " space).
+_API_EMBEDDED_RE = re.compile(
+    r"/(?:api|rest)/[A-Za-z0-9._~\-]+(?:/[A-Za-z0-9._~\-]+)*", re.IGNORECASE)
+
+# RELATIVE route fragment (no leading slash) that a microservices SPA joins with a
+# service base at runtime, e.g. "api/auth/signup" + "identity/" -> /identity/api/
+# auth/signup. Multi-segment, path-safe chars only.
+_JS_REL_PATH_RE = re.compile(r"""['"`]((?:[A-Za-z0-9._-]+/){1,6}[A-Za-z0-9._-]+)['"`]""")
+# A service-base fragment the SPA prepends, e.g. "identity/", "workshop/",
+# "community/". Single short lowercase segment ending in '/'.
+_JS_SERVICE_BASE_RE = re.compile(r"""['"`]([a-z][a-z0-9_-]{1,24}/)['"`]""")
+# Common non-service directory names to ignore as "service bases".
+_SERVICE_BASE_STOP = frozenset({
+    "assets", "static", "img", "images", "image", "css", "js", "fonts", "font",
+    "public", "dist", "build", "media", "scripts", "styles", "vendor", "node_modules",
+    "http:", "https:", "www", "cdn",
+})
+# Service bases likely to front an auth API — tried first when synthesizing.
+_AUTH_BASE_HINTS = frozenset({
+    "identity", "auth", "api", "gateway", "account", "accounts", "user", "users",
+    "login", "sso", "oauth",
+})
 
 
 def _harvest_js_auth_endpoints(base_url: str, *, timeout_s: int = 6,
@@ -988,12 +1020,15 @@ def _harvest_js_auth_endpoints(base_url: str, *, timeout_s: int = 6,
     _lg = _lm.getLogger("vapt.web_login")
     reg: list[str] = []
     login: list[str] = []
+    api: list[str] = []
     seen_r: set[str] = set()
     seen_l: set[str] = set()
+    seen_a: set[str] = set()
     try:
         import requests as _req
     except Exception:
         _harvested_auth_paths[base] = ([], [])
+        _harvested_api_paths[base] = []
         return [], []
     try:
         sess = _req.Session()
@@ -1033,13 +1068,68 @@ def _harvest_js_auth_endpoints(base_url: str, *, timeout_s: int = 6,
                     if path not in seen_r:
                         seen_r.add(path)
                         reg.append(path)
-        reg = reg[:max_each]
-        login = login[:max_each]
-        _lg.info("harvest(%s) js_bodies=%d register=%s login=%s",
-                 base, len(bodies) - 1, reg[:5], login[:5])
+                # Independently collect every high-value API/REST route — these
+                # are the app's own sink strings (/rest/products/search,
+                # /rest/products/reviews, /rest/memories, /api/<Model>, …) that
+                # the live crawl surfaces only inconsistently.
+                if _API_PATH_RE.search(path) and path not in seen_a:
+                    seen_a.add(path)
+                    api.append(path)
+            # Second pass: /api/ or /rest/ routes embedded mid-string (template
+            # literals), e.g. `${host}/rest/products/search` — caught here but not
+            # by the quoted-literal loop above.
+            for m in _API_EMBEDDED_RE.finditer(body or ""):
+                path = m.group(0).rstrip("/")
+                low = path.lower()
+                if len(path) < 5 or low.endswith(_HARVEST_ASSET_SUFFIXES):
+                    continue
+                if path not in seen_a:
+                    seen_a.add(path)
+                    api.append(path)
+        # Third pass: microservices SPAs store the API route as a RELATIVE string
+        # ("api/auth/signup") and the service prefix as a separate base ("identity/"),
+        # joining them at runtime. Neither has a leading slash, so passes 1-2 miss
+        # them. Harvest both and synthesize <base>+<path> auth candidates so
+        # self-register/login can reach e.g. /identity/api/auth/signup. Convention
+        # based (join discovered bases × discovered auth routes) — no app path hardcoded.
+        bases: list[str] = []
+        rel_auth: list[tuple[str, str]] = []   # (category, relative_path)
+        for body in bodies:
+            for m in _JS_SERVICE_BASE_RE.finditer(body or ""):
+                b = m.group(1).strip("/").lower()
+                if b and b not in _SERVICE_BASE_STOP and b not in bases:
+                    bases.append(b)
+            for m in _JS_REL_PATH_RE.finditer(body or ""):
+                frag = m.group(1)
+                low = frag.lower()
+                if low.endswith(_HARVEST_ASSET_SUFFIXES) or "/" not in frag:
+                    continue
+                if _LOGIN_KW_RE.search(frag):
+                    rel_auth.append(("login", frag))
+                elif _REG_KW_RE.search(frag):
+                    rel_auth.append(("register", frag))
+        # Auth-fronting bases first, then the rest; bounded.
+        bases.sort(key=lambda b: 0 if b in _AUTH_BASE_HINTS else 1)
+        bases = bases[:8]
+        for cat, frag in rel_auth:
+            candidates = ["/" + frag.lstrip("/")] + [f"/{b}/{frag.lstrip('/')}" for b in bases]
+            for c in candidates:
+                c = re.sub(r"/{2,}", "/", c).rstrip("/") or c
+                if cat == "login" and c not in seen_l:
+                    seen_l.add(c)
+                    login.append(c)
+                elif cat == "register" and c not in seen_r:
+                    seen_r.add(c)
+                    reg.append(c)
+        reg = reg[:max_each * 3]
+        login = login[:max_each * 3]
+        api = api[:200]
+        _lg.info("harvest(%s) js_bodies=%d register=%s login=%s api=%d",
+                 base, len(bodies) - 1, reg[:5], login[:5], len(api))
     except Exception as _he:
         _lg.debug("harvest(%s) failed: %s", base, _he)
     _harvested_auth_paths[base] = (reg, login)
+    _harvested_api_paths[base] = api
     return reg, login
 
 
@@ -1075,6 +1165,26 @@ def get_harvested_auth_urls(base_url: str) -> tuple[list[str], list[str]]:
     return reg_urls, login_urls
 
 
+def get_harvested_api_paths(base_url: str, *, timeout_s: int = 6) -> list[str]:
+    """Absolute API/REST URLs harvested from the target's JS bundle for this base.
+
+    Unlike `get_harvested_auth_urls` (cache-only), this TRIGGERS a harvest if the
+    base has not been mined yet, so discovery can seed the app's own route strings
+    deterministically every run. These are the SAME source that reveals
+    `/rest/user/login` — extended to every `/api/` and `/rest/` route the bundle
+    names (`/rest/products/search`, `/rest/products/reviews`, `/rest/memories`,
+    `/api/<Model>`, …). Seeding them removes the run-to-run coverage variance where
+    NoSQL / search-SQLi / memories were probed only when the live crawl happened
+    to find them. Best-effort; returns [] when nothing could be harvested."""
+    base = base_url.rstrip("/")
+    if base not in _harvested_api_paths:
+        try:
+            _harvest_js_auth_endpoints(base, timeout_s=min(timeout_s, 6))
+        except Exception:
+            return []
+    return [base + p for p in _harvested_api_paths.get(base, [])]
+
+
 def try_api_register(base_url: str, *, timeout_s: int = 10
                      ) -> tuple[str, str, str] | None:
     """Attempt JSON API registration + login (modern SPA pattern).
@@ -1096,11 +1206,18 @@ def try_api_register(base_url: str, *, timeout_s: int = 10
     email = f"{username}@test.local"
     base = base_url.rstrip("/")
 
+    # A throwaway phone number for APIs that require one at sign-up (e.g. OWASP
+    # crAPI's /identity/api/auth/signup rejects a blank `number`). Random-ish so
+    # repeat runs don't collide on a unique-phone constraint.
+    phone = "9" + secrets.token_hex(5)[:9]
     _reg_payloads = [
         {"username": username, "email": email, "password": password},
         {"username": username, "email": email, "password": password,
          "password_confirmation": password},
         {"name": username, "email": email, "password": password},
+        # crAPI-style: name + email + phone number + password.
+        {"name": username, "email": email, "number": phone, "password": password},
+        {"name": username, "email": email, "phone": phone, "password": password},
         {"name": username, "email": email, "password": password,
          "workspaceName": f"ws_{username}"},
         {"email": email, "password": password},

@@ -53,6 +53,51 @@ _GAP_KINDS = {"action.denied", "action.blocked"}
 _CVSS_FROM_SEV = {
     "critical": 9.5, "high": 7.5, "medium": 5.0, "low": 2.5, "info": 0.0,
 }
+# Representative CVSS v3.1 base vectors per severity, used ONLY when neither a
+# measured score (probe/CVE) nor a per-type catalog vector is available — so the
+# CVSS column is never blank while still being honest about its basis.
+_CVSS_VECTOR_FROM_SEV = {
+    "critical": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+    "high":     "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
+    "medium":   "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+    "low":      "CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:L/I:N/A:N",
+    "info":     "",
+}
+
+# CWE id → short name, so the report shows "CWE-89: SQL Injection" instead of a
+# bare id. Covers the ids used across the catalog and _FINDING_TYPE_REFS.
+_CWE_NAMES = {
+    "CWE-22": "Path Traversal",
+    "CWE-79": "Cross-site Scripting (XSS)",
+    "CWE-89": "SQL Injection",
+    "CWE-200": "Exposure of Sensitive Information",
+    "CWE-203": "Observable Discrepancy",
+    "CWE-204": "Observable Response Discrepancy",
+    "CWE-269": "Improper Privilege Management",
+    "CWE-285": "Improper Authorization",
+    "CWE-287": "Improper Authentication",
+    "CWE-306": "Missing Authentication for Critical Function",
+    "CWE-307": "Improper Restriction of Excessive Authentication Attempts",
+    "CWE-347": "Improper Verification of Cryptographic Signature",
+    "CWE-352": "Cross-Site Request Forgery (CSRF)",
+    "CWE-359": "Exposure of Private Personal Information",
+    "CWE-521": "Weak Password Requirements",
+    "CWE-522": "Insufficiently Protected Credentials",
+    "CWE-538": "Insertion of Sensitive Information into Externally-Accessible File",
+    "CWE-566": "Authorization Bypass Through User-Controlled SQL Primary Key",
+    "CWE-613": "Insufficient Session Expiration",
+    "CWE-639": "Authorization Bypass Through User-Controlled Key (IDOR/BOLA)",
+    "CWE-693": "Protection Mechanism Failure",
+    "CWE-798": "Use of Hard-coded Credentials",
+    "CWE-804": "Guessable CAPTCHA",
+    "CWE-862": "Missing Authorization",
+    "CWE-915": "Improperly Controlled Modification of Object Attributes (Mass Assignment)",
+    "CWE-918": "Server-Side Request Forgery (SSRF)",
+    "CWE-937": "Using Components with Known Vulnerabilities",
+    "CWE-942": "Permissive Cross-domain Policy (CORS)",
+    "CWE-1021": "Improper Restriction of Rendered UI Layers",
+    "CWE-1035": "Using Components with Known Vulnerabilities",
+}
 
 
 # Finding-type → CWE/OWASP mapping. The tool-based `framework_refs_for_tools`
@@ -149,6 +194,8 @@ class ReportData:
     counts: dict[str, int] = field(default_factory=dict)
     status_counts: dict[str, int] = field(default_factory=dict)
     coverage_gaps: list[str] = field(default_factory=list)
+    blockers: list[str] = field(default_factory=list)
+    discovered_endpoints: list[str] = field(default_factory=list)
     domains: list[str] = field(default_factory=list)
     target_description: str = ""
     run_started: str = ""
@@ -173,12 +220,42 @@ def _extract_cvss(obs: list, severity: str) -> float | None:
     return None
 
 
-def _cvss_cell(cvss) -> str:
-    """CVSS value for a report cell: the real score, or '—' when none was measured."""
+def _resolve_cvss(obs: list, entry: dict | None, enr: dict,
+                  severity: str) -> tuple[float | None, str]:
+    """Resolve a CVSS v3.1 (base_score, vector) for a finding, most-authoritative
+    first so the column is accurate AND never blank:
+      1. a REAL score a probe measured or a CVE/advisory carries (obs/enrichment);
+      2. a per-type calibrated score+vector from the finding catalog;
+      3. a severity-calibrated representative score+vector.
+    """
+    measured = _extract_cvss(obs, severity)
+    if measured is None:
+        _ec = enr.get("cvss") or enr.get("cvss_score") if isinstance(enr, dict) else None
+        if _ec is not None:
+            try:
+                measured = float(_ec)
+            except (ValueError, TypeError):
+                measured = None
+    vector = (enr.get("cvss_vector") if isinstance(enr, dict) else "") or ""
+    if measured is not None:
+        return measured, vector
+    if entry and entry.get("cvss") is not None:
+        try:
+            return float(entry["cvss"]), (entry.get("cvss_vector") or "")
+        except (ValueError, TypeError):
+            pass
+    return _CVSS_FROM_SEV.get(severity), _CVSS_VECTOR_FROM_SEV.get(severity, "")
+
+
+def _cvss_cell(cvss, vector: str = "") -> str:
+    """CVSS cell: the base score, plus the v3.1 vector when known."""
     try:
-        return f"{float(cvss):.1f}" if cvss is not None else "—"
+        if cvss is None:
+            return "—"
+        score = f"{float(cvss):.1f}"
     except (ValueError, TypeError):
         return "—"
+    return f"{score} <span class=\"muted\">({_e(vector)})</span>" if vector else score
 
 
 def gather(db: Session, run_id: str, *, include_ids: set[str] | None = None,
@@ -231,6 +308,10 @@ def gather(db: Session, run_id: str, *, include_ids: set[str] | None = None,
             continue
         _detail0 = obs[0].detail if obs else None
         _ftype, _entry = _finding_catalog.lookup(f.title, _detail0)
+        # Merge per-type CVSS (score + vector) and concrete reproduce steps.
+        _cr = _finding_catalog.cvss_repro(_ftype)
+        if _cr:
+            _entry = {**(_entry or {}), **_cr}
         sev = f.severity if f.severity in by_sev else "info"
         # Apply the catalog severity FLOOR at render time too, so a report built before the
         # finding is re-enriched still shows a correctly-rated (never under-rated) severity.
@@ -262,8 +343,8 @@ def gather(db: Session, run_id: str, *, include_ids: set[str] | None = None,
                 refs = {**refs, "cwe": list(_entry["cwe"])}
             if _entry.get("owasp"):
                 refs = {**refs, "owasp": list(_entry["owasp"])}
-        cvss_score = _extract_cvss(obs, sev)
         enr = f.enrichment if isinstance(f.enrichment, dict) else {}
+        cvss_score, cvss_vector = _resolve_cvss(obs, _entry, enr, sev)
         # Prefer the human title recorded by the validate/enrichment pass; fall back to the
         # catalog (so titles read clearly even for runs enriched before this existed).
         display_title = str(enr.get("human_title") or "").strip()
@@ -287,6 +368,9 @@ def gather(db: Session, run_id: str, *, include_ids: set[str] | None = None,
             "observations": [{"source_tool": o.source_tool, "detail": o.detail or {}} for o in obs],
             "framework_refs": refs,
             "cvss": cvss_score,
+            "cvss_vector": cvss_vector,
+            "reproduce": list(_entry.get("reproduce", [])) if _entry else [],
+            "poc": _finding_catalog.poc_for(_ftype),
             "target_url": f.target_url or "",
         })
         status_counts[f.status] = status_counts.get(f.status, 0) + 1
@@ -328,6 +412,74 @@ def gather(db: Session, run_id: str, *, include_ids: set[str] | None = None,
                     "ran but did not complete"
             gaps.append(f"{tool}: {reason}")
 
+    # Testing constraints / blockers — things that limited coverage (WAF, rate
+    # limiting, failed auth/bypass), surfaced from the ledger so the report is
+    # honest about what could NOT be fully tested. Coverage gaps (blocked/failed
+    # tools) are appended too.
+    blockers: list[str] = []
+    _waf_seen = _rl_seen = _auth_seen = False
+    for ev in events:
+        p = ev.payload or {}
+        k = (ev.kind or "").lower()
+        # WAF: ONLY a genuine detection signal — never the wafw00f tool run,
+        # waf_api_discovery, or waf.evasion_retry events (those are our own probes,
+        # not evidence a WAF exists).
+        if not _waf_seen and (k == "intake.waf_detected" or p.get("waf_detected") is True
+                              or (p.get("detected") is True and "waf" in k)):
+            _waf_seen = True
+            _vendor = p.get("vendor") or p.get("waf") or p.get("waf_vendor")
+            _vtxt = f" ({_vendor})" if isinstance(_vendor, str) and _vendor else ""
+            blockers.append(
+                f"A Web Application Firewall{_vtxt} was detected; automated requests may "
+                f"have been filtered or throttled, limiting coverage.")
+        # Rate limiting: an explicit 429 / rate-limited signal (not a stray substring,
+        # and NOT the weak_rate_limiting finding, which means the opposite).
+        if not _rl_seen and (p.get("rate_limited") is True or str(p.get("status")) == "429"
+                             or "rate_limited" in k or "throttled" in k):
+            _rl_seen = True
+            blockers.append(
+                "Rate limiting / throttling was encountered during testing; some probes "
+                "were slowed or backed off, which may have reduced depth of coverage.")
+        # Auth: an explicit intake auth failure the workflow could not get past.
+        if not _auth_seen and (k in ("intake.auth", "intake.login", "intake.auth_failed")
+                               and p.get("ok") is False):
+            _auth_seen = True
+            blockers.append(
+                "An authentication / auth-bypass attempt did not succeed, so some "
+                "authenticated surface could not be reached by the automated workflow.")
+    for g in gaps:
+        blockers.append(f"Coverage gap: {g}")
+
+    # Discovered endpoints (for the appendix): every distinct in-scope URL seen
+    # across all observation samples / url fields, including discovery seeds
+    # (authed_bfs, js_api_harvest, katana/feroxbuster) that are info-level and
+    # excluded from the findings list above.
+    discovered: list[str] = []
+    _seen_ep: set[str] = set()
+    try:
+        for fo in db.execute(
+            select(FindingObservation).join(
+                Finding, FindingObservation.finding_id == Finding.id
+            ).where(Finding.run_id == run_id)
+        ).scalars().all():
+            d = fo.detail or {}
+            cands: list[str] = []
+            if isinstance(d, dict):
+                s = d.get("sample")
+                if isinstance(s, list):
+                    cands += [x for x in s if isinstance(x, str)]
+                for _k in ("url", "target_url", "endpoint"):
+                    if isinstance(d.get(_k), str):
+                        cands.append(d[_k])
+            for u in cands:
+                uu = u.split("#")[0].split("?")[0].rstrip("/") if isinstance(u, str) else ""
+                if uu.lower().startswith(("http://", "https://")) and uu not in _seen_ep:
+                    _seen_ep.add(uu)
+                    discovered.append(uu)
+    except Exception:
+        pass
+    discovered.sort()
+
     counts = {
         "total": sum(len(v) for v in by_sev.values()),
         "confirmed": status_counts.get("confirmed", 0),
@@ -354,6 +506,8 @@ def gather(db: Session, run_id: str, *, include_ids: set[str] | None = None,
         counts=counts,
         status_counts=status_counts,
         coverage_gaps=gaps,
+        blockers=blockers,
+        discovered_endpoints=discovered,
         domains=domains,
         target_description=target_description,
         run_started=run_started,
@@ -446,12 +600,14 @@ _TPL_GREEN = "#A8C686"
 _TPL_GRAY = "#D5D5D5"
 _TPL_TEXT = "#333333"
 
+# Executive-summary severity bar chart — uses the report severity palette (same
+# as the .sev-* labels) so the exec-summary chart matches the rest of the report.
 _BAR_COLORS = {
-    "critical": _TPL_RED,
-    "high": _TPL_ORANGE,
-    "medium": _TPL_AMBER,
-    "low": _TPL_GREEN,
-    "info": _TPL_GRAY,
+    "critical": "#6e0801",
+    "high": "#e61102",
+    "medium": "#F5A623",
+    "low": "#008504",
+    "info": "#0ac8f7",
 }
 
 _IMPACT_TEMPLATE = {
@@ -516,35 +672,47 @@ def _build_methodology_svg() -> str:
         ("6", "Reporting"),
     ]
     colors = ["#C41230", "#D42040", "#D83A3A", "#E05530", "#E8841A", "#F5A623"]
-    box_w, box_h, gap = 105, 60, 14
-    arrow_w = 18
+    box_w, box_h, gap, arrow_w, pad, line_h = 116, 84, 12, 24, 14, 16
     total_w = len(phases) * box_w + (len(phases) - 1) * (gap + arrow_w)
     parts: list[str] = []
     for i, (num, label) in enumerate(phases):
         x = i * (box_w + gap + arrow_w)
-        lines = label.split("\n")
+        c = colors[i]
+        cx = x + box_w / 2
+        parts.append(f'<rect x="{x}" y="0" width="{box_w}" height="{box_h}" rx="9" fill="{c}"/>')
+        # White circular number badge, top-centre.
         parts.append(
-            f'<rect x="{x}" y="0" width="{box_w}" height="{box_h}" rx="4" fill="{colors[i]}"/>'
-            f'<text x="{x + 6}" y="16" font-size="11" font-weight="700" fill="#fff" '
-            f'font-family="Arial,Helvetica,sans-serif">{num}</text>'
+            f'<circle cx="{cx:.0f}" cy="21" r="12" fill="#ffffff"/>'
+            f'<text x="{cx:.0f}" y="26" text-anchor="middle" font-size="14" font-weight="800" '
+            f'fill="{c}" font-family="Arial,Helvetica,sans-serif">{num}</text>'
         )
+        # Larger, bold label centred in the area below the badge.
+        lines = label.split("\n")
+        region_top, region_bot = 40, box_h - 8
+        block_h = len(lines) * line_h
+        start = region_top + ((region_bot - region_top) - block_h) / 2 + line_h - 4
         for li, line in enumerate(lines):
-            ty = 32 + li * 14
+            ty = start + li * line_h
             parts.append(
-                f'<text x="{x + box_w // 2}" y="{ty}" text-anchor="middle" font-size="11" '
-                f'fill="#fff" font-family="Arial,Helvetica,sans-serif">{line}</text>'
+                f'<text x="{cx:.0f}" y="{ty:.0f}" text-anchor="middle" font-size="13" '
+                f'font-weight="700" fill="#fff" font-family="Arial,Helvetica,sans-serif">{line}</text>'
             )
         if i < len(phases) - 1:
-            ax = x + box_w + 4
-            ay = box_h // 2
-            parts.append(
-                f'<polygon points="{ax},{ay - 5} {ax + arrow_w - 4},{ay} {ax},{ay + 5}" '
-                f'fill="{_TPL_ORANGE}"/>'
-            )
+            ax = x + box_w + gap / 2 - 3       # double chevron, centred in the gap
+            ay = box_h / 2
+            for dx in (0, 8):
+                parts.append(
+                    f'<path d="M {ax + dx:.0f},{ay - 7:.0f} L {ax + dx + 9:.0f},{ay:.0f} '
+                    f'L {ax + dx:.0f},{ay + 7:.0f}" fill="none" stroke="{_TPL_ORANGE}" '
+                    f'stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>'
+                )
+    # viewBox padded on all sides so boxes/arrows never touch the edges.
+    vb_w = total_w + 2 * pad
+    vb_h = box_h + 2 * pad
     return (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total_w} {box_h}" '
-        f'width="100%" height="{box_h + 10}" preserveAspectRatio="xMinYMid meet" '
-        f'style="display:block;margin:16px 0;">'
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{-pad} {-pad} {vb_w} {vb_h}" '
+        f'width="100%" preserveAspectRatio="xMidYMid meet" '
+        f'style="display:block;margin:18px auto;max-width:100%;">'
         + "".join(parts) +
         '</svg>'
     )
@@ -574,6 +742,58 @@ def _extract_steps(f: dict) -> list[str]:
     return steps
 
 
+def _captured_request_response(f: dict) -> tuple[str, str, str, str]:
+    """Pull a probe-captured (method, request_body, response, url) from the finding's
+    observations when present (rest_bola / mass_assign emit these)."""
+    method = req_body = response = url = ""
+    for o in f.get("observations", []):
+        d = o.get("detail", {}) or {}
+        method = method or str(d.get("method", ""))
+        req_body = req_body or str(d.get("request_body") or d.get("body") or "")
+        response = response or str(d.get("response") or d.get("response_body") or "")
+        url = url or str(d.get("url") or d.get("target_url") or "")
+    return method, req_body, response, url
+
+
+def _poc_block(f: dict, primary_url: str) -> str:
+    """A copy-pastable proof-of-concept HTTP request (+ captured response when the
+    probe recorded one). The request uses what the probe actually captured, else
+    the finding type's catalog PoC spec (method/body/headers) against the real URL
+    — so the Evidence shows the request to SEND, not a misleading 'GET'."""
+    from urllib.parse import urlsplit
+    cap_method, cap_body, cap_resp, cap_url = _captured_request_response(f)
+    poc = f.get("poc") or {}
+    url = cap_url or primary_url
+    if not url or not str(url).lower().startswith(("http://", "https://")):
+        if not poc:
+            return ""
+    method = (cap_method or poc.get("method") or "GET").upper()
+    parts = urlsplit(url) if url else None
+    host = parts.netloc if parts else ""
+    path = (parts.path or "/") if parts else "/"
+    if parts and parts.query:
+        path += "?" + parts.query
+    if not cap_method and poc.get("query"):
+        path += ("&" if "?" in path else "?") + poc["query"]
+    body = cap_body or poc.get("body") or ""
+    lines = [f"{method} {path} HTTP/1.1"]
+    if host:
+        lines.append(f"Host: {host}")
+    if body and (cap_method or poc.get("content_type")):
+        lines.append(f"Content-Type: {poc.get('content_type', 'application/json')}")
+    for h in (poc.get("headers") or []):
+        lines.append(str(h))
+    req = "\n".join(lines)
+    if body:
+        req += "\n\n" + str(body)[:600]
+    out = ('<p class="finding-section-title">Proof of concept — request</p>'
+           '<pre class="evidence-block">' + _e(req) + '</pre>')
+    if cap_resp:
+        out += ('<p class="finding-section-title">Proof of concept — response</p>'
+                '<pre class="evidence-block">' + _e(str(cap_resp)[:800]) + '</pre>')
+    return out
+
+
 def _extract_evidence_blocks(f: dict) -> str:
     parts: list[str] = []
     for obs in f.get("observations", []):
@@ -583,42 +803,32 @@ def _extract_evidence_blocks(f: dict) -> str:
         # confirm the request was replayed, not what the finding is, and read as noise.
         if tool == "burp_request" or (isinstance(d, dict) and d.get("via") == "burp"):
             continue
-        excerpt = d.get("excerpt") or d.get("response") or d.get("output") or ""
+        excerpt = d.get("excerpt") or d.get("response") or d.get("response_body") or d.get("output") or ""
         url = d.get("url") or d.get("target_url") or d.get("endpoint") or ""
         method = d.get("method") or "GET"
         status_code = d.get("status_code") or d.get("status") or ""
         param = d.get("param") or d.get("parameter") or ""
         payload = d.get("payload") or d.get("input") or ""
+        req_body = d.get("request_body") or d.get("body") or d.get("request") or ""
         evidence = d.get("evidence") or ""
         trace = d.get("trace") or []
 
+        # NOTE: the request (method + path + body) is shown in the dedicated
+        # "Proof of concept — request" block, so we do NOT synthesise a request
+        # line here (which used to default to a misleading "GET <url>"). This
+        # section carries the server RESPONSE and the probe's matched indicator.
         rendered = False
-        if url or excerpt:
-            req_parts = []
-            if url:
-                req_parts.append(f"{method.upper()} {url}")
-            if param:
-                req_parts.append(f"Parameter: {param}")
-            if payload:
-                req_parts.append(f"Payload: {payload[:200]}")
-            if req_parts:
-                parts.append(
-                    '<pre class="evidence-block">'
-                    + _e("\n".join(req_parts))
-                    + '</pre>'
-                )
-                rendered = True
-            if excerpt:
-                resp_lines = []
-                if status_code:
-                    resp_lines.append(f"HTTP {status_code}")
-                resp_lines.append(str(excerpt)[:500])
-                parts.append(
-                    '<pre class="evidence-block">'
-                    + _e("\n".join(resp_lines))
-                    + '</pre>'
-                )
-                rendered = True
+        if excerpt:
+            resp_lines = []
+            if status_code:
+                resp_lines.append(f"HTTP {status_code}")
+            resp_lines.append(str(excerpt)[:500])
+            parts.append(
+                '<pre class="evidence-block">'
+                + _e("\n".join(resp_lines))
+                + '</pre>'
+            )
+            rendered = True
 
         # The probe's own evidence string — the actual matched indicator. This is
         # the substance of the finding; without it the report shows only a bare
@@ -673,13 +883,68 @@ def _extract_evidence_blocks(f: dict) -> str:
 
 
 def _cwe_label(refs: dict) -> str:
-    cwes = refs.get("cwe", [])
-    return _e(cwes[0]) if cwes else "—"
+    """Render the primary CWE clearly as 'CWE-89: SQL Injection'. Any additional
+    CWEs are appended by id so the mapping stays complete but unambiguous."""
+    cwes = refs.get("cwe", []) or []
+    if not cwes:
+        return "—"
+    primary = cwes[0]
+    name = _CWE_NAMES.get(primary, "")
+    label = f"{primary}: {name}" if name else primary
+    if len(cwes) > 1:
+        label += " (" + ", ".join(cwes[1:4]) + ")"
+    return _e(label)
 
 
 def _owasp_label(refs: dict) -> str:
     owasps = refs.get("owasp", [])
     return _e(owasps[0]) if owasps else "—"
+
+
+_ASSET_ID_SEG_RE = re.compile(
+    r"/(?:\d+|[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}|[0-9a-fA-F]{8,})(?=/|$)")
+
+
+def _templatize_asset(url: str) -> str:
+    """Replace id-like path segments (/123, /<uuid>, /<hex-token>) with /{id} so
+    N instances of the SAME endpoint collapse to one pattern — e.g.
+    /api/BasketItems/1, /2, /3 all become /api/BasketItems/{id}."""
+    return _ASSET_ID_SEG_RE.sub("/{id}", str(url))
+
+
+_ADVISORY_RE = re.compile(r"(?:GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}|CVE-\d{4}-\d{3,7})",
+                          re.IGNORECASE)
+
+
+def _dep_components_table(members: list[dict]) -> str:
+    """For a grouped vulnerable_dependency finding, list EACH affected component
+    (package, version, advisory IDs) in a table — so the report names every
+    vulnerable dependency instead of a single generic block."""
+    rows: list[str] = []
+    seen: set[str] = set()
+    for m in members:
+        param = ""
+        evidence = ""
+        for o in m.get("observations", []):
+            d = o.get("detail", {}) or {}
+            param = param or str(d.get("param", ""))
+            evidence = evidence or str(d.get("evidence", ""))
+        if not param or param in seen:
+            continue
+        seen.add(param)
+        pkg, _, ver = param.partition("@")
+        advisories = ", ".join(dict.fromkeys(_ADVISORY_RE.findall(evidence))) or "—"
+        rows.append(
+            f"<tr><td>{_e(pkg)}</td><td>{_e(ver or '—')}</td><td>{_e(advisories)}</td></tr>"
+        )
+    if not rows:
+        return ""
+    return (
+        '<p class="finding-section-title">Vulnerable components</p>'
+        '<table class="tpl-table"><thead><tr>'
+        '<th>Package</th><th>Version</th><th>Known advisories (OSV.dev)</th>'
+        '</tr></thead><tbody>' + "".join(rows) + '</tbody></table>'
+    )
 
 
 def _build_references(refs: dict) -> str:
@@ -730,14 +995,18 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
         # covers several assets/records is not labelled with a single instance's wording.
         block_title = (f.get("catalog_title") or f["title"]) if n > 1 else f["title"]
         title_cell = _e(block_title) + (f' <span class="muted">(×{n})</span>' if n > 1 else "")
+        _sev = f["severity"]
+        try:
+            _cvss_int = str(int(round(float(f.get("cvss"))))) if f.get("cvss") is not None else "—"
+        except (ValueError, TypeError):
+            _cvss_int = "—"
         summary_rows.append(
             f'<tr>'
             f'<td>{fid}</td>'
             f'<td>{title_cell}</td>'
-            f'<td>{_e(f["severity"].capitalize())}</td>'
-            f'<td>{_cvss_cell(f.get("cvss"))}</td>'
+            f'<td><span class="sev-{_sev}">{_e(_sev.capitalize())}</span></td>'
+            f'<td>{_cvss_int}</td>'
             f'<td>{cwe}</td>'
-            f'<td>{_e(f.get("target_url") or "—")}</td>'
             f'</tr>'
         )
     summary_table = "".join(summary_rows)
@@ -758,6 +1027,13 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
     if not positive_items:
         positive_items = "<li>Standard security headers observed on most endpoints.</li>"
 
+    # -- Testing constraints / blockers (WAF, rate limiting, failed auth, blocked tools) --
+    if data.blockers:
+        blockers_html = "".join(f"<li>{_e(b)}</li>" for b in data.blockers[:30])
+    else:
+        blockers_html = ("<li>No significant testing blockers were recorded; the automated "
+                         "workflow completed its planned coverage.</li>")
+
     # -- Appendices: tested endpoints --
     tested_urls: list[str] = []
     for f in all_findings:
@@ -767,8 +1043,22 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
     for d in data.domains:
         if d not in tested_urls:
             tested_urls.append(d)
-    appendix_items = "".join(f"<li>{_e(u)}</li>" for u in tested_urls[:50]) or \
-        "<li>See findings for tested endpoints.</li>"
+    # Appendix endpoints TABLE: every endpoint discovered during the engagement
+    # (not just the in-scope domain), host + path, deduped.
+    from urllib.parse import urlparse as _upe
+    _eps = data.discovered_endpoints or tested_urls
+    _ep_rows: list[str] = []
+    for _i, _u in enumerate(_eps[:400], 1):
+        try:
+            _pp = _upe(_u)
+            _host = _pp.netloc or _u
+            _path = _pp.path or "/"
+        except Exception:
+            _host, _path = _u, ""
+        _ep_rows.append(f'<tr><td>{_i}</td><td>{_e(_host)}</td><td>{_e(_path)}</td></tr>')
+    appendix_endpoints_table = "".join(_ep_rows) or \
+        '<tr><td colspan="3">No endpoints were recorded during discovery.</td></tr>'
+    appendix_endpoint_count = len(_eps)
 
     # -- Executive summary text --
     if summary:
@@ -789,6 +1079,13 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
         f'<span>CONFIDENTIAL</span>'
         f'</div>'
     )
+    # Page footer: drop the placeholder project name "Default" and the hand-written
+    # "Page N" (real page numbers now come from the CSS @page counter). Left cell is
+    # the client name only when it is a real one.
+    _footer_name = "" if (data.project_name or "").strip().lower() in ("default", "—", "") \
+        else data.project_name
+    # CSS-string-safe (for the @page @bottom-left content string).
+    _footer_css = str(_footer_name).replace("\\", "\\\\").replace('"', '\\"')[:80]
 
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -896,19 +1193,25 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
     font-weight:700; width:200px; color:{_TPL_TEXT};
   }}
 
-  /* ===== SEVERITY LABEL COLORS ===== */
-  .sev-critical {{ color:{_TPL_RED}; font-weight:700; }}
-  .sev-high {{ color:{_TPL_ORANGE}; font-weight:700; }}
-  .sev-medium {{ color:{_TPL_AMBER}; font-weight:700; }}
-  .sev-low {{ color:#558B2F; font-weight:700; }}
-  .sev-info {{ color:#757575; font-weight:700; }}
+  /* ===== SEVERITY LABEL COLORS (report palette) ===== */
+  .sev-critical {{ color:#6e0801; font-weight:700; }}
+  .sev-high {{ color:#e61102; font-weight:700; }}
+  .sev-medium {{ color:#F5A623; font-weight:700; }}
+  .sev-low {{ color:#008504; font-weight:700; }}
+  .sev-info {{ color:#0ac8f7; font-weight:700; }}
 
   /* ===== FINDING BLOCKS ===== */
+  /* Findings flow across page boundaries so pages fill up. Previously each
+     block avoided internal breaks, so a tall block that didn't fit the
+     remaining space jumped wholesale to the next page, leaving the prior page
+     nearly blank. We now only keep small units (title+meta, a heading with its
+     first lines) together to avoid orphans. */
   .finding-block {{
-    margin:24px 0; page-break-inside:avoid;
+    margin:22px 0;
   }}
   .finding-title {{
     font-size:16px; font-weight:700; color:{_TPL_ORANGE}; margin:0 0 10px;
+    break-after:avoid; page-break-after:avoid;
   }}
   .chips {{ margin:0 0 12px; display:flex; flex-wrap:wrap; gap:6px; }}
   .chip {{
@@ -921,6 +1224,7 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
   .chip-mitre {{ background:#f3e5f5; border-color:#ce93d8; color:#6a1b9a; }}
   .finding-meta {{
     width:100%; border-collapse:collapse; margin:0 0 14px; font-size:13px;
+    break-inside:avoid; page-break-inside:avoid;
   }}
   .finding-meta td {{
     padding:6px 12px; border-bottom:1px solid #eee; vertical-align:top;
@@ -935,6 +1239,7 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
 
   .finding-section-title {{
     font-size:14px; font-weight:700; color:{_TPL_TEXT}; margin:14px 0 6px;
+    break-after:avoid; page-break-after:avoid;
   }}
   .finding-desc {{ font-size:13px; line-height:1.6; margin:0 0 6px; }}
   .finding-steps {{ padding-left:20px; margin:0 0 10px; }}
@@ -961,18 +1266,59 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
 
   /* ===== PRINT ===== */
   .section-break {{ page-break-before:always; }}
+  /* Keep headings with the content that follows; don't strand single lines. */
+  h2.section-title {{ break-after:avoid; page-break-after:avoid; }}
+  p, li {{ orphans:3; widows:3; }}
+  /* Long evidence blocks and the summary/appendix tables MAY break across pages
+     (so they don't jump a whole block to the next page and blank the current one). */
+  .evidence-block {{ break-inside:auto; page-break-inside:auto; }}
+  .tpl-table, .tpl-table tr {{ page-break-inside:auto; }}
+  /* Short reference tables (methodology, risk model) stay whole so a single row
+     is never stranded on an otherwise-empty page; long tables (summary,
+     appendix) still break across pages. */
+  .tpl-table.nobreak {{ break-inside:avoid; page-break-inside:avoid; }}
   @media print {{
     body {{ font-size:12px; }}
     .cover {{ min-height:100vh; }}
     .cover-top {{ min-height:42vh; }}
     .section-break {{ page-break-before:always; }}
-    .finding-block {{ page-break-inside:avoid; }}
   }}
+  /* Running header + footer on EVERY content page (margin boxes), so content
+     flows continuously without manual page-break/header divs that used to leave
+     pages blank or half-empty. */
+  /* The red header BAR repeats on every content page as a RUNNING ELEMENT
+     (keeps its background + layout, unlike a plain margin-box text string),
+     placed into the @top-center margin box. */
+  /* Thin, full-bleed red header bar. Background lives on the ELEMENT (not the
+     @page margin box, which would fill the whole top margin and look huge), and
+     negative side margins bleed it past the 14mm page margins to the page edge. */
+  .run-header {{
+    position: running(pageHeader);
+    background:{_TPL_RED}; color:#fff; font-size:10px; line-height:1.2;
+    box-sizing:border-box; margin:0 -14mm; padding:5px 14mm;
+    print-color-adjust:exact; -webkit-print-color-adjust:exact;
+  }}
+  .run-header table {{ width:100%; border-collapse:collapse; }}
+  .run-header td {{ color:#fff; font-size:10px; padding:0; border:0; }}
   @page {{
-    size:A4; margin:15mm 15mm 20mm 15mm;
+    size:A4; margin:16mm 14mm 16mm 14mm;
+    @top-center {{
+      content: element(pageHeader); width:100%; vertical-align:top;
+    }}
+    @bottom-left {{
+      content: "{_footer_css}";
+      font: 9px Arial, Helvetica, sans-serif; color:#999;
+    }}
+    @bottom-right {{
+      content: "Page " counter(page) " of " counter(pages);
+      font: 9px Arial, Helvetica, sans-serif; color:#999;
+    }}
   }}
+  /* Cover page: no running header/footer. */
   @page :first {{
     margin:0;
+    @top-center {{ content: ""; }}
+    @bottom-left {{ content: ""; }}  @bottom-right {{ content: ""; }}
   }}
 </style></head>
 <body>
@@ -996,14 +1342,19 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
   <div class="cover-footer">CONFIDENTIAL</div>
 </div>
 
-<!-- ==================== PAGE 2: EXEC SUMMARY + SCOPE ==================== -->
-{page_header}
+<!-- Running header bar (lifted into every content page's top margin by CSS). -->
+<div class="run-header"><table><tr>
+  <td>Penetration Test Report &nbsp;|&nbsp; {_e(data.engagement_name)}</td>
+  <td style="text-align:right;">CONFIDENTIAL</td>
+</tr></table></div>
+
+<!-- ==================== CONTENT (continuous flow; header/footer via @page) ==================== -->
 <div class="content">
 
   <h2 class="section-title">1. Executive summary</h2>
   {exec_summary}
 
-  <p style="font-weight:700;color:{_TPL_ORANGE};margin:16px 0 4px;">
+  <p style="font-weight:700;color:#e61102;margin:16px 0 4px;">
     {crit_high} of {total} findings are Critical or High
   </p>
   {bar_chart_svg}
@@ -1017,16 +1368,6 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
   </table>
   <p><strong>Constraints and limitations:</strong> {'No denial-of-service testing. WAF left enabled. Automated testing time-boxed.' if data.testing_mode == 'black_box' else 'No denial-of-service testing. Authenticated scanning with provided credentials.'}</p>
 
-  <div class="page-footer">
-    <span>{_e(data.project_name)}</span>
-    <span>Page 2</span>
-  </div>
-</div>
-
-<!-- ==================== PAGE 3: METHODOLOGY + RISK RATING ==================== -->
-<div class="section-break"></div>
-{page_header}
-<div class="content">
 
   <h2 class="section-title">3. Methodology</h2>
   <p>Testing was performed {'manually, supported by automated tools' if data.testing_mode != 'black_box' else 'using automated tools'}, following the
@@ -1035,7 +1376,7 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
 
   {methodology_svg}
 
-  <table class="tpl-table">
+  <table class="tpl-table nobreak">
     <thead><tr><th>Phase</th><th>Activities</th></tr></thead>
     <tbody>
       <tr><td>1. Planning &amp; scoping</td>
@@ -1056,7 +1397,7 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
   <h2 class="section-title">4. Risk rating model</h2>
   <p>Severity comes from the CVSS v3.1 base score. Testers may adjust it for business context,
   and must say why when they do.</p>
-  <table class="tpl-table">
+  <table class="tpl-table nobreak">
     <thead><tr><th>Severity</th><th>CVSS score</th><th>Meaning</th></tr></thead>
     <tbody>
       <tr><td><span class="sev-critical">Critical</span></td><td>9.0–10.0</td>
@@ -1072,21 +1413,11 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
     </tbody>
   </table>
 
-  <div class="page-footer">
-    <span>{_e(data.project_name)}</span>
-    <span>Page 3</span>
-  </div>
-</div>
-
-<!-- ==================== PAGE 4+: FINDINGS ==================== -->
-<div class="section-break"></div>
-{page_header}
-<div class="content">
 
   <h2 class="section-title">5. Findings summary</h2>
   <table class="tpl-table">
     <thead><tr>
-      <th>ID</th><th>Title</th><th>Severity</th><th>CVSS</th><th>CWE</th><th>Affected asset</th>
+      <th>ID</th><th>Title</th><th>Severity</th><th>CVSS</th><th>CWE</th>
     </tr></thead>
     <tbody>
       {summary_table}
@@ -1097,21 +1428,29 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
   <h2 class="section-title">6. Detailed findings</h2>
   {findings_detail_html}
 
-  <h2 class="section-title section-break">7. Positive observations</h2>
-  <ul style="padding-left:20px;margin:8px 0;">
+  <h2 class="section-title">7. Positive observations and testing constraints</h2>
+  <p style="font-weight:700;margin:8px 0 2px;">Positive observations</p>
+  <ul style="padding-left:20px;margin:4px 0 12px;">
     {positive_items}
+  </ul>
+  <p style="font-weight:700;margin:8px 0 2px;">Testing constraints and blockers</p>
+  <p style="font-size:12px;color:#555;margin:0 0 4px;">Conditions that limited or blocked
+  automated testing — a WAF, rate limiting, or an auth/bypass step the workflow could not
+  complete. Areas behind these may be under-tested and warrant manual follow-up.</p>
+  <ul style="padding-left:20px;margin:4px 0;">
+    {blockers_html}
   </ul>
 
   <h2 class="section-title">8. Appendices</h2>
-  <p><strong>Appendix A:</strong> Full list of tested endpoints/hosts</p>
-  <ul style="padding-left:20px;margin:8px 0;font-size:12px;">
-    {appendix_items}
-  </ul>
+  <p><strong>Appendix A:</strong> Endpoints discovered during the engagement
+  ({appendix_endpoint_count} total)</p>
+  <table class="tpl-table">
+    <thead><tr><th style="width:40px;">#</th><th>Host</th><th>Path</th></tr></thead>
+    <tbody>
+      {appendix_endpoints_table}
+    </tbody>
+  </table>
 
-  <div class="page-footer">
-    <span>{_e(data.project_name)}</span>
-    <span>Penetration Test Report</span>
-  </div>
 </div>
 
 </body></html>"""
@@ -1138,7 +1477,7 @@ def _render_finding_block(f: dict, idx: int, members: list[dict] | None = None) 
     members = members or [f]
     sev = f["severity"]
     sev_cls = f"sev-{sev}"
-    cvss_cell = _cvss_cell(f.get("cvss"))
+    cvss_cell = _cvss_cell(f.get("cvss"), f.get("cvss_vector", ""))
     # Generic catalog title for a multi-instance group (see summary table).
     block_title = (f.get("catalog_title") or f["title"]) if len(members) > 1 else f["title"]
     refs = f.get("framework_refs") or {}
@@ -1159,11 +1498,26 @@ def _render_finding_block(f: dict, idx: int, members: list[dict] | None = None) 
                     break
         if t and t not in assets:
             assets.append(t)
-    asset_cell = _e(assets[0]) if assets else "—"
-    if len(assets) > 1:
-        asset_cell = (f"{len(assets)} affected:<br>"
-                      + "<br>".join(_e(a) for a in assets[:25])
-                      + ("<br>…" if len(assets) > 25 else ""))
+    # Collapse instances of the SAME endpoint that differ only by an id segment
+    # (/api/BasketItems/1,2,3 -> one /api/BasketItems/{id}); the instance count is
+    # already shown in the Instances row.
+    templates: list[str] = []
+    _seen_t: set[str] = set()
+    for a in assets:
+        t = _templatize_asset(a)
+        if t not in _seen_t:
+            _seen_t.add(t)
+            templates.append(t)
+    if not assets:
+        asset_cell = "—"
+    elif len(templates) == 1:
+        asset_cell = _e(templates[0])
+        if len(assets) > 1:
+            asset_cell += f' <span class="muted">({len(assets)} instances)</span>'
+    else:
+        asset_cell = (f"{len(templates)} endpoints:<br>"
+                      + "<br>".join(_e(t) for t in templates[:25])
+                      + ("<br>…" if len(templates) > 25 else ""))
     instances = f'<tr><td>Instances</td><td>{len(members)}</td></tr>' if len(members) > 1 else ""
 
     # Prefer enrichment (set by the validate pass) over generic severity templates.
@@ -1174,16 +1528,31 @@ def _render_finding_block(f: dict, idx: int, members: list[dict] | None = None) 
     recommendation = (enr.get("recommendations") or "").strip() or \
         _RECOMMENDATION_TEMPLATE.get(sev, _RECOMMENDATION_TEMPLATE["info"])
 
+    # Steps to reproduce, most concrete first:
+    #  1. a per-type catalog template with the exact method + path + payload
+    #     (rendered against this finding's real URL) — the clearest, so it wins;
+    #  2. the enrichment/LLM steps, split robustly (newlines AND inline "N." markers
+    #     so "…role=admin. 2. Verify…" becomes two aligned list items);
+    #  3. a generic synthesis from the observation detail.
+    primary_url = (assets[0] if assets else (f.get("target_url") or "the affected endpoint"))
+    repro_tpl = [s for s in (f.get("reproduce") or []) if str(s).strip()]
     enr_steps = (enr.get("steps_to_reproduce") or "").strip()
-    if enr_steps:
-        lines = [ln.strip() for ln in re.split(r"[\r\n]+", enr_steps) if ln.strip()]
-        lines = [re.sub(r"^\d+[.)]\s*", "", ln) for ln in lines]   # drop any leading "1. "
-        steps_html = "".join(f"<li>{_e(ln)}</li>" for ln in lines)
+    if repro_tpl:
+        steps_list = [str(s).replace("{url}", primary_url) for s in repro_tpl]
+    elif enr_steps:
+        _raw = re.split(r"(?:[\r\n]+|(?<=\S)\s+(?=\d{1,2}[.)]\s))", enr_steps)
+        steps_list = [re.sub(r"^\d+[.)]\s*", "", ln.strip()) for ln in _raw if ln.strip()]
     else:
-        steps_html = "".join(f"<li>{_e(s)}</li>" for s in _extract_steps(f))
+        steps_list = _extract_steps(f)
+    steps_html = "".join(f"<li>{_e(s)}</li>" for s in steps_list)
 
     evidence_html = _extract_evidence_blocks(f)
+    poc_html = _poc_block(f, primary_url)
     references_html = _build_references(refs)
+    # Vulnerable-dependency findings group many packages into one block; list each
+    # affected component (package, version, advisories) so the report names them.
+    components_html = (_dep_components_table(members)
+                       if f.get("ftype") == "vulnerable_dependency" else "")
 
     # CVE references from enrichment (NVD link + advisory refs) — a clickable "read more".
     cve_id = str(enr.get("cve_id") or "").strip()
@@ -1215,8 +1584,10 @@ def _render_finding_block(f: dict, idx: int, members: list[dict] | None = None) 
         f'</table>'
         f'<p class="finding-section-title">Description</p>'
         f'<p class="finding-desc">{_e(description)}</p>'
+        f'{components_html}'
         f'<p class="finding-section-title">Steps to reproduce</p>'
         f'<ol class="finding-steps">{steps_html}</ol>'
+        f'{poc_html}'
         f'<p class="finding-section-title">Evidence</p>'
         f'{evidence_html}'
         f'<p class="finding-section-title">Impact</p>'

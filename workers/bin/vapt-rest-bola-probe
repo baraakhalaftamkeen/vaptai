@@ -370,6 +370,8 @@ def main() -> int:
         findings.append({
             "type": "bola_object", "severity": "high", "url": url,
             "param": "", "confirmed": True,
+            "method": "GET",
+            "response": (f"HTTP {a.status_code} " + (str(a.text)[:300] if a is not None else "")).strip(),
             "evidence": (f"low-priv user read non-owned object "
                          f"(unauth={un.status_code if un is not None else 'ERR'}); "
                          f"fields={sorted({k.lower() for k in payload})[:8]}"),
@@ -382,9 +384,13 @@ def main() -> int:
             if noop:
                 w = _req(authed, "PUT", url, budget, json=noop)
                 if w is not None and 200 <= w.status_code < 300:
+                    import json as _json_w
                     findings.append({
                         "type": "bola_write", "severity": "critical", "url": url,
                         "param": "", "confirmed": True,
+                        "method": "PUT",
+                        "request_body": _json_w.dumps(noop)[:400],
+                        "response": f"HTTP {w.status_code} " + str(w.text)[:300],
                         "evidence": (f"low-priv user PUT (value-preserving) accepted "
                                      f"-> {w.status_code}: write-authorization broken"),
                     })

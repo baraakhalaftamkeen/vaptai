@@ -145,9 +145,13 @@ def main() -> int:
                       "note": f"escalated fields echoed: {escalated}"})
         if escalated:
             sev = "critical" if any(e.startswith(("role", "isAdmin", "admin")) for e in escalated) else "high"
+            import json as _json_ma
             findings.append({
                 "type": "mass_assignment", "severity": sev, "url": url,
                 "param": escalated[0].split("=")[0], "confirmed": True,
+                "method": "POST",
+                "request_body": _json_ma.dumps(esc_body)[:400],
+                "response": f"HTTP {esc.status_code} " + str(esc.text)[:300],
                 "evidence": (f"create accepted attacker-set privileged field(s) "
                              f"{escalated} (baseline default differed) -> "
                              f"privilege escalation at sign-up"),

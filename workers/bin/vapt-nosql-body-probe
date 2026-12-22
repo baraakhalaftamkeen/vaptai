@@ -171,7 +171,13 @@ def main() -> int:
                 for _depth in range(2, min(len(rsegs), 3) + 1):
                     _roots.append(
                         f"{p.scheme}://{p.netloc}/" + "/".join(rsegs[:_depth]))
-        _roots = list(dict.fromkeys(_roots))[:20]
+        # Shallow REST collection roots first (…/products before …/products/search)
+        # and a generous cap: a 20-root cap dropped /rest/products (URL position 26
+        # of 120) in run 086c3a74, so /rest/products/reviews was never synthesized
+        # even though the sink is live. Sort by path depth, keep up to 100.
+        _roots = list(dict.fromkeys(_roots))
+        _roots.sort(key=lambda r: urlparse(r).path.count("/"))
+        _roots = _roots[:100]
         # Interleave word-OUTER so <root>/reviews is tried for every root before
         # any <root>/comments — the real sink is reached early regardless of how
         # many roots the discovery produced.
@@ -184,7 +190,7 @@ def main() -> int:
         # Reserve budget: the write test may use up to 130 of the 160 units; the
         # remaining 30+ are kept for the read-only PATH loop below.
         _body_floor = 30
-        for u in body_targets[:80]:
+        for u in body_targets[:120]:
             if budget[0] <= _body_floor:
                 break
             p = urlparse(u.split("?")[0])
