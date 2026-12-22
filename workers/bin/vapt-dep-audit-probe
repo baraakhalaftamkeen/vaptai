@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+"""Software-composition (vulnerable-dependency) probe.
+
+When a dependency manifest is reachable over HTTP — directly, or behind an
+extension filter a poison-null-byte bypass unlocks (OWASP Juice Shop exposes
+``/ftp/package.json.bak`` and ``/ftp/package-lock.json.bak`` this way) — the
+exact dependency versions it lists can be matched against the OSV.dev advisory
+database (osv.dev is package+version keyed, unlike NVD which is CVE keyed) to
+flag components with known published vulnerabilities.
+
+Flow (discovery-driven; convention manifest names, no app-specific paths):
+  1. GET a convention list of manifest paths under each discovered base, plus
+     the poison-null-byte variants for extension-gated static dirs.
+  2. Parse (ecosystem, name, version) tuples — npm (package-lock preferred for
+     EXACT versions, then package.json ranges), PyPI, Packagist, RubyGems.
+  3. Query the OSV.dev batch API for known vulnerabilities.
+  4. Emit one ``vulnerable_dependency`` finding per affected package (listing the
+     advisory IDs), and an info ``dependency_manifest_exposed`` for the manifest.
+
+Bounded, in-scope only, never raises. Offline-safe: if OSV is unreachable it
+still reports the exposed manifest (minus the CVE match) and exits cleanly.
+
+Emits the shared {findings,trace} shape.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from urllib.parse import urlparse
+
+try:
+    import requests
+except Exception as e:  # pragma: no cover
+    print(json.dumps({"error": f"requests not available: {e}", "findings": []}))
+    sys.exit(0)
+
+_UA = "vapt-dep-audit-probe/1.0 (authorized assessment)"
+_TIMEOUT = 12
+_OSV_BATCH = "https://api.osv.dev/v1/querybatch"
+_NULLBYTE = ("%2500.md", "%00.md")
+
+# Convention manifest names (framework-agnostic, NOT app-specific endpoints) and
+# the served dirs they commonly leak from. ecosystem tags the OSV query.
+_MANIFESTS: tuple[tuple[str, str], ...] = (
+    ("package-lock.json", "npm"),      # exact pinned versions — preferred
+    ("npm-shrinkwrap.json", "npm"),
+    ("package.json", "npm"),           # ranges — fallback
+    ("composer.lock", "Packagist"),
+    ("composer.json", "Packagist"),
+    ("requirements.txt", "PyPI"),
+    ("Pipfile.lock", "PyPI"),
+    ("Gemfile.lock", "RubyGems"),
+    ("yarn.lock", "npm"),
+)
+# /ftp first — the most common leaky static dir (and Juice Shop's) — so the
+# high-probability combos are reached before the request budget runs out.
+_SERVE_DIRS = ("/ftp/", "/", "/backup/", "/backups/", "/static/", "/assets/",
+               "/files/", "/dist/", "/app/")
+_VER_RE = re.compile(r"\d+\.\d+(?:\.\d+)?(?:[-.][0-9A-Za-z.]+)?")
+
+
+def _session(cookie: str = ""):
+    s = requests.Session()
+    s.headers.update({"User-Agent": _UA, "Accept": "*/*"})
+    if cookie:
+        if cookie.startswith("Authorization=Bearer "):
+            s.headers["Authorization"] = cookie.split("=", 1)[1]
+        else:
+            s.headers["Cookie"] = cookie
+    return s
+
+
+def _redis_any_cookie(run_id: str) -> str:
+    if not run_id:
+        return ""
+    try:
+        import redis
+        r = redis.Redis.from_url(
+            os.environ.get("VAPT_REDIS_URL", "redis://localhost:6379/0"), socket_timeout=3)
+        for slot in ("A", "B", "C"):
+            v = r.get(f"vapt:webcookie:{run_id}:{slot}")
+            if v:
+                return v.decode() if isinstance(v, bytes) else str(v)
+    except Exception:
+        pass
+    return ""
+
+
+def _get(sess, url, budget):
+    if budget[0] <= 0:
+        return None
+    budget[0] -= 1
+    for _ in range(2):
+        try:
+            return sess.get(url, timeout=_TIMEOUT, allow_redirects=False)
+        except Exception:
+            time.sleep(0.3)
+    return None
+
+
+def _norm_version(raw: str) -> str:
+    """Strip range operators/prefixes and return the first concrete version."""
+    if not isinstance(raw, str):
+        return ""
+    m = _VER_RE.search(raw)
+    return m.group(0) if m else ""
+
+
+def _parse_manifest(name: str, ecosystem: str, body: str) -> list[tuple[str, str, str]]:
+    """Return [(ecosystem, package, version), ...] parsed from a manifest body."""
+    out: list[tuple[str, str, str]] = []
+    base = name.lower()
+    try:
+        if base in ("package-lock.json", "npm-shrinkwrap.json"):
+            d = json.loads(body)
+            # lockfile v2/v3: "packages": {"node_modules/<name>": {version}}
+            for path, meta in (d.get("packages") or {}).items():
+                if not path or not isinstance(meta, dict):
+                    continue
+                pkg = path.split("node_modules/")[-1]
+                ver = _norm_version(str(meta.get("version", "")))
+                if pkg and ver:
+                    out.append(("npm", pkg, ver))
+            # lockfile v1: "dependencies": {<name>: {version, dependencies}}
+            def _walk(deps):
+                for pkg, meta in (deps or {}).items():
+                    if isinstance(meta, dict):
+                        ver = _norm_version(str(meta.get("version", "")))
+                        if pkg and ver:
+                            out.append(("npm", pkg, ver))
+                        _walk(meta.get("dependencies"))
+            _walk(d.get("dependencies"))
+        elif base == "package.json":
+            d = json.loads(body)
+            for sec in ("dependencies", "devDependencies"):
+                for pkg, rng in (d.get(sec) or {}).items():
+                    ver = _norm_version(str(rng))
+                    if pkg and ver:
+                        out.append(("npm", pkg, ver))
+        elif base in ("composer.lock", "Pipfile.lock"):
+            d = json.loads(body)
+            eco = "Packagist" if base == "composer.lock" else "PyPI"
+            pkgs = d.get("packages") or d.get("default") or []
+            if isinstance(pkgs, dict):   # Pipfile.lock "default": {name: {version}}
+                for pkg, meta in pkgs.items():
+                    ver = _norm_version(str((meta or {}).get("version", "")))
+                    if pkg and ver:
+                        out.append((eco, pkg, ver))
+            else:                        # composer.lock "packages": [{name, version}]
+                for meta in pkgs:
+                    if isinstance(meta, dict):
+                        ver = _norm_version(str(meta.get("version", "")))
+                        if meta.get("name") and ver:
+                            out.append((eco, meta["name"], ver))
+        elif base == "composer.json":
+            d = json.loads(body)
+            for pkg, rng in (d.get("require") or {}).items():
+                if "/" not in pkg:       # skip "php", "ext-*"
+                    continue
+                ver = _norm_version(str(rng))
+                if ver:
+                    out.append(("Packagist", pkg, ver))
+        elif base == "requirements.txt":
+            for line in body.splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                m = re.match(r"([A-Za-z0-9._-]+)\s*==\s*(" + _VER_RE.pattern + ")", line)
+                if m:
+                    out.append(("PyPI", m.group(1), m.group(2)))
+        elif base == "gemfile.lock":
+            for line in body.splitlines():
+                m = re.match(r"\s{4}([a-z0-9._-]+) \((" + _VER_RE.pattern + r")\)$", line, re.I)
+                if m:
+                    out.append(("RubyGems", m.group(1), m.group(2)))
+    except Exception:
+        return out
+    # De-dup (name, version); bound the set so OSV + parsing stay cheap.
+    seen: set[tuple[str, str]] = set()
+    deduped: list[tuple[str, str, str]] = []
+    for eco, pkg, ver in out:
+        k = (pkg, ver)
+        if k in seen:
+            continue
+        seen.add(k)
+        deduped.append((eco, pkg, ver))
+    return deduped[:300]
+
+
+def _osv_batch(deps: list[tuple[str, str, str]], trace: list) -> dict[int, list[str]]:
+    """OSV.dev batch query. Returns {index -> [advisory_id, ...]} for vulnerable
+    deps. Offline-safe: returns {} on any failure (manifest still reported)."""
+    if not deps:
+        return {}
+    queries = [{"package": {"name": p, "ecosystem": e}, "version": v}
+               for (e, p, v) in deps]
+    hits: dict[int, list[str]] = {}
+    try:
+        r = requests.post(_OSV_BATCH, json={"queries": queries}, timeout=20,
+                          headers={"User-Agent": _UA})
+        if r.status_code != 200:
+            trace.append({"test": "osv", "note": f"status {r.status_code}"})
+            return {}
+        for i, res in enumerate(r.json().get("results", [])):
+            vulns = res.get("vulns") or []
+            if vulns:
+                hits[i] = [v.get("id", "") for v in vulns if v.get("id")]
+    except Exception as e:
+        trace.append({"test": "osv", "note": f"unreachable: {type(e).__name__}"})
+        return {}
+    return hits
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--target", required=True)
+    ap.add_argument("--base-url", default="")
+    ap.add_argument("--urls", default="", help="extra discovered manifest URLs")
+    ap.add_argument("--insecure", action="store_true")
+    args = ap.parse_args()
+    host = urlparse(args.target if "://" in args.target else "//" + args.target).hostname or args.target
+
+    sess = _session(_redis_any_cookie(os.environ.get("VAPT_RUN_ID", "").strip()))
+    if args.insecure:
+        sess.verify = False
+    budget = [150]
+    findings, trace = [], []
+
+    bases: list[str] = []
+    if args.base_url:
+        bases.append(args.base_url.rstrip("/"))
+    for u in args.urls.split(","):
+        u = u.strip()
+        if u.lower().startswith(("http://", "https://")):
+            p = urlparse(u)
+            b = f"{p.scheme}://{p.netloc}"
+            if b not in bases:
+                bases.append(b)
+    if not bases:
+        bases = [f"http://{host}"]
+
+    # Build candidate manifest URLs. The commonly-exposed copy is a BACKUP
+    # (package.json.bak) that a static-serve dir hands out — directly, or behind
+    # an extension filter a poison-null-byte bypass unlocks
+    # (/ftp/package.json.bak%2500.md on Juice Shop). So each manifest is tried
+    # with backup suffixes and null-byte variants, not just its live name.
+    # Backup/null-byte suffixes are generic conventions, not app-specific paths.
+    _BACKUP_SUFFIX = ("", ".bak", ".old")
+    # Any provided discovered URLs first (the dispatch forwards manifest-looking
+    # hits the sensitive-file probe already found), then the convention sweep.
+    candidates: list[tuple[str, str, str]] = []   # (url, manifest_name, ecosystem)
+    seen_urls: set[str] = set()
+
+    def _add(url: str, mname: str, eco: str) -> None:
+        if url not in seen_urls:
+            seen_urls.add(url)
+            candidates.append((url, mname, eco))
+
+    for u in args.urls.split(","):
+        u = u.strip()
+        if u.lower().startswith(("http://", "https://")):
+            low = u.lower()
+            for mname, eco in _MANIFESTS:
+                if mname.lower() in low:
+                    _add(u, mname, eco)
+                    break
+    # Convention sweep, dir-outer so the high-probability /ftp and / come first;
+    # for each manifest emit [direct] + [<name><suffix><nullbyte>] with the
+    # backup+null-byte combo early (it is the real Juice Shop vector).
+    for base in bases[:3]:
+        if (urlparse(base).hostname or "").lower() != host.lower():
+            continue
+        for d in _SERVE_DIRS:
+            for mname, eco in _MANIFESTS:
+                _add(f"{base}{d}{mname}", mname, eco)           # live name
+                for suf in _BACKUP_SUFFIX[1:]:                  # .bak, .old, ...
+                    stem = f"{base}{d}{mname}{suf}"
+                    _add(stem, mname, eco)                      # backup served directly
+                    for nb in _NULLBYTE:
+                        _add(stem + nb, mname, eco)             # backup behind ext-filter
+                for nb in _NULLBYTE:
+                    _add(f"{base}{d}{mname}{nb}", mname, eco)   # live name behind filter
+
+    all_deps: list[tuple[str, str, str]] = []
+    dep_source: dict[tuple[str, str], str] = {}
+    manifests_found: list[str] = []
+    for url, mname, eco in candidates:
+        if budget[0] <= 0:
+            break
+        r = _get(sess, url, budget)
+        if r is None or r.status_code != 200:
+            continue
+        body = r.text or ""
+        if len(body) < 2 or len(body) > 4_000_000:
+            continue
+        parsed = _parse_manifest(mname, eco, body)
+        if not parsed:
+            continue
+        trace.append({"url": url, "manifest": mname, "deps": len(parsed)})
+        manifests_found.append(url)
+        findings.append({
+            "type": "dependency_manifest_exposed", "severity": "low", "url": url,
+            "param": "", "confirmed": True,
+            "evidence": (f"Dependency manifest {mname} is retrievable over HTTP "
+                         f"({len(parsed)} packages with versions disclosed)."),
+        })
+        for eco2, pkg, ver in parsed:
+            if (pkg, ver) not in dep_source:
+                dep_source[(pkg, ver)] = url
+                all_deps.append((eco2, pkg, ver))
+        # package-lock gives exact versions; once we have one, no need to also
+        # parse the range-only package.json for the same base.
+        if mname in ("package-lock.json", "npm-shrinkwrap.json"):
+            break
+
+    # OSV match (bounded; offline-safe).
+    hits = _osv_batch(all_deps[:300], trace)
+    for idx, ids in sorted(hits.items(), key=lambda kv: -len(kv[1]))[:40]:
+        eco, pkg, ver = all_deps[idx]
+        uniq = list(dict.fromkeys(ids))
+        findings.append({
+            "type": "vulnerable_dependency",
+            "severity": "high",
+            "url": dep_source.get((pkg, ver), bases[0]),
+            "param": f"{pkg}@{ver}",
+            "confirmed": True,
+            "evidence": (f"{pkg} {ver} ({eco}) has {len(uniq)} known published "
+                         f"advisor{'y' if len(uniq) == 1 else 'ies'}: "
+                         f"{', '.join(uniq[:6])}{' ...' if len(uniq) > 6 else ''}. "
+                         f"Source: OSV.dev. Upgrade to a fixed release."),
+        })
+
+    print(json.dumps({"findings": findings, "trace": trace[:25],
+                      "manifests": len(manifests_found),
+                      "deps_checked": len(all_deps),
+                      "vulnerable": len(hits),
+                      "budget_used": 150 - budget[0]}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

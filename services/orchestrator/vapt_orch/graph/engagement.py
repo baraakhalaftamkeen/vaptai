@@ -7508,6 +7508,22 @@ def build_engagement_graph(
                          {"target": scope.target, "urls": ",".join(_sf_urls[:200])},
                          "webvuln-sensfile-0"))
 
+        # (C3b) Dependency audit (SCA) — fetch dependency manifests (incl. backup +
+        # %2500 null-byte variants) and match exact versions against OSV.dev. Fed
+        # the base + any discovered manifest-looking URLs (so a manifest the
+        # sensitive-file sweep already surfaced is scanned directly). GET-only,
+        # offline-safe. One dispatch per run is enough (it sweeps every base).
+        _dep_manifest_hint = re.compile(
+            r"(?:package-lock\.json|npm-shrinkwrap\.json|package\.json|composer\.(?:lock|json)"
+            r"|requirements\.txt|Pipfile\.lock|Gemfile\.lock|yarn\.lock)", re.IGNORECASE)
+        _dep_urls = [u for u in _sf_urls if _dep_manifest_hint.search(u)][:50]
+        _dep_args: dict = {"target": scope.target}
+        if _auth_bases:
+            _dep_args["base_url"] = _auth_bases[0]
+        if _dep_urls:
+            _dep_args["urls"] = ",".join(_dep_urls)
+        plan.append(("dep_audit_probe", _dep_args, "webvuln-depaudit-0"))
+
         # (C4) Mass-assignment / privilege-escalation on create/register endpoints
         # (attacker sets role/isAdmin the UI never exposes). The probe keeps only
         # create-shaped endpoints from the discovered surface and creates throwaway
@@ -8438,6 +8454,7 @@ def build_engagement_graph(
         _HOIST_PREFIXES = (
             "webvuln-bola-",
             "webvuln-sensfile-",
+            "webvuln-depaudit-",
             "webvuln-massassign-",
             "webvuln-domxss-0",      # headless DOM-XSS verifier (exact; NOT
                                      # webvuln-domxss-<base> or -verify-<n>)

@@ -1109,6 +1109,11 @@ _SHIPPED_SENSITIVE_FILE_PROBE_BIN = os.path.join(
     "workers", "bin", "vapt-sensitive-file-probe",
 )
 
+_SHIPPED_DEP_AUDIT_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-dep-audit-probe",
+)
+
 _SHIPPED_MASS_ASSIGN_PROBE_BIN = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
     "workers", "bin", "vapt-mass-assign-probe",
@@ -1321,6 +1326,44 @@ def _build_sensitive_file_probe(args: dict) -> list[str]:
     if not kept:
         raise ValueError("sensitive_file_probe: no in-scope urls to probe")
     cmd = [binary, "--target", target, "--urls", ",".join(kept)]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_dep_audit_probe(args: dict) -> list[str]:
+    """Argv for the dependency-audit (SCA) probe. Fetches convention manifest
+    paths (package-lock.json/package.json/requirements.txt/… incl. backup +
+    null-byte variants) and matches versions against OSV.dev. args: target
+    (REQUIRED), base_url (optional), urls (optional discovered manifest URLs),
+    insecure. GET-only; in-scope URLs only."""
+    binary = os.environ.get("VAPT_DEP_AUDIT_PROBE_BIN", _SHIPPED_DEP_AUDIT_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    cmd = [binary, "--target", target]
+    base_url = str(args.get("base_url", "")).strip()
+    if base_url:
+        _reject_option_like(base_url)
+        if not base_url.lower().startswith(("http://", "https://")):
+            raise ValueError(f"dep_audit_probe base_url must be http(s): {base_url!r}")
+        if urlparse(base_url).hostname != target:
+            raise ValueError(f"dep_audit_probe base_url off-scope: {base_url!r}")
+        cmd += ["--base-url", base_url]
+    urls_raw = str(args.get("urls", "")).strip()
+    if urls_raw:
+        _reject_option_like(urls_raw)
+        kept: list[str] = []
+        for u in urls_raw.split(","):
+            u = u.strip()
+            if not u.lower().startswith(("http://", "https://")):
+                continue
+            if urlparse(u).hostname != target:
+                continue
+            if u not in kept:
+                kept.append(u)
+            if len(kept) >= 50:
+                break
+        if kept:
+            cmd += ["--urls", ",".join(kept)]
     if bool(args.get("insecure")):
         cmd.append("--insecure")
     return cmd
@@ -3164,6 +3207,25 @@ REGISTRY.register(
         description="Sensitive-file / directory-listing / null-byte-traversal probe — "
                     "enumerates directory listings and fetches confidential/backup/secret "
                     "files, including the %2500 extension-filter bypass. GET-only.",
+    )
+)
+# dep_audit_probe: software-composition analysis. Fetches dependency manifests
+# (incl. backup + %2500 null-byte variants) and matches exact versions against
+# the OSV.dev advisory DB. GET-only; offline-safe (manifest still reported if OSV
+# is unreachable). Normalizer: shared {findings,trace}.
+REGISTRY.register(
+    ToolSpec(
+        id="dep_audit_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_dep_audit_probe,
+        timeout_s=120,
+        description="Dependency-audit / SCA probe — retrieves dependency manifests "
+                    "(package-lock.json/package.json/requirements.txt/…, incl. backup "
+                    "and %2500 null-byte variants) and flags components with known "
+                    "OSV.dev advisories. GET-only, offline-safe.",
     )
 )
 # mass_assign_probe: privilege-escalation via mass-assignment on create/register
