@@ -82,3 +82,28 @@ def test_multiservice_auth_endpoint_synthesis(monkeypatch):
     assert "/identity/api/auth/login" in login
     # service prefixes come from the bundle, not a hardcoded list
     assert "/workshop/api/auth/signup" in reg
+
+
+def test_multiservice_resource_route_synthesis(monkeypatch):
+    """Resource routes (not just auth) must be synthesized service-prefixed too, so
+    BOLA/mass-assign/NoSQL get e.g. /identity/api/v2/vehicle, /workshop/api/shop/orders."""
+    import requests
+    js = ('og="identity/",ig="workshop/";'
+          'var E={VEHICLE:"api/v2/vehicle/location",ORDERS:"api/shop/orders",'
+          'DASH:"api/v2/user/dashboard"};')
+    html = '<script src="/static/js/main.c0ffee00.js"></script>'
+
+    class _R:
+        def __init__(self, text):
+            self.text = text
+            self.status_code = 200
+            self.content = text.encode()
+
+    monkeypatch.setattr(requests.Session, "get",
+                        lambda self, url, **kw: _R(js if url.endswith(".js") else html))
+    wl._harvested_api_paths.pop("http://ms2.test", None)
+    wl._harvested_auth_paths.pop("http://ms2.test", None)
+    paths = wl.get_harvested_api_paths("http://ms2.test")
+    assert "http://ms2.test/identity/api/v2/vehicle/location" in paths
+    assert "http://ms2.test/workshop/api/shop/orders" in paths
+    assert "http://ms2.test/identity/api/v2/user/dashboard" in paths
