@@ -1196,15 +1196,22 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
   /* Running header + footer on EVERY content page (margin boxes), so content
      flows continuously without manual page-break/header divs that used to leave
      pages blank or half-empty. */
+  /* The red header BAR repeats on every content page as a RUNNING ELEMENT
+     (keeps its background + layout, unlike a plain margin-box text string),
+     placed into the @top-center margin box. */
+  .run-header {{
+    position: running(pageHeader);
+    color:#fff; font-size:10px; width:100%;
+    print-color-adjust:exact; -webkit-print-color-adjust:exact;
+  }}
+  .run-header table {{ width:100%; border-collapse:collapse; }}
+  .run-header td {{ color:#fff; font-size:10px; padding:0 6px; border:0; }}
   @page {{
-    size:A4; margin:20mm 15mm 18mm 15mm;
-    @top-left {{
-      content: "Penetration Test Report";
-      font: 9px Arial, Helvetica, sans-serif; color:{_TPL_RED}; vertical-align:bottom;
-    }}
-    @top-right {{
-      content: "CONFIDENTIAL";
-      font: 9px Arial, Helvetica, sans-serif; color:{_TPL_RED}; vertical-align:bottom;
+    size:A4; margin:22mm 14mm 16mm 14mm;
+    @top-center {{
+      content: element(pageHeader); width:100%; vertical-align:middle;
+      background:{_TPL_RED}; padding:4px 0; margin:0 -14mm;
+      print-color-adjust:exact; -webkit-print-color-adjust:exact;
     }}
     @bottom-left {{
       content: "{_footer_css}";
@@ -1218,7 +1225,7 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
   /* Cover page: no running header/footer. */
   @page :first {{
     margin:0;
-    @top-left {{ content: ""; }}  @top-right {{ content: ""; }}
+    @top-center {{ content: ""; }}
     @bottom-left {{ content: ""; }}  @bottom-right {{ content: ""; }}
   }}
 </style></head>
@@ -1242,6 +1249,12 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
   </div>
   <div class="cover-footer">CONFIDENTIAL</div>
 </div>
+
+<!-- Running header bar (lifted into every content page's top margin by CSS). -->
+<div class="run-header"><table><tr>
+  <td>Penetration Test Report &nbsp;|&nbsp; {_e(data.engagement_name)}</td>
+  <td style="text-align:right;">CONFIDENTIAL</td>
+</tr></table></div>
 
 <!-- ==================== CONTENT (continuous flow; header/footer via @page) ==================== -->
 <div class="content">

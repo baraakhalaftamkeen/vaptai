@@ -30,6 +30,21 @@ def test_page_number_counter_present():
     assert "counter(page)" in html
 
 
+def test_running_header_bar_present():
+    # The red header bar repeats per page via a CSS running element.
+    html = R.render_html(_data(), title="t")
+    assert "run-header" in html
+    assert "element(pageHeader)" in html
+    assert "running(pageHeader)" in html
+
+
+def test_no_inline_section_break_or_footer_divs():
+    # Continuous flow: no manual page-break / inline footer divs remain.
+    html = R.render_html(_data(), title="t")
+    assert '<div class="section-break"></div>' not in html
+    assert 'class="page-footer"' not in html
+
+
 def test_footer_drops_default_project_name():
     html = R.render_html(_data(project_name="Default"), title="t")
     # The in-flow footer must not print the placeholder "Default".
