@@ -862,6 +862,17 @@ def _owasp_label(refs: dict) -> str:
     return _e(owasps[0]) if owasps else "—"
 
 
+_ASSET_ID_SEG_RE = re.compile(
+    r"/(?:\d+|[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}|[0-9a-fA-F]{8,})(?=/|$)")
+
+
+def _templatize_asset(url: str) -> str:
+    """Replace id-like path segments (/123, /<uuid>, /<hex-token>) with /{id} so
+    N instances of the SAME endpoint collapse to one pattern — e.g.
+    /api/BasketItems/1, /2, /3 all become /api/BasketItems/{id}."""
+    return _ASSET_ID_SEG_RE.sub("/{id}", str(url))
+
+
 def _build_references(refs: dict) -> str:
     items: list[str] = []
     for cwe in refs.get("cwe", [])[:3]:
@@ -1413,11 +1424,26 @@ def _render_finding_block(f: dict, idx: int, members: list[dict] | None = None) 
                     break
         if t and t not in assets:
             assets.append(t)
-    asset_cell = _e(assets[0]) if assets else "—"
-    if len(assets) > 1:
-        asset_cell = (f"{len(assets)} affected:<br>"
-                      + "<br>".join(_e(a) for a in assets[:25])
-                      + ("<br>…" if len(assets) > 25 else ""))
+    # Collapse instances of the SAME endpoint that differ only by an id segment
+    # (/api/BasketItems/1,2,3 -> one /api/BasketItems/{id}); the instance count is
+    # already shown in the Instances row.
+    templates: list[str] = []
+    _seen_t: set[str] = set()
+    for a in assets:
+        t = _templatize_asset(a)
+        if t not in _seen_t:
+            _seen_t.add(t)
+            templates.append(t)
+    if not assets:
+        asset_cell = "—"
+    elif len(templates) == 1:
+        asset_cell = _e(templates[0])
+        if len(assets) > 1:
+            asset_cell += f' <span class="muted">({len(assets)} instances)</span>'
+    else:
+        asset_cell = (f"{len(templates)} endpoints:<br>"
+                      + "<br>".join(_e(t) for t in templates[:25])
+                      + ("<br>…" if len(templates) > 25 else ""))
     instances = f'<tr><td>Instances</td><td>{len(members)}</td></tr>' if len(members) > 1 else ""
 
     # Prefer enrichment (set by the validate pass) over generic severity templates.

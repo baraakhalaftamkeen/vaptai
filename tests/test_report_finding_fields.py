@@ -12,6 +12,10 @@ def _block(f: dict) -> str:
     return _html.unescape(R._render_finding_block(f, 1))
 
 
+def _block_with_members(f: dict, members: list) -> str:
+    return _html.unescape(R._render_finding_block(f, 1, members))
+
+
 def test_cvss_never_blank_uses_severity_fallback():
     # No catalog cvss, no measured score -> severity-calibrated value + vector.
     f = {"title": "x", "severity": "high", "framework_refs": {"cwe": ["CWE-200"]},
@@ -69,6 +73,29 @@ def test_evidence_shows_request_body_and_response():
     out = _block(f)
     assert "Request body:" in out and '"role":"admin"' in out
     assert "HTTP 201" in out
+
+
+def test_same_endpoint_assets_collapse_to_one_template():
+    members = [{"title": "bola_write", "severity": "critical", "observations": [],
+               "target_url": f"http://x/api/BasketItems/{i}"} for i in (1, 2, 3)]
+    f = {**members[0], "framework_refs": {"cwe": ["CWE-639"]}, "cvss": 9.1}
+    out = _block_with_members(f, members)
+    assert "/api/BasketItems/{id}" in out
+    assert "/api/BasketItems/1" not in out.split("Steps to reproduce")[0]  # not in meta
+    assert "3 instances" in out
+
+
+def test_distinct_endpoints_listed_separately():
+    members = []
+    for coll in ("Users", "Feedbacks", "BasketItems"):
+        for i in (1, 2, 3):
+            members.append({"title": "bola_object", "severity": "high", "observations": [],
+                            "target_url": f"http://x/api/{coll}/{i}"})
+    f = {**members[0], "framework_refs": {"cwe": ["CWE-639"]}, "cvss": 7.1}
+    out = _block_with_members(f, members)
+    assert "3 endpoints" in out
+    for coll in ("Users", "Feedbacks", "BasketItems"):
+        assert f"/api/{coll}/{{id}}" in out
 
 
 def test_steps_alignment_splits_inline_numbering():
