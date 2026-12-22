@@ -370,6 +370,7 @@ def gather(db: Session, run_id: str, *, include_ids: set[str] | None = None,
             "cvss": cvss_score,
             "cvss_vector": cvss_vector,
             "reproduce": list(_entry.get("reproduce", [])) if _entry else [],
+            "poc": _finding_catalog.poc_for(_ftype),
             "target_url": f.target_url or "",
         })
         status_counts[f.status] = status_counts.get(f.status, 0) + 1
@@ -741,6 +742,58 @@ def _extract_steps(f: dict) -> list[str]:
     return steps
 
 
+def _captured_request_response(f: dict) -> tuple[str, str, str, str]:
+    """Pull a probe-captured (method, request_body, response, url) from the finding's
+    observations when present (rest_bola / mass_assign emit these)."""
+    method = req_body = response = url = ""
+    for o in f.get("observations", []):
+        d = o.get("detail", {}) or {}
+        method = method or str(d.get("method", ""))
+        req_body = req_body or str(d.get("request_body") or d.get("body") or "")
+        response = response or str(d.get("response") or d.get("response_body") or "")
+        url = url or str(d.get("url") or d.get("target_url") or "")
+    return method, req_body, response, url
+
+
+def _poc_block(f: dict, primary_url: str) -> str:
+    """A copy-pastable proof-of-concept HTTP request (+ captured response when the
+    probe recorded one). The request uses what the probe actually captured, else
+    the finding type's catalog PoC spec (method/body/headers) against the real URL
+    — so the Evidence shows the request to SEND, not a misleading 'GET'."""
+    from urllib.parse import urlsplit
+    cap_method, cap_body, cap_resp, cap_url = _captured_request_response(f)
+    poc = f.get("poc") or {}
+    url = cap_url or primary_url
+    if not url or not str(url).lower().startswith(("http://", "https://")):
+        if not poc:
+            return ""
+    method = (cap_method or poc.get("method") or "GET").upper()
+    parts = urlsplit(url) if url else None
+    host = parts.netloc if parts else ""
+    path = (parts.path or "/") if parts else "/"
+    if parts and parts.query:
+        path += "?" + parts.query
+    if not cap_method and poc.get("query"):
+        path += ("&" if "?" in path else "?") + poc["query"]
+    body = cap_body or poc.get("body") or ""
+    lines = [f"{method} {path} HTTP/1.1"]
+    if host:
+        lines.append(f"Host: {host}")
+    if body and (cap_method or poc.get("content_type")):
+        lines.append(f"Content-Type: {poc.get('content_type', 'application/json')}")
+    for h in (poc.get("headers") or []):
+        lines.append(str(h))
+    req = "\n".join(lines)
+    if body:
+        req += "\n\n" + str(body)[:600]
+    out = ('<p class="finding-section-title">Proof of concept — request</p>'
+           '<pre class="evidence-block">' + _e(req) + '</pre>')
+    if cap_resp:
+        out += ('<p class="finding-section-title">Proof of concept — response</p>'
+                '<pre class="evidence-block">' + _e(str(cap_resp)[:800]) + '</pre>')
+    return out
+
+
 def _extract_evidence_blocks(f: dict) -> str:
     parts: list[str] = []
     for obs in f.get("observations", []):
@@ -760,36 +813,22 @@ def _extract_evidence_blocks(f: dict) -> str:
         evidence = d.get("evidence") or ""
         trace = d.get("trace") or []
 
+        # NOTE: the request (method + path + body) is shown in the dedicated
+        # "Proof of concept — request" block, so we do NOT synthesise a request
+        # line here (which used to default to a misleading "GET <url>"). This
+        # section carries the server RESPONSE and the probe's matched indicator.
         rendered = False
-        if url or excerpt or req_body:
-            req_parts = []
-            if url:
-                req_parts.append(f"{method.upper()} {url}")
-            if param:
-                req_parts.append(f"Parameter: {param}")
-            if payload:
-                req_parts.append(f"Payload: {payload[:200]}")
-            if req_body:
-                _rb = req_body if isinstance(req_body, str) else str(req_body)
-                req_parts.append(f"Request body: {_rb[:400]}")
-            if req_parts:
-                parts.append(
-                    '<pre class="evidence-block">'
-                    + _e("\n".join(req_parts))
-                    + '</pre>'
-                )
-                rendered = True
-            if excerpt:
-                resp_lines = []
-                if status_code:
-                    resp_lines.append(f"HTTP {status_code}")
-                resp_lines.append(str(excerpt)[:500])
-                parts.append(
-                    '<pre class="evidence-block">'
-                    + _e("\n".join(resp_lines))
-                    + '</pre>'
-                )
-                rendered = True
+        if excerpt:
+            resp_lines = []
+            if status_code:
+                resp_lines.append(f"HTTP {status_code}")
+            resp_lines.append(str(excerpt)[:500])
+            parts.append(
+                '<pre class="evidence-block">'
+                + _e("\n".join(resp_lines))
+                + '</pre>'
+            )
+            rendered = True
 
         # The probe's own evidence string — the actual matched indicator. This is
         # the substance of the finding; without it the report shows only a bare
@@ -1508,6 +1547,7 @@ def _render_finding_block(f: dict, idx: int, members: list[dict] | None = None) 
     steps_html = "".join(f"<li>{_e(s)}</li>" for s in steps_list)
 
     evidence_html = _extract_evidence_blocks(f)
+    poc_html = _poc_block(f, primary_url)
     references_html = _build_references(refs)
     # Vulnerable-dependency findings group many packages into one block; list each
     # affected component (package, version, advisories) so the report names them.
@@ -1547,6 +1587,7 @@ def _render_finding_block(f: dict, idx: int, members: list[dict] | None = None) 
         f'{components_html}'
         f'<p class="finding-section-title">Steps to reproduce</p>'
         f'<ol class="finding-steps">{steps_html}</ol>'
+        f'{poc_html}'
         f'<p class="finding-section-title">Evidence</p>'
         f'{evidence_html}'
         f'<p class="finding-section-title">Impact</p>'

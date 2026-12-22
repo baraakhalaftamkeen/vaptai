@@ -866,6 +866,50 @@ def cvss_repro(ftype: str) -> dict:
     return _TYPE_CVSS_REPRO.get(ftype or "", {})
 
 
+# Per-type proof-of-concept HTTP request: the exact method/body/headers to send
+# against the finding's URL so the report shows a copy-pastable request. The path
+# comes from the finding itself. `headers` placeholders (<token>) are filled by
+# the tester. Framework-agnostic; no app-specific paths.
+_TYPE_POC: dict[str, dict] = {
+    "auth_bypass": {"method": "POST", "content_type": "application/json",
+                    "body": '{"email": "\' OR 1=1--", "password": "x"}'},
+    "sqli_auth_bypass": {"method": "POST", "content_type": "application/json",
+                         "body": '{"email": "\' OR 1=1--", "password": "x"}'},
+    "mass_assignment": {"method": "POST", "content_type": "application/json",
+                        "body": '{"email": "attacker@test.local", "password": "Passw0rd!", "role": "admin"}'},
+    "bola_write": {"method": "PUT", "content_type": "application/json",
+                   "body": '{"quantity": 99}',
+                   "headers": ["Authorization: Bearer <low-privilege-user-token>"]},
+    "bola_delete": {"method": "DELETE",
+                    "headers": ["Authorization: Bearer <low-privilege-user-token>"]},
+    "bola_object": {"method": "GET",
+                    "headers": ["Authorization: Bearer <low-privilege-user-token>"]},
+    "bola_collection": {"method": "GET",
+                        "headers": ["Authorization: Bearer <low-privilege-user-token>"]},
+    "unauth_data_exposure": {"method": "GET"},
+    "nosql_injection": {"method": "PATCH", "content_type": "application/json",
+                        "body": '{"id": {"$ne": -1}, "message": "x"}',
+                        "headers": ["Authorization: Bearer <user-token>"]},
+    "jwt_signature_not_verified": {"method": "GET",
+                                   "headers": ["Authorization: Bearer <forged-alg-none-token>"]},
+    "config_disclosure": {"method": "GET"},
+    "captcha_answer_disclosure": {"method": "GET"},
+    "sensitive_file_exposure": {"method": "GET"},
+    "path_traversal_nullbyte": {"method": "GET"},
+    "directory_listing": {"method": "GET"},
+    "password_change_without_current": {"method": "GET",
+                                        "query": "new=NewPass123&repeat=NewPass123",
+                                        "headers": ["Authorization: Bearer <user-token>"]},
+    "cors_misconfiguration": {"method": "GET", "headers": ["Origin: https://evil.example"]},
+    "vulnerable_dependency": {"method": "GET"},
+}
+
+
+def poc_for(ftype: str) -> dict:
+    """Proof-of-concept HTTP request spec for a finding type, or {}."""
+    return _TYPE_POC.get(ftype or "", {})
+
+
 def lookup(title: str, detail: dict | None) -> tuple[str, dict | None]:
     """(finding_type, catalog_entry_or_None) for a finding."""
     ftype = finding_type(title, detail)

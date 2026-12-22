@@ -62,8 +62,9 @@ def test_mass_assignment_reproduce_shows_role_admin():
 
 
 def test_evidence_shows_request_body_and_response():
-    f = {"title": "mass_assignment", "severity": "critical",
-         "framework_refs": {"cwe": ["CWE-915"]},
+    # The captured request body + response now surface in the Proof-of-concept block.
+    f = {"title": "mass_assignment", "severity": "critical", "ftype": "mass_assignment",
+         "framework_refs": {"cwe": ["CWE-915"]}, "poc": {"method": "POST"},
          "observations": [{"source_tool": "mass_assign_probe", "detail": {
              "url": "http://x/api/Users", "method": "POST",
              "request_body": '{"email":"a","password":"p","role":"admin"}',
@@ -71,8 +72,8 @@ def test_evidence_shows_request_body_and_response():
              "confirmed": True, "evidence": "privilege escalation"}}],
          "cvss": 9.8}
     out = _block(f)
-    assert "Request body:" in out and '"role":"admin"' in out
-    assert "HTTP 201" in out
+    assert "POST /api/Users HTTP/1.1" in out and '"role":"admin"' in out
+    assert "Proof of concept — response" in out and "HTTP 201" in out
 
 
 def test_same_endpoint_assets_collapse_to_one_template():
@@ -107,3 +108,32 @@ def test_steps_alignment_splits_inline_numbering():
     out = _block(f)
     assert out.count("<li>") >= 2
     assert "Verify the second thing" in out
+
+
+def test_poc_request_matches_finding_type_not_default_get():
+    # auth_bypass -> a POST login request with the SQLi body, NOT a misleading GET.
+    from vapt_agents import finding_catalog as fc
+    f = {"title": "auth_bypass", "severity": "critical", "ftype": "auth_bypass",
+         "framework_refs": {"cwe": ["CWE-287"]}, "cvss": 9.8,
+         "poc": fc.poc_for("auth_bypass"), "observations": [],
+         "target_url": "http://localhost:3001/rest/user/login"}
+    out = _block(f)
+    assert "Proof of concept — request" in out
+    assert "POST /rest/user/login HTTP/1.1" in out
+    assert "OR 1=1--" in out
+    assert "GET /rest/user/login" not in out
+
+
+def test_poc_uses_captured_request_and_response_when_present():
+    f = {"title": "bola_write", "severity": "critical", "ftype": "bola_write",
+         "framework_refs": {"cwe": ["CWE-639"]}, "cvss": 9.1,
+         "poc": {"method": "PUT"},
+         "observations": [{"source_tool": "rest_bola_probe", "detail": {
+             "url": "http://localhost:3001/api/BasketItems/2", "method": "PUT",
+             "request_body": '{"quantity": 99}', "response": "HTTP 200 {\"quantity\":99}",
+             "confirmed": True, "evidence": "write-authorization broken"}}],
+         "target_url": "http://localhost:3001/api/BasketItems/2"}
+    out = _block(f)
+    assert "PUT /api/BasketItems/2 HTTP/1.1" in out
+    assert '{"quantity": 99}' in out
+    assert "Proof of concept — response" in out and "HTTP 200" in out
