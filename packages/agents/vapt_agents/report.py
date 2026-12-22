@@ -194,6 +194,8 @@ class ReportData:
     counts: dict[str, int] = field(default_factory=dict)
     status_counts: dict[str, int] = field(default_factory=dict)
     coverage_gaps: list[str] = field(default_factory=list)
+    blockers: list[str] = field(default_factory=list)
+    discovered_endpoints: list[str] = field(default_factory=list)
     domains: list[str] = field(default_factory=list)
     target_description: str = ""
     run_started: str = ""
@@ -409,6 +411,74 @@ def gather(db: Session, run_id: str, *, include_ids: set[str] | None = None,
                     "ran but did not complete"
             gaps.append(f"{tool}: {reason}")
 
+    # Testing constraints / blockers — things that limited coverage (WAF, rate
+    # limiting, failed auth/bypass), surfaced from the ledger so the report is
+    # honest about what could NOT be fully tested. Coverage gaps (blocked/failed
+    # tools) are appended too.
+    blockers: list[str] = []
+    _waf_seen = _rl_seen = _auth_seen = False
+    for ev in events:
+        p = ev.payload or {}
+        k = (ev.kind or "").lower()
+        # WAF: ONLY a genuine detection signal — never the wafw00f tool run,
+        # waf_api_discovery, or waf.evasion_retry events (those are our own probes,
+        # not evidence a WAF exists).
+        if not _waf_seen and (k == "intake.waf_detected" or p.get("waf_detected") is True
+                              or (p.get("detected") is True and "waf" in k)):
+            _waf_seen = True
+            _vendor = p.get("vendor") or p.get("waf") or p.get("waf_vendor")
+            _vtxt = f" ({_vendor})" if isinstance(_vendor, str) and _vendor else ""
+            blockers.append(
+                f"A Web Application Firewall{_vtxt} was detected; automated requests may "
+                f"have been filtered or throttled, limiting coverage.")
+        # Rate limiting: an explicit 429 / rate-limited signal (not a stray substring,
+        # and NOT the weak_rate_limiting finding, which means the opposite).
+        if not _rl_seen and (p.get("rate_limited") is True or str(p.get("status")) == "429"
+                             or "rate_limited" in k or "throttled" in k):
+            _rl_seen = True
+            blockers.append(
+                "Rate limiting / throttling was encountered during testing; some probes "
+                "were slowed or backed off, which may have reduced depth of coverage.")
+        # Auth: an explicit intake auth failure the workflow could not get past.
+        if not _auth_seen and (k in ("intake.auth", "intake.login", "intake.auth_failed")
+                               and p.get("ok") is False):
+            _auth_seen = True
+            blockers.append(
+                "An authentication / auth-bypass attempt did not succeed, so some "
+                "authenticated surface could not be reached by the automated workflow.")
+    for g in gaps:
+        blockers.append(f"Coverage gap: {g}")
+
+    # Discovered endpoints (for the appendix): every distinct in-scope URL seen
+    # across all observation samples / url fields, including discovery seeds
+    # (authed_bfs, js_api_harvest, katana/feroxbuster) that are info-level and
+    # excluded from the findings list above.
+    discovered: list[str] = []
+    _seen_ep: set[str] = set()
+    try:
+        for fo in db.execute(
+            select(FindingObservation).join(
+                Finding, FindingObservation.finding_id == Finding.id
+            ).where(Finding.run_id == run_id)
+        ).scalars().all():
+            d = fo.detail or {}
+            cands: list[str] = []
+            if isinstance(d, dict):
+                s = d.get("sample")
+                if isinstance(s, list):
+                    cands += [x for x in s if isinstance(x, str)]
+                for _k in ("url", "target_url", "endpoint"):
+                    if isinstance(d.get(_k), str):
+                        cands.append(d[_k])
+            for u in cands:
+                uu = u.split("#")[0].split("?")[0].rstrip("/") if isinstance(u, str) else ""
+                if uu.lower().startswith(("http://", "https://")) and uu not in _seen_ep:
+                    _seen_ep.add(uu)
+                    discovered.append(uu)
+    except Exception:
+        pass
+    discovered.sort()
+
     counts = {
         "total": sum(len(v) for v in by_sev.values()),
         "confirmed": status_counts.get("confirmed", 0),
@@ -435,6 +505,8 @@ def gather(db: Session, run_id: str, *, include_ids: set[str] | None = None,
         counts=counts,
         status_counts=status_counts,
         coverage_gaps=gaps,
+        blockers=blockers,
+        discovered_endpoints=discovered,
         domains=domains,
         target_description=target_description,
         run_started=run_started,
@@ -597,35 +669,42 @@ def _build_methodology_svg() -> str:
         ("6", "Reporting"),
     ]
     colors = ["#C41230", "#D42040", "#D83A3A", "#E05530", "#E8841A", "#F5A623"]
-    box_w, box_h, gap = 105, 60, 14
-    arrow_w = 18
+    box_w, box_h, gap, arrow_w, pad = 112, 66, 18, 22, 12
+    line_h = 15
     total_w = len(phases) * box_w + (len(phases) - 1) * (gap + arrow_w)
     parts: list[str] = []
     for i, (num, label) in enumerate(phases):
         x = i * (box_w + gap + arrow_w)
         lines = label.split("\n")
         parts.append(
-            f'<rect x="{x}" y="0" width="{box_w}" height="{box_h}" rx="4" fill="{colors[i]}"/>'
-            f'<text x="{x + 6}" y="16" font-size="11" font-weight="700" fill="#fff" '
-            f'font-family="Arial,Helvetica,sans-serif">{num}</text>'
+            f'<rect x="{x}" y="0" width="{box_w}" height="{box_h}" rx="6" fill="{colors[i]}"/>'
+            # step number badge, top-left, out of the way of the centered label
+            f'<text x="{x + 9}" y="18" font-size="11" font-weight="700" fill="#fff" '
+            f'fill-opacity="0.85" font-family="Arial,Helvetica,sans-serif">{num}</text>'
         )
+        # Vertically centre the label block within the box (nudged down to clear the badge).
+        block_h = len(lines) * line_h
+        first_baseline = (box_h - block_h) / 2 + line_h - 2 + 4
         for li, line in enumerate(lines):
-            ty = 32 + li * 14
+            ty = first_baseline + li * line_h
             parts.append(
-                f'<text x="{x + box_w // 2}" y="{ty}" text-anchor="middle" font-size="11" '
-                f'fill="#fff" font-family="Arial,Helvetica,sans-serif">{line}</text>'
+                f'<text x="{x + box_w / 2:.0f}" y="{ty:.0f}" text-anchor="middle" '
+                f'font-size="11" fill="#fff" font-family="Arial,Helvetica,sans-serif">{line}</text>'
             )
         if i < len(phases) - 1:
-            ax = x + box_w + 4
-            ay = box_h // 2
+            ax = x + box_w + gap / 2          # centre the arrow in the gap
+            ay = box_h / 2
             parts.append(
-                f'<polygon points="{ax},{ay - 5} {ax + arrow_w - 4},{ay} {ax},{ay + 5}" '
-                f'fill="{_TPL_ORANGE}"/>'
+                f'<polygon points="{ax:.0f},{ay - 6:.0f} {ax + arrow_w:.0f},{ay:.0f} '
+                f'{ax:.0f},{ay + 6:.0f}" fill="{_TPL_ORANGE}"/>'
             )
+    # viewBox padded on all sides so boxes/arrows never touch the edges.
+    vb_w = total_w + 2 * pad
+    vb_h = box_h + 2 * pad
     return (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total_w} {box_h}" '
-        f'width="100%" height="{box_h + 10}" preserveAspectRatio="xMinYMid meet" '
-        f'style="display:block;margin:16px 0;">'
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{-pad} {-pad} {vb_w} {vb_h}" '
+        f'width="100%" preserveAspectRatio="xMidYMid meet" '
+        f'style="display:block;margin:18px auto;max-width:100%;">'
         + "".join(parts) +
         '</svg>'
     )
@@ -824,14 +903,18 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
         # covers several assets/records is not labelled with a single instance's wording.
         block_title = (f.get("catalog_title") or f["title"]) if n > 1 else f["title"]
         title_cell = _e(block_title) + (f' <span class="muted">(×{n})</span>' if n > 1 else "")
+        _sev = f["severity"]
+        try:
+            _cvss_int = str(int(round(float(f.get("cvss"))))) if f.get("cvss") is not None else "—"
+        except (ValueError, TypeError):
+            _cvss_int = "—"
         summary_rows.append(
             f'<tr>'
             f'<td>{fid}</td>'
             f'<td>{title_cell}</td>'
-            f'<td>{_e(f["severity"].capitalize())}</td>'
-            f'<td>{_cvss_cell(f.get("cvss"))}</td>'
+            f'<td><span class="sev-{_sev}">{_e(_sev.capitalize())}</span></td>'
+            f'<td>{_cvss_int}</td>'
             f'<td>{cwe}</td>'
-            f'<td>{_e(f.get("target_url") or "—")}</td>'
             f'</tr>'
         )
     summary_table = "".join(summary_rows)
@@ -852,6 +935,13 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
     if not positive_items:
         positive_items = "<li>Standard security headers observed on most endpoints.</li>"
 
+    # -- Testing constraints / blockers (WAF, rate limiting, failed auth, blocked tools) --
+    if data.blockers:
+        blockers_html = "".join(f"<li>{_e(b)}</li>" for b in data.blockers[:30])
+    else:
+        blockers_html = ("<li>No significant testing blockers were recorded; the automated "
+                         "workflow completed its planned coverage.</li>")
+
     # -- Appendices: tested endpoints --
     tested_urls: list[str] = []
     for f in all_findings:
@@ -861,8 +951,22 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
     for d in data.domains:
         if d not in tested_urls:
             tested_urls.append(d)
-    appendix_items = "".join(f"<li>{_e(u)}</li>" for u in tested_urls[:50]) or \
-        "<li>See findings for tested endpoints.</li>"
+    # Appendix endpoints TABLE: every endpoint discovered during the engagement
+    # (not just the in-scope domain), host + path, deduped.
+    from urllib.parse import urlparse as _upe
+    _eps = data.discovered_endpoints or tested_urls
+    _ep_rows: list[str] = []
+    for _i, _u in enumerate(_eps[:400], 1):
+        try:
+            _pp = _upe(_u)
+            _host = _pp.netloc or _u
+            _path = _pp.path or "/"
+        except Exception:
+            _host, _path = _u, ""
+        _ep_rows.append(f'<tr><td>{_i}</td><td>{_e(_host)}</td><td>{_e(_path)}</td></tr>')
+    appendix_endpoints_table = "".join(_ep_rows) or \
+        '<tr><td colspan="3">No endpoints were recorded during discovery.</td></tr>'
+    appendix_endpoint_count = len(_eps)
 
     # -- Executive summary text --
     if summary:
@@ -882,6 +986,17 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
         f'<span>Penetration Test Report &nbsp;|&nbsp; {_e(data.engagement_name)}</span>'
         f'<span>CONFIDENTIAL</span>'
         f'</div>'
+    )
+    # Page footer: drop the placeholder project name "Default" and the hand-written
+    # "Page N" (real page numbers now come from the CSS @page counter). Left cell is
+    # the client name only when it is a real one.
+    _footer_name = "" if (data.project_name or "").strip().lower() in ("default", "—", "") \
+        else data.project_name
+    page_footer_html = (
+        '<div class="page-footer">'
+        f'<span>{_e(_footer_name)}</span>'
+        '<span>Confidential</span>'
+        '</div>'
     )
 
     return f"""<!doctype html>
@@ -990,12 +1105,12 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
     font-weight:700; width:200px; color:{_TPL_TEXT};
   }}
 
-  /* ===== SEVERITY LABEL COLORS ===== */
-  .sev-critical {{ color:{_TPL_RED}; font-weight:700; }}
-  .sev-high {{ color:{_TPL_ORANGE}; font-weight:700; }}
-  .sev-medium {{ color:{_TPL_AMBER}; font-weight:700; }}
-  .sev-low {{ color:#558B2F; font-weight:700; }}
-  .sev-info {{ color:#757575; font-weight:700; }}
+  /* ===== SEVERITY LABEL COLORS (report palette) ===== */
+  .sev-critical {{ color:#6e0801; font-weight:700; }}
+  .sev-high {{ color:#e61102; font-weight:700; }}
+  .sev-medium {{ color:#F5A623; font-weight:700; }}
+  .sev-low {{ color:#008504; font-weight:700; }}
+  .sev-info {{ color:#0ac8f7; font-weight:700; }}
 
   /* ===== FINDING BLOCKS ===== */
   .finding-block {{
@@ -1064,9 +1179,15 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
   }}
   @page {{
     size:A4; margin:15mm 15mm 20mm 15mm;
+    @bottom-right {{
+      content: "Page " counter(page) " of " counter(pages);
+      font: 10px Arial, Helvetica, sans-serif; color:#999;
+    }}
   }}
+  /* No page number on the cover. */
   @page :first {{
     margin:0;
+    @bottom-right {{ content: ""; }}
   }}
 </style></head>
 <body>
@@ -1111,10 +1232,7 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
   </table>
   <p><strong>Constraints and limitations:</strong> {'No denial-of-service testing. WAF left enabled. Automated testing time-boxed.' if data.testing_mode == 'black_box' else 'No denial-of-service testing. Authenticated scanning with provided credentials.'}</p>
 
-  <div class="page-footer">
-    <span>{_e(data.project_name)}</span>
-    <span>Page 2</span>
-  </div>
+  {page_footer_html}
 </div>
 
 <!-- ==================== PAGE 3: METHODOLOGY + RISK RATING ==================== -->
@@ -1166,10 +1284,7 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
     </tbody>
   </table>
 
-  <div class="page-footer">
-    <span>{_e(data.project_name)}</span>
-    <span>Page 3</span>
-  </div>
+  {page_footer_html}
 </div>
 
 <!-- ==================== PAGE 4+: FINDINGS ==================== -->
@@ -1180,7 +1295,7 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
   <h2 class="section-title">5. Findings summary</h2>
   <table class="tpl-table">
     <thead><tr>
-      <th>ID</th><th>Title</th><th>Severity</th><th>CVSS</th><th>CWE</th><th>Affected asset</th>
+      <th>ID</th><th>Title</th><th>Severity</th><th>CVSS</th><th>CWE</th>
     </tr></thead>
     <tbody>
       {summary_table}
@@ -1191,21 +1306,30 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
   <h2 class="section-title">6. Detailed findings</h2>
   {findings_detail_html}
 
-  <h2 class="section-title section-break">7. Positive observations</h2>
-  <ul style="padding-left:20px;margin:8px 0;">
+  <h2 class="section-title section-break">7. Positive observations and testing constraints</h2>
+  <p style="font-weight:700;margin:8px 0 2px;">Positive observations</p>
+  <ul style="padding-left:20px;margin:4px 0 12px;">
     {positive_items}
+  </ul>
+  <p style="font-weight:700;margin:8px 0 2px;">Testing constraints and blockers</p>
+  <p style="font-size:12px;color:#555;margin:0 0 4px;">Conditions that limited or blocked
+  automated testing — a WAF, rate limiting, or an auth/bypass step the workflow could not
+  complete. Areas behind these may be under-tested and warrant manual follow-up.</p>
+  <ul style="padding-left:20px;margin:4px 0;">
+    {blockers_html}
   </ul>
 
   <h2 class="section-title">8. Appendices</h2>
-  <p><strong>Appendix A:</strong> Full list of tested endpoints/hosts</p>
-  <ul style="padding-left:20px;margin:8px 0;font-size:12px;">
-    {appendix_items}
-  </ul>
+  <p><strong>Appendix A:</strong> Endpoints discovered during the engagement
+  ({appendix_endpoint_count} total)</p>
+  <table class="tpl-table">
+    <thead><tr><th style="width:40px;">#</th><th>Host</th><th>Path</th></tr></thead>
+    <tbody>
+      {appendix_endpoints_table}
+    </tbody>
+  </table>
 
-  <div class="page-footer">
-    <span>{_e(data.project_name)}</span>
-    <span>Penetration Test Report</span>
-  </div>
+  {page_footer_html}
 </div>
 
 </body></html>"""
