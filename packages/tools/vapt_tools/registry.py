@@ -1149,6 +1149,11 @@ _SHIPPED_SQLI_EXTRACT_PROBE_BIN = os.path.join(
     "workers", "bin", "vapt-sqli-extract-probe",
 )
 
+_SHIPPED_SSTI_WIZARD_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-ssti-wizard-probe",
+)
+
 _SHIPPED_NOSQL_BODY_PROBE_BIN = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
     "workers", "bin", "vapt-nosql-body-probe",
@@ -1332,6 +1337,32 @@ def _build_mass_assign_probe(args: dict) -> list[str]:
         _reject_option_like(login_url)
         if urlparse(login_url).hostname == target:
             cmd += ["--login-url", login_url]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_ssti_wizard_probe(args: dict) -> list[str]:
+    """Argv for the stateful multi-step SSTI extraction probe. `urls` supplies form/
+    wizard endpoints (it groups them by path prefix and walks each flow). In-scope
+    URLs only."""
+    binary = os.environ.get("VAPT_SSTI_WIZARD_PROBE_BIN", _SHIPPED_SSTI_WIZARD_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    urls_raw = str(args.get("urls", "")).strip()
+    if not urls_raw:
+        raise ValueError("ssti_wizard_probe needs comma-separated urls")
+    _reject_option_like(urls_raw)
+    kept = []
+    for u in urls_raw.split(","):
+        u = u.strip()
+        if u.lower().startswith(("http://", "https://")) and urlparse(u).hostname == target:
+            if u not in kept:
+                kept.append(u)
+        if len(kept) >= 60:
+            break
+    if not kept:
+        raise ValueError("ssti_wizard_probe: no in-scope urls to probe")
+    cmd = [binary, "--target", target, "--urls", ",".join(kept)]
     if bool(args.get("insecure")):
         cmd.append("--insecure")
     return cmd
@@ -3483,6 +3514,24 @@ REGISTRY.register(
         description="Mass-assignment / privilege-escalation probe — baseline vs "
                     "escalated create on register endpoints, confirms attacker-set "
                     "privileged fields (role/isAdmin/…). Requires approval.",
+    )
+)
+# ssti_wizard_probe: stateful multi-step SSTI extraction. Walks form flows in a
+# session, submitting a valid single-engine payload per walk, and captures the
+# rendered secret from a later step. Normalizer: shared {findings,trace}.
+REGISTRY.register(
+    ToolSpec(
+        id="ssti_wizard_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_ssti_wizard_probe,
+        timeout_s=150,
+        description="Stateful multi-step SSTI extraction probe — walks form/wizard "
+                    "flows and captures a secret rendered from a template payload "
+                    "stored in an earlier step (sink reached only via the flow). "
+                    "Requires approval.",
     )
 )
 # sqli_extract_probe: error-based SQLi data extraction + credential reuse. Dumps

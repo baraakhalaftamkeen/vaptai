@@ -7689,6 +7689,15 @@ def build_engagement_graph(
                 _sqli_args["login_urls"] = ",".join(dict.fromkeys(_login_cands))
             plan.append(("sqli_extract_probe", _sqli_args, "webvuln-sqliextract-0"))
 
+        # (C4f) Stateful multi-step SSTI extraction — walks form/wizard flows and
+        # captures a secret rendered from a payload stored in an earlier step (the
+        # sink a single-request SSTI probe can't reach). Fed the discovered surface;
+        # the probe groups endpoints by path prefix and walks each flow. Generic.
+        if _sf_urls:
+            plan.append(("ssti_wizard_probe",
+                         {"target": scope.target, "urls": ",".join(_sf_urls[:60])},
+                         "webvuln-sstiwizard-0"))
+
         # (C5) Headless DOM/reflected XSS verifier — loads the SPA route + query params
         # in real Chrome and confirms on actual sink execution. Catches the Angular
         # hash-route DOM-XSS that dalfox/static tools miss. Unauthenticated; fed the
