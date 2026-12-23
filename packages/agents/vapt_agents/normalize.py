@@ -277,7 +277,7 @@ def normalize(tool_id: str, result_observations: list[dict]) -> list[Observation
                     "auth_lifecycle_probe", "webhook_probe", "api_audit_probe",
                     "ssrf_probe", "access_control_probe", "service_audit", "rest_bola_probe",
                     "sensitive_file_probe", "mass_assign_probe", "nosql_body_probe",
-                    "bfla_write_probe",
+                    "bfla_write_probe", "header_auth_probe",
                     "auth_takeover_probe", "url_fetch_probe", "domxss_verify_probe",
                     "api_exposure_probe", "jwt_forge_probe", "stored_xss_verify_probe",
                     "dep_audit_probe"):

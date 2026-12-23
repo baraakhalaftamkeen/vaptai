@@ -36,6 +36,7 @@ _TOOL_PREFIXES = (
     "sensitive_file_probe", "auth_takeover_probe", "domxss_verify_probe",
     "nosql_body_probe", "url_fetch_probe", "yaml_deser_probe", "xxe_probe",
     "stored_xss_verify_probe", "dep_audit_probe", "bfla_write_probe",
+    "header_auth_probe",
 )
 
 # severity: calibrated default. Use the LOWEST honest rating — enrichment/validate can
@@ -429,6 +430,18 @@ CATALOG: dict[str, dict] = {
                           "client-supplied privileged attributes (role, isAdmin, owner, price).",
         "cwe": ["CWE-915"], "owasp": ["OWASP API3:2023", "OWASP A08:2021"],
     },
+    "trusted_auth_header": {
+        "severity": "high",
+        "title": "Trusted identity/role request header — authorization bypass",
+        "description": "The application derives the authenticated identity or role from a "
+                       "client-controlled request header (e.g. X-UserId, X-Remote-User, X-Role) "
+                       "instead of from the session/token, so an attacker can set or change that "
+                       "header to impersonate another user or elevate privilege.",
+        "recommendation": "Never derive identity or authorization from client-supplied headers. "
+                          "Establish the principal from the authenticated session/token server-side, "
+                          "and strip inbound X-User*/X-Role/X-Remote-User headers at the edge proxy.",
+        "cwe": ["CWE-290", "CWE-639"], "owasp": ["OWASP API1:2023", "OWASP A01:2021"],
+    },
     "bfla_cross_user_write": {
         "severity": "critical",
         "title": "Broken object-level authorization — cross-user write (account takeover)",
@@ -748,6 +761,19 @@ _TYPE_CVSS_REPRO: dict[str, dict] = {
             "Log in as that account and confirm it has administrative access.",
         ],
     },
+    "trusted_auth_header": {
+        "cvss": 8.1, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
+        "reproduce": [
+            "Send a baseline request to {url} with no special headers and note the "
+            "response (often a redirect to login, 401/403, or your own data).",
+            "Replay the request adding an identity header, e.g. `X-UserId: 1` (also try "
+            "X-Remote-User, X-User, X-Role: admin).",
+            "Observe the app treats the header as the authenticated identity/role — it "
+            "returns another user's data, grants access without a session, or echoes an "
+            "identity error that tracks the supplied value.",
+            "Change the header value to enumerate other principals / reach privileged data.",
+        ],
+    },
     "bfla_cross_user_write": {
         "cvss": 9.8, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H",
         "reproduce": [
@@ -900,6 +926,8 @@ _TYPE_POC: dict[str, dict] = {
                          "body": '{"email": "\' OR 1=1--", "password": "x"}'},
     "mass_assignment": {"method": "POST", "content_type": "application/json",
                         "body": '{"email": "attacker@test.local", "password": "Passw0rd!", "role": "admin"}'},
+    "trusted_auth_header": {"method": "GET",
+                            "headers": ["X-UserId: 1", "X-Remote-User: admin", "X-Role: admin"]},
     "bfla_cross_user_write": {"method": "PUT", "content_type": "application/json",
                               "body": '{"password": "AttackerPick1!"}',
                               "headers": ["Authorization: Bearer <attacker-user-A-token>"]},

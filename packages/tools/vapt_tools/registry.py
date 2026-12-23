@@ -1124,6 +1124,11 @@ _SHIPPED_BFLA_WRITE_PROBE_BIN = os.path.join(
     "workers", "bin", "vapt-bfla-write-probe",
 )
 
+_SHIPPED_HEADER_AUTH_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-header-auth-probe",
+)
+
 _SHIPPED_NOSQL_BODY_PROBE_BIN = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
     "workers", "bin", "vapt-nosql-body-probe",
@@ -1307,6 +1312,32 @@ def _build_mass_assign_probe(args: dict) -> list[str]:
         _reject_option_like(login_url)
         if urlparse(login_url).hostname == target:
             cmd += ["--login-url", login_url]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_header_auth_probe(args: dict) -> list[str]:
+    """Argv for the trusted identity/role header probe. `urls` is the discovered
+    surface (it also adds conventional authenticated paths itself). GET-only,
+    read-only, in-scope URLs only."""
+    binary = os.environ.get("VAPT_HEADER_AUTH_PROBE_BIN", _SHIPPED_HEADER_AUTH_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    urls_raw = str(args.get("urls", "")).strip()
+    if not urls_raw:
+        raise ValueError("header_auth_probe needs comma-separated urls")
+    _reject_option_like(urls_raw)
+    kept: list[str] = []
+    for u in urls_raw.split(","):
+        u = u.strip()
+        if u.lower().startswith(("http://", "https://")) and urlparse(u).hostname == target:
+            if u not in kept:
+                kept.append(u)
+        if len(kept) >= 60:
+            break
+    if not kept:
+        raise ValueError("header_auth_probe: no in-scope urls to probe")
+    cmd = [binary, "--target", target, "--urls", ",".join(kept)]
     if bool(args.get("insecure")):
         cmd.append("--insecure")
     return cmd
@@ -3294,6 +3325,23 @@ REGISTRY.register(
         description="Mass-assignment / privilege-escalation probe — baseline vs "
                     "escalated create on register endpoints, confirms attacker-set "
                     "privileged fields (role/isAdmin/…). Requires approval.",
+    )
+)
+# header_auth_probe: trusted identity/role request-header auth bypass & header IDOR
+# (X-UserId/X-Remote-User/X-Role/…). GET-only, read-only. Normalizer: shared shape.
+REGISTRY.register(
+    ToolSpec(
+        id="header_auth_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_header_auth_probe,
+        timeout_s=150,
+        description="Trusted identity/role header probe — detects auth bypass and "
+                    "horizontal IDOR when the app derives identity/role from a "
+                    "client-controlled header (X-UserId, X-Remote-User, X-Role, …). "
+                    "GET-only, read-only. Requires approval.",
     )
 )
 # bfla_write_probe: broken object-level authorization on writes. Self-provisions

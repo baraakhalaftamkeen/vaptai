@@ -7522,6 +7522,23 @@ def build_engagement_graph(
                          {"target": scope.target, "urls": ",".join(_sf_urls[:200])},
                          "webvuln-sensfile-0"))
 
+        # (C3c) Trusted identity/role header probe — detects apps that derive the
+        # authenticated identity or role from a client header (X-UserId,
+        # X-Remote-User, X-Role, …) giving auth bypass / horizontal IDOR. Fed the
+        # discovered surface + each base root (the probe also appends conventional
+        # authenticated paths itself). GET-only, read-only, fully generic.
+        _ha_urls: list[str] = []
+        for _base in _auth_bases[:3]:
+            if _base not in _ha_urls:
+                _ha_urls.append(_base)
+        for _u in _sf_urls:
+            if _u not in _ha_urls:
+                _ha_urls.append(_u)
+        if _ha_urls:
+            plan.append(("header_auth_probe",
+                         {"target": scope.target, "urls": ",".join(_ha_urls[:60])},
+                         "webvuln-headerauth-0"))
+
         # (C3b) Dependency audit (SCA) — fetch dependency manifests (incl. backup +
         # %2500 null-byte variants) and match exact versions against OSV.dev. Fed
         # the base + any discovered manifest-looking URLs (so a manifest the
