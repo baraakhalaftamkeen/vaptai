@@ -135,6 +135,30 @@ def test_bfla_object_bases_derived_and_templated():
     assert any(b.endswith("/orders/victimB") for b in bases)
 
 
+def test_bfla_register_candidates_derive_siblings():
+    mod = _load("vapt-bfla-write-probe")
+    # a harvested collection root must still resolve to the real register route
+    cands = mod._register_candidates("http://h:5001/users/v1")
+    assert "http://h:5001/users/v1" in cands
+    assert "http://h:5001/users/v1/register" in cands
+    assert "http://h:5001/users/v1/signup" in cands
+    # comma-separated candidates are all expanded
+    multi = mod._register_candidates("http://h:5001/a,http://h:5001/b/register")
+    assert "http://h:5001/a/register" in multi
+    assert "http://h:5001/b/register" in multi
+
+
+def test_bfla_argv_keeps_inscope_register_list():
+    argv = _build_bfla_write_probe({
+        "target": "localhost",
+        "register_url": "http://localhost:5001/users/v1,http://evil.com/r,http://localhost:5001/users/v1/register",
+        "login_url": "http://localhost:5001/users/v1/login",
+    })
+    regs = argv[argv.index("--register-url") + 1]
+    assert "evil.com" not in regs
+    assert "http://localhost:5001/users/v1/register" in regs
+
+
 def test_bfla_object_bases_never_targets_foreign_literal():
     mod = _load("vapt-bfla-write-probe")
     bases = mod._object_bases(

@@ -1323,11 +1323,18 @@ def _build_bfla_write_probe(args: dict) -> list[str]:
     login_url = str(args.get("login_url", "")).strip()
     if not reg_url or not login_url:
         raise ValueError("bfla_write_probe needs register_url and login_url")
-    for u in (reg_url, login_url):
-        _reject_option_like(u)
-        if not u.lower().startswith(("http://", "https://")) or urlparse(u).hostname != target:
-            raise ValueError("bfla_write_probe: register/login url out of scope")
-    cmd = [binary, "--target", target, "--register-url", reg_url, "--login-url", login_url]
+    _reject_option_like(reg_url)
+    _reject_option_like(login_url)
+    # register_url may be a comma-separated candidate list; keep in-scope entries.
+    reg_kept = [u.strip() for u in reg_url.split(",")
+                if u.strip().lower().startswith(("http://", "https://"))
+                and urlparse(u.strip()).hostname == target]
+    if not reg_kept:
+        raise ValueError("bfla_write_probe: no in-scope register url")
+    if not login_url.lower().startswith(("http://", "https://")) or urlparse(login_url).hostname != target:
+        raise ValueError("bfla_write_probe: login url out of scope")
+    cmd = [binary, "--target", target, "--register-url", ",".join(reg_kept[:5]),
+           "--login-url", login_url]
     urls_raw = str(args.get("urls", "")).strip()
     if urls_raw:
         _reject_option_like(urls_raw)

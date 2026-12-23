@@ -7553,6 +7553,7 @@ def build_engagement_graph(
         _ma_urls: list[str] = []
         _ma_login: str = ""
         _ma_reg: str = ""
+        _ma_regs: list[str] = []
         try:
             from vapt_agents import web_login as _wl_ma
             for _ab in _auth_bases[:3]:
@@ -7560,6 +7561,8 @@ def build_engagement_graph(
                 for _ru in _reg:
                     if _ru not in _ma_urls:
                         _ma_urls.append(_ru)
+                    if _ru not in _ma_regs:
+                        _ma_regs.append(_ru)
                 if not _ma_reg and _reg:
                     _ma_reg = _reg[0]
                 # First harvested login endpoint lets the probe confirm an
@@ -7589,7 +7592,11 @@ def build_engagement_graph(
             for _u in _sf_urls:
                 if _u not in _bfla_urls:
                     _bfla_urls.append(_u)
-            _bfla_args = {"target": scope.target, "register_url": _ma_reg,
+            # Pass every harvested register URL as a candidate (comma-joined); the
+            # probe also derives /register-style siblings, so a harvested collection
+            # root (e.g. /users/v1) still resolves to the real register route.
+            _bfla_args = {"target": scope.target,
+                          "register_url": ",".join(_ma_regs[:5]) or _ma_reg,
                           "login_url": _ma_login}
             if _bfla_urls:
                 _bfla_args["urls"] = ",".join(_bfla_urls[:60])

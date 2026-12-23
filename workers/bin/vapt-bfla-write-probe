@@ -91,6 +91,23 @@ def _cred():
     return uname, f"{uname}@test.local", f"Pass!{secrets.token_hex(4)}"
 
 
+def _register_candidates(raw: str) -> list[str]:
+    """Expand the supplied register URL(s) into an ordered candidate list. Recon
+    sometimes harvests the collection root (e.g. /users/v1) rather than the actual
+    register route (/users/v1/register), so also derive conventional create
+    siblings. Generic — derived from the given path, not any app-specific route."""
+    out: list[str] = []
+    for u in raw.split(","):
+        u = u.strip().rstrip("/")
+        if not u.lower().startswith(("http://", "https://")):
+            continue
+        for cand in (u, f"{u}/register", f"{u}/signup", f"{u}/sign-up",
+                     f"{u}/users", f"{u}/create"):
+            if cand not in out:
+                out.append(cand)
+    return out
+
+
 def _register(reg_url, uname, email, pw, budget):
     if budget[0] <= 0:
         return False
@@ -263,11 +280,18 @@ def main() -> int:
              and (urlparse(u.strip()).hostname or "").lower() == host]
     budget = [90]
 
-    # Provision two accounts the probe owns.
+    # Provision two accounts the probe owns. Try each register candidate (the
+    # supplied URL + conventional create siblings) until one accepts both.
     a_u, a_e, a_pw = _cred()
     b_u, b_e, b_pw = _cred()
-    if not (_register(args.register_url, a_u, a_e, a_pw, budget)
-            and _register(args.register_url, b_u, b_e, b_pw, budget)):
+    reg_url = ""
+    for cand in _register_candidates(args.register_url):
+        if budget[0] <= 0:
+            break
+        if _register(cand, a_u, a_e, a_pw, budget) and _register(cand, b_u, b_e, b_pw, budget):
+            reg_url = cand
+            break
+    if not reg_url:
         print(json.dumps({"findings": [], "trace": [{"note": "could not self-register two accounts"}]}))
         return 0
     a_auth = _login(args.login_url, a_u, a_pw, budget) or _login(args.login_url, a_e, a_pw, budget)
@@ -277,7 +301,7 @@ def main() -> int:
         return 0
     a_sess, b_sess = _sess(a_auth), _sess(b_auth)
 
-    for obj_base in _object_bases(args.register_url, extra, b_u):
+    for obj_base in _object_bases(reg_url, extra, b_u):
         if budget[0] <= 0:
             break
         # (1) cross-user password takeover
