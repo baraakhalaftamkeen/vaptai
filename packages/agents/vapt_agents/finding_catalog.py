@@ -36,7 +36,7 @@ _TOOL_PREFIXES = (
     "sensitive_file_probe", "auth_takeover_probe", "domxss_verify_probe",
     "nosql_body_probe", "url_fetch_probe", "yaml_deser_probe", "xxe_probe",
     "stored_xss_verify_probe", "dep_audit_probe", "bfla_write_probe",
-    "header_auth_probe",
+    "header_auth_probe", "impact_probe",
 )
 
 # severity: calibrated default. Use the LOWEST honest rating — enrichment/validate can
@@ -600,6 +600,27 @@ CATALOG: dict[str, dict] = {
         "cwe": ["CWE-98", "CWE-73"], "owasp": ["OWASP A10:2021", "OWASP A03:2021"],
     },
     "lfi_file_scheme": {"alias": "lfi"},
+    "ssti": {
+        "severity": "critical",
+        "title": "Server-side template injection (SSTI)",
+        "description": "User input is embedded into a server-side template that is then rendered, "
+                       "so template expressions supplied by the client are evaluated — leaking "
+                       "application secrets/context and, in most engines, escalating to arbitrary "
+                       "code execution on the server.",
+        "recommendation": "Never build templates from user input. Render fixed templates and pass "
+                          "user data only as bound context variables; sandbox the template engine "
+                          "and disable dangerous globals.",
+        "cwe": ["CWE-1336", "CWE-94"], "owasp": ["OWASP A03:2021"],
+    },
+    "command_injection": {
+        "severity": "critical",
+        "title": "OS command injection",
+        "description": "User input reaches an OS shell command without neutralization, letting an "
+                       "attacker run arbitrary commands on the host.",
+        "recommendation": "Avoid invoking a shell with user input; use parameterized process APIs "
+                          "with an argument vector, and validate against a strict allow-list.",
+        "cwe": ["CWE-78"], "owasp": ["OWASP A03:2021"],
+    },
     "ssrf_lfi_surface": {
         "severity": "medium",
         "title": "Server-side URL fetch without scheme/host validation (SSRF/LFI surface)",
@@ -759,6 +780,26 @@ _TYPE_CVSS_REPRO: dict[str, dict] = {
             "Verify the returned user record shows role=admin — the server accepted the "
             "attacker-controlled field.",
             "Log in as that account and confirm it has administrative access.",
+        ],
+    },
+    "ssti": {
+        "cvss": 9.8, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+        "reproduce": [
+            "Submit a template expression in {param}, e.g. `{{7*7}}` and confirm the "
+            "response contains `49` (the expression was evaluated server-side).",
+            "Escalate to read application context/secrets, e.g. `{{config}}` / `{{flag}}`, "
+            "or to code execution: "
+            "`{{ cycler.__init__.__globals__.os.popen('id').read() }}` (Jinja2).",
+            "Capture the returned secret/command output as proof.",
+        ],
+    },
+    "command_injection": {
+        "cvss": 9.8, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+        "reproduce": [
+            "Append a shell metacharacter + command to {param}, e.g. `127.0.0.1;id` or "
+            "`$(cat /flag)`.",
+            "Confirm the command output (e.g. uid=, or the flag contents) appears in the "
+            "response — the input reached an OS shell.",
         ],
     },
     "trusted_auth_header": {
@@ -928,6 +969,9 @@ _TYPE_POC: dict[str, dict] = {
                         "body": '{"email": "attacker@test.local", "password": "Passw0rd!", "role": "admin"}'},
     "trusted_auth_header": {"method": "GET",
                             "headers": ["X-UserId: 1", "X-Remote-User: admin", "X-Role: admin"]},
+    "ssti": {"method": "GET", "body": "param={{7*7}} then {{config}} / "
+             "{{cycler.__init__.__globals__.os.popen('id').read()}}"},
+    "command_injection": {"method": "GET", "body": "param=127.0.0.1;id"},
     "bfla_cross_user_write": {"method": "PUT", "content_type": "application/json",
                               "body": '{"password": "AttackerPick1!"}',
                               "headers": ["Authorization: Bearer <attacker-user-A-token>"]},

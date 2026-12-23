@@ -7539,6 +7539,18 @@ def build_engagement_graph(
                          {"target": scope.target, "urls": ",".join(_ha_urls[:60])},
                          "webvuln-headerauth-0"))
 
+        # (C3d) Proof-of-impact extraction — drives SSTI/SSRF/LFI/command-injection/
+        # direct-exposure with a flag/secret oracle, turning a confirmed-shaped
+        # weakness into extracted evidence (captures the actual secret). Param'd
+        # endpoints are the highest-signal injection points, so prefer the
+        # discovered surface. Fully generic; the oracle is the secret pattern.
+        if _sf_urls:
+            # param-bearing URLs first so the probe's budget hits real injection points
+            _imp_urls = sorted(_sf_urls, key=lambda _u: (0 if "?" in _u else 1))
+            plan.append(("impact_probe",
+                         {"target": scope.target, "urls": ",".join(_imp_urls[:60])},
+                         "webvuln-impact-0"))
+
         # (C3b) Dependency audit (SCA) — fetch dependency manifests (incl. backup +
         # %2500 null-byte variants) and match exact versions against OSV.dev. Fed
         # the base + any discovered manifest-looking URLs (so a manifest the

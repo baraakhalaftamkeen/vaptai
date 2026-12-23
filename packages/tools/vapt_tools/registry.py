@@ -1129,6 +1129,11 @@ _SHIPPED_HEADER_AUTH_PROBE_BIN = os.path.join(
     "workers", "bin", "vapt-header-auth-probe",
 )
 
+_SHIPPED_IMPACT_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-impact-probe",
+)
+
 _SHIPPED_NOSQL_BODY_PROBE_BIN = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
     "workers", "bin", "vapt-nosql-body-probe",
@@ -1312,6 +1317,32 @@ def _build_mass_assign_probe(args: dict) -> list[str]:
         _reject_option_like(login_url)
         if urlparse(login_url).hostname == target:
             cmd += ["--login-url", login_url]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_impact_probe(args: dict) -> list[str]:
+    """Argv for the proof-of-impact extraction probe. `urls` is the discovered
+    surface (param'd endpoints preferred). Sends exploit payloads whose success
+    oracle is a secret/flag in the response. In-scope URLs only."""
+    binary = os.environ.get("VAPT_IMPACT_PROBE_BIN", _SHIPPED_IMPACT_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    urls_raw = str(args.get("urls", "")).strip()
+    if not urls_raw:
+        raise ValueError("impact_probe needs comma-separated urls")
+    _reject_option_like(urls_raw)
+    kept: list[str] = []
+    for u in urls_raw.split(","):
+        u = u.strip()
+        if u.lower().startswith(("http://", "https://")) and urlparse(u).hostname == target:
+            if u not in kept:
+                kept.append(u)
+        if len(kept) >= 60:
+            break
+    if not kept:
+        raise ValueError("impact_probe: no in-scope urls to probe")
+    cmd = [binary, "--target", target, "--urls", ",".join(kept)]
     if bool(args.get("insecure")):
         cmd.append("--insecure")
     return cmd
@@ -3325,6 +3356,23 @@ REGISTRY.register(
         description="Mass-assignment / privilege-escalation probe — baseline vs "
                     "escalated create on register endpoints, confirms attacker-set "
                     "privileged fields (role/isAdmin/…). Requires approval.",
+    )
+)
+# impact_probe: proof-of-impact extraction — drives SSTI/SSRF/LFI/cmd-injection/
+# direct-exposure with a secret/flag oracle to turn a confirmed-shaped weakness
+# into extracted evidence. Normalizer: shared {findings,trace}.
+REGISTRY.register(
+    ToolSpec(
+        id="impact_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_impact_probe,
+        timeout_s=180,
+        description="Proof-of-impact extraction probe — exploits SSTI/SSRF/LFI/"
+                    "command-injection/direct-exposure with a flag/secret success "
+                    "oracle and captures the extracted secret. Requires approval.",
     )
 )
 # header_auth_probe: trusted identity/role request-header auth bypass & header IDOR
