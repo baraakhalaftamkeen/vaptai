@@ -7637,6 +7637,16 @@ def build_engagement_graph(
         # the harvested register/login so it can bootstrap a session; falls back to
         # an unauthenticated id sweep when none is available. Generic (object
         # endpoints are detected from id-bearing URLs, no app-specific routes).
+        # recon-detected / gray-box creds let these probes authenticate against
+        # apps without open registration (e.g. a seeded demo account).
+        _wc_user, _wc_pass = "", ""
+        try:
+            _wc = web_credentials.get_web_credentials(scope.run_id)
+            if _wc:
+                _wc_user, _wc_pass = _wc
+        except Exception:
+            pass
+
         _az_id_re = re.compile(r"/\d{1,9}(?:/|$|\?)|[?&](?:id|[a-z_]*_id|draft|order|invoice|user|uid|account)=")
         _az_urls = [_u for _u in _sf_urls if _az_id_re.search(_u)]
         if not _az_urls:
@@ -7646,7 +7656,23 @@ def build_engagement_graph(
             if _ma_reg and _ma_login:
                 _az_args["register_url"] = ",".join(_ma_regs[:5]) or _ma_reg
                 _az_args["login_url"] = _ma_login
+            if _wc_user:
+                _az_args["login_user"], _az_args["login_pass"] = _wc_user, _wc_pass
             plan.append(("authz_idor_probe", _az_args, "webvuln-authzidor-0"))
+
+        # (C4d) Mass-assignment on an authenticated UPDATE/edit endpoint. Needs a
+        # login endpoint; uses the harvested register + detected creds to get a
+        # session, then submits privileged fields to update endpoints and confirms
+        # escalation (only ever against its own object). Generic.
+        if _ma_login and (_ma_reg or _wc_user):
+            _mu_urls = [_u for _u in _sf_urls if _u not in ()]
+            _mu_args = {"target": scope.target, "login_url": _ma_login,
+                        "urls": ",".join(_mu_urls[:60])}
+            if _ma_reg:
+                _mu_args["register_url"] = ",".join(_ma_regs[:5]) or _ma_reg
+            if _wc_user:
+                _mu_args["login_user"], _mu_args["login_pass"] = _wc_user, _wc_pass
+            plan.append(("mass_update_probe", _mu_args, "webvuln-massupdate-0"))
 
         # (C5) Headless DOM/reflected XSS verifier — loads the SPA route + query params
         # in real Chrome and confirms on actual sink execution. Catches the Angular

@@ -1139,6 +1139,11 @@ _SHIPPED_AUTHZ_IDOR_PROBE_BIN = os.path.join(
     "workers", "bin", "vapt-authz-idor-probe",
 )
 
+_SHIPPED_MASS_UPDATE_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-mass-update-probe",
+)
+
 _SHIPPED_NOSQL_BODY_PROBE_BIN = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
     "workers", "bin", "vapt-nosql-body-probe",
@@ -1322,6 +1327,46 @@ def _build_mass_assign_probe(args: dict) -> list[str]:
         _reject_option_like(login_url)
         if urlparse(login_url).hostname == target:
             cmd += ["--login-url", login_url]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_mass_update_probe(args: dict) -> list[str]:
+    """Argv for the mass-assignment-on-update probe. Authenticates (self-register
+    or supplied creds), then submits privileged fields to update/edit endpoints
+    and confirms an escalation effect. Needs login_url; in-scope URLs only."""
+    binary = os.environ.get("VAPT_MASS_UPDATE_PROBE_BIN", _SHIPPED_MASS_UPDATE_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    login_url = str(args.get("login_url", "")).strip()
+    if not login_url or not login_url.lower().startswith(("http://", "https://")) \
+            or urlparse(login_url).hostname != target:
+        raise ValueError("mass_update_probe needs an in-scope login_url")
+    _reject_option_like(login_url)
+    urls_raw = str(args.get("urls", "")).strip()
+    if not urls_raw:
+        raise ValueError("mass_update_probe needs comma-separated urls")
+    _reject_option_like(urls_raw)
+    kept = []
+    for u in urls_raw.split(","):
+        u = u.strip()
+        if u.lower().startswith(("http://", "https://")) and urlparse(u).hostname == target:
+            if u not in kept:
+                kept.append(u)
+        if len(kept) >= 60:
+            break
+    if not kept:
+        raise ValueError("mass_update_probe: no in-scope urls to probe")
+    cmd = [binary, "--target", target, "--login-url", login_url, "--urls", ",".join(kept)]
+    reg = str(args.get("register_url", "")).strip()
+    if reg and reg.lower().startswith(("http://", "https://")) and urlparse(reg).hostname == target:
+        _reject_option_like(reg)
+        cmd += ["--register-url", reg]
+    for opt, key in (("--login-user", "login_user"), ("--login-pass", "login_pass")):
+        v = str(args.get(key, "")).strip()
+        if v:
+            _reject_option_like(v)
+            cmd += [opt, v]
     if bool(args.get("insecure")):
         cmd.append("--insecure")
     return cmd
@@ -3398,6 +3443,24 @@ REGISTRY.register(
         description="Mass-assignment / privilege-escalation probe — baseline vs "
                     "escalated create on register endpoints, confirms attacker-set "
                     "privileged fields (role/isAdmin/…). Requires approval.",
+    )
+)
+# mass_update_probe: mass-assignment on an authenticated UPDATE/edit endpoint
+# (privileged field the UI never exposes). Only escalates the probe's own object.
+# Normalizer: shared {findings,trace}.
+REGISTRY.register(
+    ToolSpec(
+        id="mass_update_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_mass_update_probe,
+        timeout_s=150,
+        description="Mass-assignment-on-update probe — authenticates, submits "
+                    "attacker-set privileged fields (level/role/is_admin/premium) "
+                    "to update endpoints, and confirms escalation (own object "
+                    "only). Requires approval.",
     )
 )
 # authz_idor_probe: authenticated zero-asset IDOR. Self-registers a fresh account
