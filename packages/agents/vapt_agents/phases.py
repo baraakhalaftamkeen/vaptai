@@ -689,6 +689,53 @@ _TLS_PORTS = {443, 465, 563, 636, 853, 989, 990, 992, 993, 994, 995, 1443, 2376,
 _TLS_SVC_HINTS = ("https", "ssl", "tls", "imaps", "pop3s", "smtps", "ldaps", "ftps")
 
 
+# Base-app / login probes: they test the application's login/session/auth, so they need a
+# url/login_url even before deep crawling. The scan planner often proposes them with empty
+# args (before recon surfaces a login URL), which crashed the broker at argv build and
+# silently dropped auth/session/CSRF/weak-credential coverage. These maps drive seeding the
+# base (and detected login) URL so the probe RUNS instead of raising ValueError.
+_LOGIN_URL_PROBE_ARG = {
+    "auth_bypass_probe": "url", "weak_cred_probe": "url",
+    "session_probe": "login_url", "auth_lifecycle_probe": "login_url",
+}
+_URLS_LIST_PROBE_ARG = {"csrf_probe": "urls"}
+BASE_URL_PROBE_TOOLS = frozenset({*_LOGIN_URL_PROBE_ARG, *_URLS_LIST_PROBE_ARG})
+
+
+def seed_base_url_args(db: Session, scope: "RunScope", tool_id: str, args: dict) -> dict:
+    """Seed the url/login_url/urls arg for a base-app probe dispatched without one, so it runs
+    against the live app instead of crashing argv-build. Mutates `args` in place. Returns
+    {"action": "na"|"seeded"|"skip", "detail": ...}."""
+    if tool_id not in BASE_URL_PROBE_TOOLS:
+        return {"action": "na", "detail": ""}
+    if args.get("url") or args.get("login_url") or args.get("urls"):
+        return {"action": "na", "detail": "already has a url"}
+    try:
+        bases = discovered_web_bases(db, scope, cap=1)
+    except Exception:
+        bases = []
+    base = bases[0] if bases else f"http://{scope.target}"
+    try:
+        login = detect_login_url(db, scope, base_url=base)
+    except Exception:
+        login = None
+    seed = login or base
+    from urllib.parse import urlparse as _urlparse
+    host = _urlparse(seed).hostname
+    if not host:
+        return {"action": "skip", "detail": "no base url discoverable"}
+    args.setdefault("target", host)
+    if tool_id in _LOGIN_URL_PROBE_ARG:
+        args[_LOGIN_URL_PROBE_ARG[tool_id]] = seed
+    else:   # csrf_probe wants comma-separated urls
+        try:
+            eps = discovered_endpoint_urls(db, scope, base_url=base, cap=12) or [base]
+        except Exception:
+            eps = [base]
+        args["urls"] = ",".join(eps)
+    return {"action": "seeded", "detail": seed}
+
+
 def has_tls_port(db: Session, run_id: str) -> bool | None:
     """Did nmap find a TLS-fronted service on this run? True if yes, False if nmap produced
     service findings but none is TLS, None if nmap hasn't produced any service finding yet

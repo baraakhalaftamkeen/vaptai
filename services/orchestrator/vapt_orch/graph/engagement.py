@@ -2205,6 +2205,28 @@ def build_engagement_graph(
                         "coverage_gaps": [f"{tool_id}: no urls (nothing discovered)"],
                         "log": [f"scan: {tool_id} skipped — no URLs to probe"]}
 
+        # Base-app / login probes (auth_bypass/session/csrf/auth_lifecycle/weak_cred) need a
+        # url/login_url; the planner often proposes them with empty args, which crashed the
+        # broker and dropped auth/session coverage. Seed the base (or detected login) URL so
+        # they run; skip gracefully only if no base is discoverable at all.
+        if tool_id in phases.BASE_URL_PROBE_TOOLS:
+            _seed = phases.seed_base_url_args(db, scope, tool_id, args)
+            if _seed["action"] == "skip":
+                try:
+                    ledger.record_event(db, scope.run_id, "scan.skip_no_urls",
+                                        {"tool": tool_id, "note": _seed["detail"]})
+                except Exception:
+                    pass
+                return {**base,
+                        "coverage_gaps": [f"{tool_id}: {_seed['detail']}"],
+                        "log": [f"scan: {tool_id} skipped — {_seed['detail']}"]}
+            if _seed["action"] == "seeded":
+                try:
+                    ledger.record_event(db, scope.run_id, "scan.seeded_base_url",
+                                        {"tool": tool_id, "seed": _seed["detail"]})
+                except Exception:
+                    pass
+
         # A tls_check (testssl.sh) only makes sense against a TLS-fronted service. If nmap
         # already found services and none is TLS, skip it with a note rather than running
         # testssl against a plain-HTTP/closed host and logging a noisy "did not complete"
