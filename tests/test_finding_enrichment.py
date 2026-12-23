@@ -91,6 +91,60 @@ def test_generate_enrichment_offline_is_deterministic():
     assert enr["human_title"] == "SMTP open relay"
 
 
+# --------------------------------------------------------------------------- proof gate
+def test_classify_proof_levels():
+    # Execution evidence (extracted data) -> exploited, regardless of status.
+    assert en.classify_proof([("sqli_detect", {"extracted": "admin:5f4dcc3b"})], "candidate")[0] == "exploited"
+    # A probe that only fires on real impact -> exploited.
+    assert en.classify_proof([("impact_probe", {"evidence": "flag{x}"})], "candidate")[0] == "exploited"
+    # Captured request + raw response -> confirmed.
+    assert en.classify_proof([("x", {"request": "GET /", "response": "HTTP/1.1 200"})], "candidate")[0] == "confirmed"
+    # A deterministic validator already said confirmed.
+    assert en.classify_proof([("x", {"url": "https://x"})], "confirmed")[0] == "confirmed"
+    # Bare reachable route / reflected payload, unvalidated -> unconfirmed.
+    assert en.classify_proof([("x", {"url": "https://x", "status_code": 200})], "candidate")[0] == "unconfirmed"
+
+
+def test_proof_ceiling():
+    assert en.proof_ceiling("exploited", []) == "critical"
+    assert en.proof_ceiling("confirmed", []) == "critical"
+    assert en.proof_ceiling("unconfirmed", []) == "low"
+    # Public-by-design secret caps at info when that's all we have.
+    pub = [("x", {"evidence": "key pk_live_abc123DEF found in bundle.js"})]
+    assert en.proof_ceiling("unconfirmed", pub) == "info"
+
+
+def test_unconfirmed_finding_capped_below_catalog_floor():
+    # smtp_open_relay is a catalog 'critical', but a still-candidate finding with no
+    # demonstrated impact must not be reported above 'low'.
+    obs = [_Obs("service_audit", {"class": "smtp_open_relay", "url": "smtp://1.2.3.4:25"})]
+    enr, sev, rat = en.generate_enrichment(
+        "service_audit: smtp_open_relay at smtp://1.2.3.4:25", "critical", "candidate",
+        "", "", obs, gateway=None, allow_llm=True)
+    assert sev == "low"
+    assert enr["proof_class"] == "unconfirmed"
+    assert enr["confidence"] == "low"
+    assert "capped" in rat.lower()
+
+
+def test_exploited_evidence_is_not_capped():
+    obs = [_Obs("impact_probe", {"class": "smtp_open_relay", "extracted": "relayed test mail"})]
+    enr, sev, _ = en.generate_enrichment(
+        "service_audit: smtp_open_relay at smtp://1.2.3.4:25", "critical", "candidate",
+        "", "", obs, gateway=None, allow_llm=True)
+    assert sev == "critical"                             # execution proof keeps it critical
+    assert enr["proof_class"] == "exploited"
+
+
+def test_public_by_design_secret_is_info():
+    obs = [_Obs("sensitive_file_probe",
+                {"class": "secret_in_js", "evidence": "found pk_live_51Habc in main.js", "url": "https://x/main.js"})]
+    _enr, sev, _ = en.generate_enrichment(
+        "sensitive_file_probe: secret found", "high", "candidate", "", "", obs,
+        gateway=None, allow_llm=True)
+    assert sev == "info"
+
+
 # --------------------------------------------------------------------------- calibrate_run
 @pytest.fixture()
 def db(tmp_path):

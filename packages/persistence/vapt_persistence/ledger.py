@@ -9,6 +9,8 @@ the transaction boundary.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import datetime
 
 from sqlalchemy import select
@@ -23,6 +25,24 @@ from .models import (
     ToolActionRecord,
 )
 
+_GENESIS = "GENESIS"
+
+
+def _canonical_payload(payload: dict | None) -> str:
+    """Stable JSON serialization for hashing — sorted keys, no whitespace, str fallback
+    for non-JSON values. Must match between write (record_event) and verify (verify_chain)."""
+    return json.dumps(payload or {}, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def event_entry_hash(prev_hash: str | None, run_id: str, seq: int, kind: str,
+                     payload: dict | None) -> str:
+    """The chained hash of one run event. Binds content (kind+payload) AND position
+    (run_id+seq) AND lineage (prev_hash), so any edit, reorder or deletion breaks every
+    later link. Ported from PENSIEVE's evidence ledger."""
+    material = "|".join((prev_hash or _GENESIS, run_id, str(seq), kind,
+                         _canonical_payload(payload)))
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
 
 def next_event_seq(db: Session, run_id: str) -> int:
     # Flush first: the session is autoflush=False, so pending-but-unflushed events
@@ -31,6 +51,18 @@ def next_event_seq(db: Session, run_id: str) -> int:
     db.flush()
     seqs = db.execute(select(RunEvent.seq).where(RunEvent.run_id == run_id)).scalars().all()
     return (max(seqs) + 1) if seqs else 1
+
+
+def _latest_entry_hash(db: Session, run_id: str) -> str | None:
+    """entry_hash of the current highest-seq event for this run (the chain tip), or None
+    when the run has no events yet (→ GENESIS)."""
+    row = db.execute(
+        select(RunEvent.entry_hash)
+        .where(RunEvent.run_id == run_id)
+        .order_by(RunEvent.seq.desc())
+        .limit(1)
+    ).first()
+    return row[0] if row else None
 
 
 # How many times `record_event` retries on a seq collision before giving up. The
@@ -60,7 +92,12 @@ def record_event(db: Session, run_id: str, kind: str, payload: dict | None = Non
         sp = db.begin_nested()
         try:
             seq = next_event_seq(db, run_id)
-            ev = RunEvent(run_id=run_id, seq=seq, kind=kind, payload=payload or {})
+            # Chain this event onto the current tip. Recomputed every attempt because a
+            # seq collision means another writer advanced the tip since we last looked.
+            prev_hash = _latest_entry_hash(db, run_id)
+            entry_hash = event_entry_hash(prev_hash, run_id, seq, kind, payload)
+            ev = RunEvent(run_id=run_id, seq=seq, kind=kind, payload=payload or {},
+                          prev_hash=prev_hash, entry_hash=entry_hash)
             db.add(ev)
             db.flush()
             sp.commit()
@@ -71,6 +108,41 @@ def record_event(db: Session, run_id: str, kind: str, payload: dict | None = Non
                 raise
             # Loop: next iteration re-selects max(seq) in a fresh SAVEPOINT.
     raise RuntimeError("record_event: exhausted retries without raising")  # pragma: no cover
+
+
+def verify_chain(db: Session, run_id: str) -> dict:
+    """Walk a run's event ledger in seq order and verify the hash chain.
+
+    Returns {ok, count, verified, broken_at, reason}. `ok` is True when every chained
+    event recomputes to its stored entry_hash and links to the prior tip. Events written
+    before the chain existed (entry_hash IS NULL) are counted but chain-exempt — the chain
+    resumes at the next hashed event. Any content edit, reorder or deletion of a hashed
+    event is detected and `broken_at` names the first bad seq."""
+    events = db.execute(
+        select(RunEvent).where(RunEvent.run_id == run_id).order_by(RunEvent.seq.asc())
+    ).scalars().all()
+    verified = 0
+    prev_hash: str | None = None
+    last_seq: int | None = None
+    for ev in events:
+        if last_seq is not None and ev.seq <= last_seq:
+            return {"ok": False, "count": len(events), "verified": verified,
+                    "broken_at": ev.seq, "reason": "non-monotonic seq"}
+        last_seq = ev.seq
+        if ev.entry_hash is None:          # legacy / pre-chain event
+            prev_hash = None               # a gap resets lineage; later events re-anchor
+            continue
+        expected = event_entry_hash(prev_hash, run_id, ev.seq, ev.kind, ev.payload)
+        if expected != ev.entry_hash:
+            return {"ok": False, "count": len(events), "verified": verified,
+                    "broken_at": ev.seq, "reason": "entry_hash mismatch (content altered)"}
+        if ev.prev_hash != prev_hash:
+            return {"ok": False, "count": len(events), "verified": verified,
+                    "broken_at": ev.seq, "reason": "prev_hash broken (event inserted/removed)"}
+        prev_hash = ev.entry_hash
+        verified += 1
+    return {"ok": True, "count": len(events), "verified": verified,
+            "broken_at": None, "reason": "chain intact"}
 
 
 def record_tool_action(

@@ -23,6 +23,8 @@ from .registry import (
     find_skills,
     format_skill_hints,
     framework_refs_for_tools,
+    lint_skills,
+    skill_index,
 )
 
 __all__ = [
@@ -32,4 +34,6 @@ __all__ = [
     "find_skills",
     "format_skill_hints",
     "framework_refs_for_tools",
+    "skill_index",
+    "lint_skills",
 ]

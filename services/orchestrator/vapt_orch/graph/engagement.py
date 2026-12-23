@@ -9395,6 +9395,23 @@ def build_engagement_graph(
             if open_ports:
                 port_block = f"Open ports on target: {', '.join(sorted(open_ports, key=int))}\n"
 
+            # Capability-chain leads: deterministically derive which attacker capabilities the
+            # CONFIRMED findings have unlocked, and feed the next reachable hops to the planner
+            # as data so it proposes tools that advance a real escalation path.
+            chain_block = ""
+            try:
+                from vapt_agents import capability_chain as _capchain
+                _leads = _capchain.unlocked_chains(db, scope.run_id)
+                _blk = _capchain.leads_prompt_block(_leads)
+                if _blk:
+                    chain_block = _blk + "\n\n"
+                    ledger.record_event(db, scope.run_id, "analysis.capability_leads",
+                                        {"count": len(_leads),
+                                         "chains": [c["chain_id"] for c in _leads]})
+            except Exception as _exc:
+                ledger.record_event(db, scope.run_id, "analysis.capability_leads",
+                                    {"error": type(_exc).__name__})
+
             propose_text, used, diag = _draft(ANALYSIS, [
                 {"role": "system", "content": (
                     "You are an expert penetration tester analyzing findings from an automated "
@@ -9436,6 +9453,7 @@ def build_engagement_graph(
                     f"Credentials available: {'YES (' + cred_identity + ')' if cred_identity else 'NO'}\n"
                     f"Iteration: {iters + 1}/{_MAX_ANALYSIS_ITERS}\n\n"
                     f"=== Current findings ===\n{detail_brief}\n\n"
+                    f"{chain_block}"
                     f"=== Already ran ===\n{', '.join(sorted(already_ran)) or '(none)'}\n\n"
                     f"=== Available tools (not already ran) ===\n{tool_catalog}\n\n"
                     "Based on the findings and available tools, what should we run next? "

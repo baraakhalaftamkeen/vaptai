@@ -119,3 +119,52 @@ def exploration_graph(
                 break
 
     return ExplorationGraphOut(nodes=facts, edges=edges)
+
+
+@router.get("/{run_id}/capability-chains")
+def capability_chains(
+    run_id: str,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    """Capabilities the run's CONFIRMED findings have unlocked, and the next-hop escalation
+    leads derived from them (deterministic — no model call). Powers the attack-path view."""
+    run = db.get(Run, run_id)
+    if run is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "run not found")
+    eng = db.get(Engagement, run.engagement_id)
+    require_project_role(eng.project_id, user, Role.VIEWER, Role.ANALYST, Role.LEAD, Role.REVIEWER)
+
+    from vapt_agents import capability_chain as cc
+    held = cc.held_capabilities(db, run_id)
+    leads = cc.unlocked_chains(db, run_id)
+    return {
+        "held": [{"capability": k, "findings": v} for k, v in sorted(held.items())],
+        "leads": leads,
+    }
+
+
+@router.get("/{run_id}/attack-paths")
+def attack_paths(
+    run_id: str,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    """Attack-path edges between PROVEN findings, each promoted to 'evidence_backed' only
+    from the run's own records (shared value + ordering) or left 'possible' — no model call.
+    Multi-step paths are labelled by their weakest edge."""
+    run = db.get(Run, run_id)
+    if run is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "run not found")
+    eng = db.get(Engagement, run.engagement_id)
+    require_project_role(eng.project_id, user, Role.VIEWER, Role.ANALYST, Role.LEAD, Role.REVIEWER)
+
+    from vapt_agents import attack_path as ap
+    edges = ap.build_edges(db, run_id)
+    paths = ap.build_paths(db, run_id)
+    return {
+        "edges": edges,
+        "paths": paths,
+        "evidence_backed": sum(1 for e in edges if e["verdict"] == "evidence_backed"),
+        "possible": sum(1 for e in edges if e["verdict"] == "possible"),
+    }

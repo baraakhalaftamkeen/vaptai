@@ -21,6 +21,55 @@ from ..deps import CurrentUser, get_current_user, get_db, require_project_role
 router = APIRouter(prefix="/api/v2", tags=["findings"])
 
 
+class EvidenceChainOut(BaseModel):
+    ok: bool
+    count: int
+    verified: int
+    broken_at: int | None
+    reason: str
+
+
+@router.get("/runs/{run_id}/evidence/verify", response_model=EvidenceChainOut)
+def verify_evidence_chain(
+    run_id: str,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> EvidenceChainOut:
+    """Verify the run's tamper-evident event ledger. `ok` is True only when the hash
+    chain over every recorded event (tool actions, decisions, findings) is intact — any
+    edit, reorder or deletion flips it to False and `broken_at` names the first bad seq."""
+    run = db.get(Run, run_id)
+    if run is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "run not found")
+    eng = db.get(Engagement, run.engagement_id)
+    require_project_role(eng.project_id, user, Role.VIEWER, Role.ANALYST, Role.LEAD, Role.REVIEWER)
+
+    from vapt_persistence import ledger
+    return EvidenceChainOut(**ledger.verify_chain(db, run_id))
+
+
+@router.get("/engagements/{engagement_id}/learnings")
+def engagement_learnings(
+    engagement_id: str,
+    min_confirmations: int = 2,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    """Finding types confirmed across >= min_confirmations independent runs of this
+    engagement — candidate 'learnings' to promote into the skill library (human-gated). Each
+    candidate carries a ready-to-review SKILL stub; nothing is applied automatically."""
+    eng = db.get(Engagement, engagement_id)
+    if eng is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "engagement not found")
+    require_project_role(eng.project_id, user, Role.VIEWER, Role.ANALYST, Role.LEAD, Role.REVIEWER)
+    from vapt_agents import learnings as _learn
+    cands = _learn.derive_candidates(db, engagement_id=engagement_id,
+                                     min_confirmations=min_confirmations)
+    for c in cands:
+        c["skill_stub"] = _learn.skill_stub_for(c)
+    return {"candidates": cands, "count": len(cands)}
+
+
 class ObservationOut(BaseModel):
     id: str
     source_tool: str
