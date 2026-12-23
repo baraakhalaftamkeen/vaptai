@@ -7551,22 +7551,49 @@ def build_engagement_graph(
         # to "no issues". Prepending the proven register route(s) guarantees the
         # real endpoint is probed first.
         _ma_urls: list[str] = []
+        _ma_login: str = ""
+        _ma_reg: str = ""
         try:
             from vapt_agents import web_login as _wl_ma
             for _ab in _auth_bases[:3]:
-                _reg, _ = _wl_ma.get_harvested_auth_urls(_ab)
+                _reg, _logins = _wl_ma.get_harvested_auth_urls(_ab)
                 for _ru in _reg:
                     if _ru not in _ma_urls:
                         _ma_urls.append(_ru)
+                if not _ma_reg and _reg:
+                    _ma_reg = _reg[0]
+                # First harvested login endpoint lets the probe confirm an
+                # escalation via a follow-up read when the create response does
+                # not echo the privileged field (e.g. VAmPI register). Generic:
+                # whatever login the recon discovered on this base.
+                if not _ma_login and _logins:
+                    _ma_login = _logins[0]
         except Exception:
             pass
         for _u in _sf_urls:
             if _u not in _ma_urls:
                 _ma_urls.append(_u)
         if _ma_urls:
-            plan.append(("mass_assign_probe",
-                         {"target": scope.target, "urls": ",".join(_ma_urls[:60])},
-                         "webvuln-massassign-0"))
+            _ma_args = {"target": scope.target, "urls": ",".join(_ma_urls[:60])}
+            if _ma_login:
+                _ma_args["login_url"] = _ma_login
+            plan.append(("mass_assign_probe", _ma_args, "webvuln-massassign-0"))
+
+        # (C4b) BFLA cross-user write — only when recon found BOTH a register and a
+        # login endpoint, since the probe self-provisions two accounts it owns and
+        # then tries writing one's objects as the other. Fed the discovered surface
+        # so it can template a victim identifier into per-user object paths. Fully
+        # generic: no app-specific route, and it only ever touches its own accounts.
+        if _ma_reg and _ma_login:
+            _bfla_urls: list[str] = []
+            for _u in _sf_urls:
+                if _u not in _bfla_urls:
+                    _bfla_urls.append(_u)
+            _bfla_args = {"target": scope.target, "register_url": _ma_reg,
+                          "login_url": _ma_login}
+            if _bfla_urls:
+                _bfla_args["urls"] = ",".join(_bfla_urls[:60])
+            plan.append(("bfla_write_probe", _bfla_args, "webvuln-bfla-0"))
 
         # (C5) Headless DOM/reflected XSS verifier — loads the SPA route + query params
         # in real Chrome and confirms on actual sink execution. Catches the Angular

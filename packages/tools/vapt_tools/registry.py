@@ -1119,6 +1119,11 @@ _SHIPPED_MASS_ASSIGN_PROBE_BIN = os.path.join(
     "workers", "bin", "vapt-mass-assign-probe",
 )
 
+_SHIPPED_BFLA_WRITE_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-bfla-write-probe",
+)
+
 _SHIPPED_NOSQL_BODY_PROBE_BIN = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
     "workers", "bin", "vapt-nosql-body-probe",
@@ -1297,6 +1302,45 @@ def _build_mass_assign_probe(args: dict) -> list[str]:
     if not kept:
         raise ValueError("mass_assign_probe: no in-scope urls to probe")
     cmd = [binary, "--target", target, "--urls", ",".join(kept)]
+    login_url = str(args.get("login_url", "")).strip()
+    if login_url and login_url.lower().startswith(("http://", "https://")):
+        _reject_option_like(login_url)
+        if urlparse(login_url).hostname == target:
+            cmd += ["--login-url", login_url]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_bfla_write_probe(args: dict) -> list[str]:
+    """Argv for the BFLA cross-user write probe. It self-provisions two throwaway
+    accounts it owns (via `register_url`), logs both in (via `login_url`) and tries
+    writing one account's objects as the other. `urls` supplies templated per-user
+    object paths from recon. All URLs in-scope only; needs register+login URLs."""
+    binary = os.environ.get("VAPT_BFLA_WRITE_PROBE_BIN", _SHIPPED_BFLA_WRITE_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    reg_url = str(args.get("register_url", "")).strip()
+    login_url = str(args.get("login_url", "")).strip()
+    if not reg_url or not login_url:
+        raise ValueError("bfla_write_probe needs register_url and login_url")
+    for u in (reg_url, login_url):
+        _reject_option_like(u)
+        if not u.lower().startswith(("http://", "https://")) or urlparse(u).hostname != target:
+            raise ValueError("bfla_write_probe: register/login url out of scope")
+    cmd = [binary, "--target", target, "--register-url", reg_url, "--login-url", login_url]
+    urls_raw = str(args.get("urls", "")).strip()
+    if urls_raw:
+        _reject_option_like(urls_raw)
+        kept: list[str] = []
+        for u in urls_raw.split(","):
+            u = u.strip()
+            if u.lower().startswith(("http://", "https://")) and urlparse(u).hostname == target:
+                if u not in kept:
+                    kept.append(u)
+            if len(kept) >= 60:
+                break
+        if kept:
+            cmd += ["--urls", ",".join(kept)]
     if bool(args.get("insecure")):
         cmd.append("--insecure")
     return cmd
@@ -3243,6 +3287,25 @@ REGISTRY.register(
         description="Mass-assignment / privilege-escalation probe — baseline vs "
                     "escalated create on register endpoints, confirms attacker-set "
                     "privileged fields (role/isAdmin/…). Requires approval.",
+    )
+)
+# bfla_write_probe: broken object-level authorization on writes. Self-provisions
+# two throwaway accounts it owns, then as A writes B's password/profile and
+# confirms a real cross-user effect (victim login / object readback). Only touches
+# the probe's own accounts. Normalizer: shared {findings,trace}.
+REGISTRY.register(
+    ToolSpec(
+        id="bfla_write_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_bfla_write_probe,
+        timeout_s=150,
+        description="BFLA cross-user write probe — creates two accounts it owns and "
+                    "confirms one can change the other's password/profile (broken "
+                    "object-level authorization). Only touches its own accounts. "
+                    "Requires approval.",
     )
 )
 # nosql_body_probe: NoSQL operator injection on REST path ids + JSON write bodies

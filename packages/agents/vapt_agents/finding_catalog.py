@@ -35,7 +35,7 @@ _TOOL_PREFIXES = (
     "rest_bola_probe", "mass_assign_probe", "jwt_forge_probe", "api_exposure_probe",
     "sensitive_file_probe", "auth_takeover_probe", "domxss_verify_probe",
     "nosql_body_probe", "url_fetch_probe", "yaml_deser_probe", "xxe_probe",
-    "stored_xss_verify_probe", "dep_audit_probe",
+    "stored_xss_verify_probe", "dep_audit_probe", "bfla_write_probe",
 )
 
 # severity: calibrated default. Use the LOWEST honest rating — enrichment/validate can
@@ -429,6 +429,17 @@ CATALOG: dict[str, dict] = {
                           "client-supplied privileged attributes (role, isAdmin, owner, price).",
         "cwe": ["CWE-915"], "owasp": ["OWASP API3:2023", "OWASP A08:2021"],
     },
+    "bfla_cross_user_write": {
+        "severity": "critical",
+        "title": "Broken object-level authorization — cross-user write (account takeover)",
+        "description": "A write endpoint authenticates the caller but does not check that the target "
+                       "object belongs to them, so one authenticated user can modify another user's "
+                       "object — for example change another account's password and take it over.",
+        "recommendation": "Enforce an ownership check on every object write: the authenticated "
+                          "principal must own (or be explicitly authorized for) the object identified "
+                          "in the path/body. Do not derive the target identity from client input.",
+        "cwe": ["CWE-639"], "owasp": ["OWASP API1:2023", "OWASP A01:2021"],
+    },
 
     # --- Authentication (auth_bypass_probe / auth_takeover_probe) -------------------
     "auth_bypass": {
@@ -737,6 +748,18 @@ _TYPE_CVSS_REPRO: dict[str, dict] = {
             "Log in as that account and confirm it has administrative access.",
         ],
     },
+    "bfla_cross_user_write": {
+        "cvss": 9.8, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H",
+        "reproduce": [
+            "Register two accounts you control, A and B, and log in as A to obtain A's "
+            "token/session.",
+            "As A, send the write to B's object — e.g. PUT {url} with B's identifier in "
+            "the path and body {\"password\": \"AttackerPick1!\"} — using A's token.",
+            "Observe the write is accepted (HTTP 2xx) even though the object belongs to B.",
+            "Confirm takeover: log in as B with the attacker-chosen password and succeed "
+            "— A changed B's credentials with no ownership check.",
+        ],
+    },
     "bola_write": {
         "cvss": 9.1, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N",
         "reproduce": [
@@ -877,6 +900,9 @@ _TYPE_POC: dict[str, dict] = {
                          "body": '{"email": "\' OR 1=1--", "password": "x"}'},
     "mass_assignment": {"method": "POST", "content_type": "application/json",
                         "body": '{"email": "attacker@test.local", "password": "Passw0rd!", "role": "admin"}'},
+    "bfla_cross_user_write": {"method": "PUT", "content_type": "application/json",
+                              "body": '{"password": "AttackerPick1!"}',
+                              "headers": ["Authorization: Bearer <attacker-user-A-token>"]},
     "bola_write": {"method": "PUT", "content_type": "application/json",
                    "body": '{"quantity": 99}',
                    "headers": ["Authorization: Bearer <low-privilege-user-token>"]},
