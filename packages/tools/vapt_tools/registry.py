@@ -1144,6 +1144,11 @@ _SHIPPED_MASS_UPDATE_PROBE_BIN = os.path.join(
     "workers", "bin", "vapt-mass-update-probe",
 )
 
+_SHIPPED_SQLI_EXTRACT_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-sqli-extract-probe",
+)
+
 _SHIPPED_NOSQL_BODY_PROBE_BIN = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
     "workers", "bin", "vapt-nosql-body-probe",
@@ -1327,6 +1332,41 @@ def _build_mass_assign_probe(args: dict) -> list[str]:
         _reject_option_like(login_url)
         if urlparse(login_url).hostname == target:
             cmd += ["--login-url", login_url]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_sqli_extract_probe(args: dict) -> list[str]:
+    """Argv for the error-based SQLi data-extraction + credential-reuse probe.
+    `urls` supplies param-bearing endpoints; `login_urls` optional candidates for
+    credential reuse (it also derives login/admin ones from `urls`). SELECT-only
+    error payloads; in-scope URLs only."""
+    binary = os.environ.get("VAPT_SQLI_EXTRACT_PROBE_BIN", _SHIPPED_SQLI_EXTRACT_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    urls_raw = str(args.get("urls", "")).strip()
+    if not urls_raw:
+        raise ValueError("sqli_extract_probe needs comma-separated urls")
+    _reject_option_like(urls_raw)
+    kept = []
+    for u in urls_raw.split(","):
+        u = u.strip()
+        if u.lower().startswith(("http://", "https://")) and urlparse(u).hostname == target:
+            if u not in kept:
+                kept.append(u)
+        if len(kept) >= 60:
+            break
+    if not kept:
+        raise ValueError("sqli_extract_probe: no in-scope urls to probe")
+    cmd = [binary, "--target", target, "--urls", ",".join(kept)]
+    lu_raw = str(args.get("login_urls", "")).strip()
+    if lu_raw:
+        _reject_option_like(lu_raw)
+        lus = [u.strip() for u in lu_raw.split(",")
+               if u.strip().lower().startswith(("http://", "https://"))
+               and urlparse(u.strip()).hostname == target]
+        if lus:
+            cmd += ["--login-urls", ",".join(lus[:8])]
     if bool(args.get("insecure")):
         cmd.append("--insecure")
     return cmd
@@ -3443,6 +3483,24 @@ REGISTRY.register(
         description="Mass-assignment / privilege-escalation probe — baseline vs "
                     "escalated create on register endpoints, confirms attacker-set "
                     "privileged fields (role/isAdmin/…). Requires approval.",
+    )
+)
+# sqli_extract_probe: error-based SQLi data extraction + credential reuse. Dumps
+# credentials through the DB error channel, then reuses them to log in and read
+# protected content. SELECT-only. Normalizer: shared {findings,trace}.
+REGISTRY.register(
+    ToolSpec(
+        id="sqli_extract_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_sqli_extract_probe,
+        timeout_s=180,
+        description="Error-based SQLi data-extraction + credential-reuse probe — "
+                    "dumps credentials via the DB error channel (extractvalue/"
+                    "updatexml) and reuses them to authenticate and read protected "
+                    "content. SELECT-only, read-only. Requires approval.",
     )
 )
 # mass_update_probe: mass-assignment on an authenticated UPDATE/edit endpoint

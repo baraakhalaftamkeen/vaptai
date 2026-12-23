@@ -7674,6 +7674,21 @@ def build_engagement_graph(
                 _mu_args["login_user"], _mu_args["login_pass"] = _wc_user, _wc_pass
             plan.append(("mass_update_probe", _mu_args, "webvuln-massupdate-0"))
 
+        # (C4e) Error-based SQLi data extraction + credential reuse — when a param
+        # is error-based injectable, dump credentials through the DB error channel
+        # and reuse them to authenticate and read protected content (the flag/secret
+        # is often behind an admin login, not in the DB). Fed param-bearing URLs +
+        # login/admin candidates (harvested login + discovered surface). Generic.
+        _sqli_urls = [_u for _u in _sf_urls if "?" in _u][:60]
+        if _sqli_urls:
+            _sqli_args = {"target": scope.target, "urls": ",".join(_sqli_urls)}
+            _login_cands = ([_ma_login] if _ma_login else []) + \
+                [_u.split("?")[0] for _u in _sf_urls
+                 if re.search(r"(admin|login|signin|auth)", urlparse(_u).path, re.IGNORECASE)]
+            if _login_cands:
+                _sqli_args["login_urls"] = ",".join(dict.fromkeys(_login_cands))
+            plan.append(("sqli_extract_probe", _sqli_args, "webvuln-sqliextract-0"))
+
         # (C5) Headless DOM/reflected XSS verifier — loads the SPA route + query params
         # in real Chrome and confirms on actual sink execution. Catches the Angular
         # hash-route DOM-XSS that dalfox/static tools miss. Unauthenticated; fed the

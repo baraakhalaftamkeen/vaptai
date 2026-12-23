@@ -36,7 +36,7 @@ _TOOL_PREFIXES = (
     "sensitive_file_probe", "auth_takeover_probe", "domxss_verify_probe",
     "nosql_body_probe", "url_fetch_probe", "yaml_deser_probe", "xxe_probe",
     "stored_xss_verify_probe", "dep_audit_probe", "bfla_write_probe",
-    "header_auth_probe", "impact_probe", "authz_idor_probe", "mass_update_probe",
+    "header_auth_probe", "impact_probe", "authz_idor_probe", "mass_update_probe", "sqli_extract_probe",
 )
 
 # severity: calibrated default. Use the LOWEST honest rating — enrichment/validate can
@@ -473,6 +473,17 @@ CATALOG: dict[str, dict] = {
                           "string concatenation. Add WAF/rate-limiting as defense in depth.",
         "cwe": ["CWE-89", "CWE-287"], "owasp": ["OWASP A03:2021", "OWASP A07:2021"],
     },
+    "sql_injection": {
+        "severity": "critical",
+        "title": "SQL injection (data exfiltration)",
+        "description": "User input is concatenated into a SQL query, letting an attacker read arbitrary "
+                       "database contents — here the database error channel (error-based injection) was "
+                       "used to exfiltrate stored credentials, which were then reused to authenticate.",
+        "recommendation": "Use parameterized queries / prepared statements everywhere; never concatenate "
+                          "user input into SQL. Disable detailed DB error output in production, and store "
+                          "credentials only as salted hashes.",
+        "cwe": ["CWE-89"], "owasp": ["OWASP A03:2021"],
+    },
     "password_change_without_current": {
         "severity": "high",
         "title": "Password change without current password (account takeover)",
@@ -782,6 +793,17 @@ _TYPE_CVSS_REPRO: dict[str, dict] = {
             "Log in as that account and confirm it has administrative access.",
         ],
     },
+    "sql_injection": {
+        "cvss": 9.8, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+        "reproduce": [
+            "Inject an error-based payload into {param}, e.g. "
+            "`' AND extractvalue(1,concat(0x7e,(SELECT password FROM admins LIMIT 1)))-- -`.",
+            "Read the leaked value from the database error in the response "
+            "(\"XPATH syntax error: '~<data>'\").",
+            "Repeat to recover the username, then reuse the recovered credentials to "
+            "log in to the privileged area and read the protected content.",
+        ],
+    },
     "ssti": {
         "cvss": 9.8, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
         "reproduce": [
@@ -969,6 +991,8 @@ _TYPE_POC: dict[str, dict] = {
                         "body": '{"email": "attacker@test.local", "password": "Passw0rd!", "role": "admin"}'},
     "trusted_auth_header": {"method": "GET",
                             "headers": ["X-UserId: 1", "X-Remote-User: admin", "X-Role: admin"]},
+    "sql_injection": {"method": "GET",
+                      "body": "param=' AND extractvalue(1,concat(0x7e,(SELECT password FROM admins LIMIT 1)))-- -"},
     "ssti": {"method": "GET", "body": "param={{7*7}} then {{config}} / "
              "{{cycler.__init__.__globals__.os.popen('id').read()}}"},
     "command_injection": {"method": "GET", "body": "param=127.0.0.1;id"},
