@@ -48,6 +48,24 @@ def verify_evidence_chain(
     return EvidenceChainOut(**ledger.verify_chain(db, run_id))
 
 
+@router.get("/runs/{run_id}/traffic")
+def run_traffic(
+    run_id: str,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    """The run's captured HTTP exchanges (the evidence that backs findings), from the
+    tamper-evident ledger."""
+    run = db.get(Run, run_id)
+    if run is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "run not found")
+    eng = db.get(Engagement, run.engagement_id)
+    require_project_role(eng.project_id, user, Role.VIEWER, Role.ANALYST, Role.LEAD, Role.REVIEWER)
+    from vapt_agents.traffic import traffic_log
+    captures = traffic_log(db, run_id)
+    return {"captures": captures, "count": len(captures)}
+
+
 @router.get("/engagements/{engagement_id}/learnings")
 def engagement_learnings(
     engagement_id: str,
