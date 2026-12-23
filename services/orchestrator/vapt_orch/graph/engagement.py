@@ -7631,6 +7631,23 @@ def build_engagement_graph(
                 _bfla_args["urls"] = ",".join(_bfla_urls[:60])
             plan.append(("bfla_write_probe", _bfla_args, "webvuln-bfla-0"))
 
+        # (C4c) Authenticated zero-asset IDOR — self-registers a fresh account that
+        # owns no data, then reads sibling object ids on the discovered surface; any
+        # pre-existing record it can read is broken object-level authorization. Fed
+        # the harvested register/login so it can bootstrap a session; falls back to
+        # an unauthenticated id sweep when none is available. Generic (object
+        # endpoints are detected from id-bearing URLs, no app-specific routes).
+        _az_id_re = re.compile(r"/\d{1,9}(?:/|$|\?)|[?&](?:id|[a-z_]*_id|draft|order|invoice|user|uid|account)=")
+        _az_urls = [_u for _u in _sf_urls if _az_id_re.search(_u)]
+        if not _az_urls:
+            _az_urls = _sf_urls
+        if _az_urls:
+            _az_args = {"target": scope.target, "urls": ",".join(_az_urls[:60])}
+            if _ma_reg and _ma_login:
+                _az_args["register_url"] = ",".join(_ma_regs[:5]) or _ma_reg
+                _az_args["login_url"] = _ma_login
+            plan.append(("authz_idor_probe", _az_args, "webvuln-authzidor-0"))
+
         # (C5) Headless DOM/reflected XSS verifier — loads the SPA route + query params
         # in real Chrome and confirms on actual sink execution. Catches the Angular
         # hash-route DOM-XSS that dalfox/static tools miss. Unauthenticated; fed the

@@ -1134,6 +1134,11 @@ _SHIPPED_IMPACT_PROBE_BIN = os.path.join(
     "workers", "bin", "vapt-impact-probe",
 )
 
+_SHIPPED_AUTHZ_IDOR_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-authz-idor-probe",
+)
+
 _SHIPPED_NOSQL_BODY_PROBE_BIN = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
     "workers", "bin", "vapt-nosql-body-probe",
@@ -1317,6 +1322,43 @@ def _build_mass_assign_probe(args: dict) -> list[str]:
         _reject_option_like(login_url)
         if urlparse(login_url).hostname == target:
             cmd += ["--login-url", login_url]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_authz_idor_probe(args: dict) -> list[str]:
+    """Argv for the authenticated zero-asset IDOR probe. Self-registers a fresh
+    account (via register_url/login_url) and enumerates object ids on `urls`;
+    optional login_user/login_pass let it use recon-detected creds when open
+    registration is absent. GET-only, read-only, in-scope URLs only."""
+    binary = os.environ.get("VAPT_AUTHZ_IDOR_PROBE_BIN", _SHIPPED_AUTHZ_IDOR_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    urls_raw = str(args.get("urls", "")).strip()
+    if not urls_raw:
+        raise ValueError("authz_idor_probe needs comma-separated urls")
+    _reject_option_like(urls_raw)
+    kept: list[str] = []
+    for u in urls_raw.split(","):
+        u = u.strip()
+        if u.lower().startswith(("http://", "https://")) and urlparse(u).hostname == target:
+            if u not in kept:
+                kept.append(u)
+        if len(kept) >= 60:
+            break
+    if not kept:
+        raise ValueError("authz_idor_probe: no in-scope urls to probe")
+    cmd = [binary, "--target", target, "--urls", ",".join(kept)]
+    for opt, key in (("--register-url", "register_url"), ("--login-url", "login_url")):
+        v = str(args.get(key, "")).strip()
+        if v and v.lower().startswith(("http://", "https://")) and urlparse(v).hostname == target:
+            _reject_option_like(v)
+            cmd += [opt, v]
+    for opt, key in (("--login-user", "login_user"), ("--login-pass", "login_pass")):
+        v = str(args.get(key, "")).strip()
+        if v:
+            _reject_option_like(v)
+            cmd += [opt, v]
     if bool(args.get("insecure")):
         cmd.append("--insecure")
     return cmd
@@ -3356,6 +3398,24 @@ REGISTRY.register(
         description="Mass-assignment / privilege-escalation probe — baseline vs "
                     "escalated create on register endpoints, confirms attacker-set "
                     "privileged fields (role/isAdmin/…). Requires approval.",
+    )
+)
+# authz_idor_probe: authenticated zero-asset IDOR. Self-registers a fresh account
+# that owns nothing, then reads sibling object ids — any record it can read belongs
+# to another principal. GET-only, read-only. Normalizer: shared {findings,trace}.
+REGISTRY.register(
+    ToolSpec(
+        id="authz_idor_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_authz_idor_probe,
+        timeout_s=150,
+        description="Authenticated zero-asset IDOR probe — self-registers a fresh "
+                    "account and enumerates object ids; any pre-existing record it "
+                    "can read is broken object-level authorization. GET-only, "
+                    "read-only. Requires approval.",
     )
 )
 # impact_probe: proof-of-impact extraction — drives SSTI/SSRF/LFI/cmd-injection/

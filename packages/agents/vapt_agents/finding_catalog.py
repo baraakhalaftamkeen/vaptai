@@ -36,7 +36,7 @@ _TOOL_PREFIXES = (
     "sensitive_file_probe", "auth_takeover_probe", "domxss_verify_probe",
     "nosql_body_probe", "url_fetch_probe", "yaml_deser_probe", "xxe_probe",
     "stored_xss_verify_probe", "dep_audit_probe", "bfla_write_probe",
-    "header_auth_probe", "impact_probe",
+    "header_auth_probe", "impact_probe", "authz_idor_probe",
 )
 
 # severity: calibrated default. Use the LOWEST honest rating — enrichment/validate can
