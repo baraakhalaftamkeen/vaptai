@@ -1580,7 +1580,22 @@ def build_engagement_graph(
                         if _ap and _ap not in ("80", "443"):
                             bases.append(f"http://{target}:{_ap}")
 
-            candidate_login_urls: list[str] = []
+            # Login endpoints discovered from the app itself — its JS bundle AND
+            # its OpenAPI/Swagger spec — so NON-conventional routes (VAmPI's
+            # /users/v1/login, crAPI's /identity/api/auth/login) are tried before
+            # the generic guesses. Triggers the harvest if it hasn't run yet.
+            _discovered_logins: list[str] = []
+            for base in bases:
+                try:
+                    _rr, _ll = web_login.get_harvested_auth_urls(base)
+                    if not _ll:
+                        web_login.get_harvested_api_paths(base)   # trigger harvest
+                        _rr, _ll = web_login.get_harvested_auth_urls(base)
+                    _discovered_logins += _ll
+                except Exception:
+                    pass
+
+            candidate_login_urls: list[str] = list(_discovered_logins)
             for base in bases:
                 # Gap 9: expanded login URL patterns — covers OAuth callback pages,
                 # REST API auth endpoints, and SPA login routes.
@@ -1592,6 +1607,7 @@ def build_engagement_graph(
                              "/administrator", "/admin/login", "/user/login"):
                     candidate_login_urls.append(base.rstrip("/") + hint)
                 candidate_login_urls.append(base.rstrip("/") + "/")
+            candidate_login_urls = list(dict.fromkeys(candidate_login_urls))
 
             cookie = None
             for cand_url in candidate_login_urls:
@@ -1601,56 +1617,29 @@ def build_engagement_graph(
                     login_url_used = cand_url
                     break
 
-            # Gap 9: bearer token fallback — if form-based login failed, try the
-            # credentials as an API key / bearer token for REST API targets.
+            # Bearer / API-token fallback — if form (Set-Cookie) login failed, use
+            # obtain_api_bearer_cookie: it POSTs username/email/login payload
+            # variants to the app's own login routes (harvested from the JS bundle
+            # AND the OpenAPI spec, plus seeds) and parses the token across all
+            # shapes INCLUDING auth_token (VAmPI) and nested objects (Juice Shop).
+            # Replaces the old hardcoded api-path list that missed both the route
+            # and the token key.
             if not cookie:
-                for base in bases:
-                    for api_path in ("/api/auth/login", "/api/v1/login", "/api/login",
-                                     "/api/v1/auth/session", "/api/v2/auth/session",
-                                     "/api/account/login", "/api/account/authenticate",
-                                     "/api/users/authenticate"):
-                        try:
-                            import requests as _rq
-                            resp = _rq.post(
-                                base.rstrip("/") + api_path,
-                                json={"username": user, "password": pw,
-                                      "email": user, "login": user},
-                                timeout=10, verify=False, allow_redirects=False,
-                            )
-                            if resp.status_code in (200, 201):
-                                body = resp.json() if resp.headers.get(
-                                    "content-type", "").startswith("application/json") else {}
-                                token = (body.get("token") or body.get("access_token")
-                                         or body.get("accessToken") or body.get("jwt")
-                                         or body.get("session_token") or body.get("id_token") or "")
-                                if token:
-                                    web_credentials.set_web_cookie(
-                                        scope.run_id,
-                                        f"Authorization=Bearer {token}")
-                                    login_url_used = base.rstrip("/") + api_path
-                                    auth_status = "ok"
-                                    cookie = f"bearer:{token}"
-                                    ledger.record_event(db, scope.run_id, "intake.auth_api",
-                                                        {"ok": True, "url": login_url_used,
-                                                         "method": "bearer_token"})
-                                    log.append(f"intake: API bearer auth OK via {login_url_used}")
-                                    break
-                                # Also check Set-Cookie in response headers
-                                if resp.cookies:
-                                    ck_str = "; ".join(
-                                        f"{c.name}={c.value}" for c in resp.cookies)
-                                    web_credentials.set_web_cookie(scope.run_id, ck_str)
-                                    login_url_used = base.rstrip("/") + api_path
-                                    auth_status = "ok"
-                                    cookie = ck_str
-                                    ledger.record_event(db, scope.run_id, "intake.auth_api",
-                                                        {"ok": True, "url": login_url_used,
-                                                         "method": "api_cookie"})
-                                    log.append(f"intake: API cookie auth OK via {login_url_used}")
-                                    break
-                        except Exception:
-                            continue
-                    if cookie:
+                for cand_url in (_discovered_logins
+                                 + [b.rstrip("/") + "/" for b in bases]):
+                    try:
+                        ck = web_login.obtain_api_bearer_cookie(cand_url, user, pw)
+                    except Exception:
+                        ck = ""
+                    if ck:
+                        web_credentials.set_web_cookie(scope.run_id, ck)
+                        login_url_used = cand_url
+                        auth_status = "ok"
+                        cookie = ck
+                        ledger.record_event(db, scope.run_id, "intake.auth_api",
+                                            {"ok": True, "url": cand_url,
+                                             "method": "bearer_token"})
+                        log.append(f"intake: API bearer auth OK via {cand_url}")
                         break
 
             if cookie:

@@ -1054,6 +1054,21 @@ def _harvest_js_auth_endpoints(base_url: str, *, timeout_s: int = 6,
                     bodies.append(jr.text)
             except Exception:
                 continue
+        # Also fetch an OpenAPI / Swagger spec if the app publishes one. Pure-API
+        # apps with no JS bundle (e.g. VAmPI) name every route only in their spec;
+        # its `paths` keys (quoted, leading-slash) are picked up by the same
+        # classification passes below, so login/register/api routes get harvested
+        # without hardcoding any app path.
+        for _spec in ("/openapi.json", "/swagger.json", "/v3/api-docs", "/api-docs",
+                      "/swagger/v1/swagger.json", "/api/openapi.json", "/api/swagger.json"):
+            try:
+                sr = sess.get(base + _spec, timeout=timeout_s, verify=False)
+                head = (sr.text or "")[:3000].lower()
+                if (sr.status_code == 200 and len(sr.content) < 5_000_000
+                        and ("openapi" in head or "swagger" in head or '"paths"' in head)):
+                    bodies.append(sr.text)
+            except Exception:
+                continue
         for body in bodies:
             for m in _JS_PATH_RE.finditer(body or ""):
                 raw = m.group(1).split("?", 1)[0]
