@@ -1003,6 +1003,9 @@ _AUTH_BASE_HINTS = frozenset({
     "identity", "auth", "api", "gateway", "account", "accounts", "user", "users",
     "login", "sso", "oauth",
 })
+# A relative fragment that looks like an API RESOURCE route (not just auth), to
+# join with a service base: contains an api/rest/vN/graphql segment.
+_REL_API_RE = re.compile(r"(?:^|/)(?:api|rest|graphql|v\d+)(?:/|$)", re.IGNORECASE)
 
 
 def _harvest_js_auth_endpoints(base_url: str, *, timeout_s: int = 6,
@@ -1051,6 +1054,21 @@ def _harvest_js_auth_endpoints(base_url: str, *, timeout_s: int = 6,
                     bodies.append(jr.text)
             except Exception:
                 continue
+        # Also fetch an OpenAPI / Swagger spec if the app publishes one. Pure-API
+        # apps with no JS bundle (e.g. VAmPI) name every route only in their spec;
+        # its `paths` keys (quoted, leading-slash) are picked up by the same
+        # classification passes below, so login/register/api routes get harvested
+        # without hardcoding any app path.
+        for _spec in ("/openapi.json", "/swagger.json", "/v3/api-docs", "/api-docs",
+                      "/swagger/v1/swagger.json", "/api/openapi.json", "/api/swagger.json"):
+            try:
+                sr = sess.get(base + _spec, timeout=timeout_s, verify=False)
+                head = (sr.text or "")[:3000].lower()
+                if (sr.status_code == 200 and len(sr.content) < 5_000_000
+                        and ("openapi" in head or "swagger" in head or '"paths"' in head)):
+                    bodies.append(sr.text)
+            except Exception:
+                continue
         for body in bodies:
             for m in _JS_PATH_RE.finditer(body or ""):
                 raw = m.group(1).split("?", 1)[0]
@@ -1094,6 +1112,8 @@ def _harvest_js_auth_endpoints(base_url: str, *, timeout_s: int = 6,
         # based (join discovered bases × discovered auth routes) — no app path hardcoded.
         bases: list[str] = []
         rel_auth: list[tuple[str, str]] = []   # (category, relative_path)
+        rel_api: list[str] = []                # relative RESOURCE routes (api/v2/vehicle, …)
+        _seen_rel_api: set[str] = set()
         for body in bodies:
             for m in _JS_SERVICE_BASE_RE.finditer(body or ""):
                 b = m.group(1).strip("/").lower()
@@ -1108,6 +1128,11 @@ def _harvest_js_auth_endpoints(base_url: str, *, timeout_s: int = 6,
                     rel_auth.append(("login", frag))
                 elif _REG_KW_RE.search(frag):
                     rel_auth.append(("register", frag))
+                # Any relative api/rest/vN resource route (for BOLA / mass-assign /
+                # NoSQL), not just auth.
+                if _REL_API_RE.search(frag) and frag not in _seen_rel_api:
+                    _seen_rel_api.add(frag)
+                    rel_api.append(frag)
         # Auth-fronting bases first, then the rest; bounded.
         bases.sort(key=lambda b: 0 if b in _AUTH_BASE_HINTS else 1)
         bases = bases[:8]
@@ -1121,9 +1146,19 @@ def _harvest_js_auth_endpoints(base_url: str, *, timeout_s: int = 6,
                 elif cat == "register" and c not in seen_r:
                     seen_r.add(c)
                     reg.append(c)
+        # Synthesize service-prefixed RESOURCE routes (rooted + per-base) so the
+        # downstream probes (BOLA/mass-assign/NoSQL) receive e.g.
+        # /identity/api/v2/vehicle, /workshop/api/shop/orders — the microservice
+        # analog of the auth synthesis above. Convention-based (bases × routes).
+        for frag in rel_api[:80]:
+            for c in ["/" + frag.lstrip("/")] + [f"/{b}/{frag.lstrip('/')}" for b in bases]:
+                c = re.sub(r"/{2,}", "/", c).rstrip("/")
+                if c and c not in seen_a:
+                    seen_a.add(c)
+                    api.append(c)
         reg = reg[:max_each * 3]
         login = login[:max_each * 3]
-        api = api[:200]
+        api = api[:400]
         _lg.info("harvest(%s) js_bodies=%d register=%s login=%s api=%d",
                  base, len(bodies) - 1, reg[:5], login[:5], len(api))
     except Exception as _he:

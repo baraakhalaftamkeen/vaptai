@@ -1580,7 +1580,22 @@ def build_engagement_graph(
                         if _ap and _ap not in ("80", "443"):
                             bases.append(f"http://{target}:{_ap}")
 
-            candidate_login_urls: list[str] = []
+            # Login endpoints discovered from the app itself — its JS bundle AND
+            # its OpenAPI/Swagger spec — so NON-conventional routes (VAmPI's
+            # /users/v1/login, crAPI's /identity/api/auth/login) are tried before
+            # the generic guesses. Triggers the harvest if it hasn't run yet.
+            _discovered_logins: list[str] = []
+            for base in bases:
+                try:
+                    _rr, _ll = web_login.get_harvested_auth_urls(base)
+                    if not _ll:
+                        web_login.get_harvested_api_paths(base)   # trigger harvest
+                        _rr, _ll = web_login.get_harvested_auth_urls(base)
+                    _discovered_logins += _ll
+                except Exception:
+                    pass
+
+            candidate_login_urls: list[str] = list(_discovered_logins)
             for base in bases:
                 # Gap 9: expanded login URL patterns — covers OAuth callback pages,
                 # REST API auth endpoints, and SPA login routes.
@@ -1592,6 +1607,7 @@ def build_engagement_graph(
                              "/administrator", "/admin/login", "/user/login"):
                     candidate_login_urls.append(base.rstrip("/") + hint)
                 candidate_login_urls.append(base.rstrip("/") + "/")
+            candidate_login_urls = list(dict.fromkeys(candidate_login_urls))
 
             cookie = None
             for cand_url in candidate_login_urls:
@@ -1601,56 +1617,29 @@ def build_engagement_graph(
                     login_url_used = cand_url
                     break
 
-            # Gap 9: bearer token fallback — if form-based login failed, try the
-            # credentials as an API key / bearer token for REST API targets.
+            # Bearer / API-token fallback — if form (Set-Cookie) login failed, use
+            # obtain_api_bearer_cookie: it POSTs username/email/login payload
+            # variants to the app's own login routes (harvested from the JS bundle
+            # AND the OpenAPI spec, plus seeds) and parses the token across all
+            # shapes INCLUDING auth_token (VAmPI) and nested objects (Juice Shop).
+            # Replaces the old hardcoded api-path list that missed both the route
+            # and the token key.
             if not cookie:
-                for base in bases:
-                    for api_path in ("/api/auth/login", "/api/v1/login", "/api/login",
-                                     "/api/v1/auth/session", "/api/v2/auth/session",
-                                     "/api/account/login", "/api/account/authenticate",
-                                     "/api/users/authenticate"):
-                        try:
-                            import requests as _rq
-                            resp = _rq.post(
-                                base.rstrip("/") + api_path,
-                                json={"username": user, "password": pw,
-                                      "email": user, "login": user},
-                                timeout=10, verify=False, allow_redirects=False,
-                            )
-                            if resp.status_code in (200, 201):
-                                body = resp.json() if resp.headers.get(
-                                    "content-type", "").startswith("application/json") else {}
-                                token = (body.get("token") or body.get("access_token")
-                                         or body.get("accessToken") or body.get("jwt")
-                                         or body.get("session_token") or body.get("id_token") or "")
-                                if token:
-                                    web_credentials.set_web_cookie(
-                                        scope.run_id,
-                                        f"Authorization=Bearer {token}")
-                                    login_url_used = base.rstrip("/") + api_path
-                                    auth_status = "ok"
-                                    cookie = f"bearer:{token}"
-                                    ledger.record_event(db, scope.run_id, "intake.auth_api",
-                                                        {"ok": True, "url": login_url_used,
-                                                         "method": "bearer_token"})
-                                    log.append(f"intake: API bearer auth OK via {login_url_used}")
-                                    break
-                                # Also check Set-Cookie in response headers
-                                if resp.cookies:
-                                    ck_str = "; ".join(
-                                        f"{c.name}={c.value}" for c in resp.cookies)
-                                    web_credentials.set_web_cookie(scope.run_id, ck_str)
-                                    login_url_used = base.rstrip("/") + api_path
-                                    auth_status = "ok"
-                                    cookie = ck_str
-                                    ledger.record_event(db, scope.run_id, "intake.auth_api",
-                                                        {"ok": True, "url": login_url_used,
-                                                         "method": "api_cookie"})
-                                    log.append(f"intake: API cookie auth OK via {login_url_used}")
-                                    break
-                        except Exception:
-                            continue
-                    if cookie:
+                for cand_url in (_discovered_logins
+                                 + [b.rstrip("/") + "/" for b in bases]):
+                    try:
+                        ck = web_login.obtain_api_bearer_cookie(cand_url, user, pw)
+                    except Exception:
+                        ck = ""
+                    if ck:
+                        web_credentials.set_web_cookie(scope.run_id, ck)
+                        login_url_used = cand_url
+                        auth_status = "ok"
+                        cookie = ck
+                        ledger.record_event(db, scope.run_id, "intake.auth_api",
+                                            {"ok": True, "url": cand_url,
+                                             "method": "bearer_token"})
+                        log.append(f"intake: API bearer auth OK via {cand_url}")
                         break
 
             if cookie:
@@ -7533,6 +7522,35 @@ def build_engagement_graph(
                          {"target": scope.target, "urls": ",".join(_sf_urls[:200])},
                          "webvuln-sensfile-0"))
 
+        # (C3c) Trusted identity/role header probe — detects apps that derive the
+        # authenticated identity or role from a client header (X-UserId,
+        # X-Remote-User, X-Role, …) giving auth bypass / horizontal IDOR. Fed the
+        # discovered surface + each base root (the probe also appends conventional
+        # authenticated paths itself). GET-only, read-only, fully generic.
+        _ha_urls: list[str] = []
+        for _base in _auth_bases[:3]:
+            if _base not in _ha_urls:
+                _ha_urls.append(_base)
+        for _u in _sf_urls:
+            if _u not in _ha_urls:
+                _ha_urls.append(_u)
+        if _ha_urls:
+            plan.append(("header_auth_probe",
+                         {"target": scope.target, "urls": ",".join(_ha_urls[:60])},
+                         "webvuln-headerauth-0"))
+
+        # (C3d) Proof-of-impact extraction — drives SSTI/SSRF/LFI/command-injection/
+        # direct-exposure with a flag/secret oracle, turning a confirmed-shaped
+        # weakness into extracted evidence (captures the actual secret). Param'd
+        # endpoints are the highest-signal injection points, so prefer the
+        # discovered surface. Fully generic; the oracle is the secret pattern.
+        if _sf_urls:
+            # param-bearing URLs first so the probe's budget hits real injection points
+            _imp_urls = sorted(_sf_urls, key=lambda _u: (0 if "?" in _u else 1))
+            plan.append(("impact_probe",
+                         {"target": scope.target, "urls": ",".join(_imp_urls[:60])},
+                         "webvuln-impact-0"))
+
         # (C3b) Dependency audit (SCA) — fetch dependency manifests (incl. backup +
         # %2500 null-byte variants) and match exact versions against OSV.dev. Fed
         # the base + any discovered manifest-looking URLs (so a manifest the
@@ -7562,22 +7580,123 @@ def build_engagement_graph(
         # to "no issues". Prepending the proven register route(s) guarantees the
         # real endpoint is probed first.
         _ma_urls: list[str] = []
+        _ma_login: str = ""
+        _ma_reg: str = ""
+        _ma_regs: list[str] = []
         try:
             from vapt_agents import web_login as _wl_ma
             for _ab in _auth_bases[:3]:
-                _reg, _ = _wl_ma.get_harvested_auth_urls(_ab)
+                _reg, _logins = _wl_ma.get_harvested_auth_urls(_ab)
                 for _ru in _reg:
                     if _ru not in _ma_urls:
                         _ma_urls.append(_ru)
+                    if _ru not in _ma_regs:
+                        _ma_regs.append(_ru)
+                if not _ma_reg and _reg:
+                    _ma_reg = _reg[0]
+                # First harvested login endpoint lets the probe confirm an
+                # escalation via a follow-up read when the create response does
+                # not echo the privileged field (e.g. VAmPI register). Generic:
+                # whatever login the recon discovered on this base.
+                if not _ma_login and _logins:
+                    _ma_login = _logins[0]
         except Exception:
             pass
         for _u in _sf_urls:
             if _u not in _ma_urls:
                 _ma_urls.append(_u)
         if _ma_urls:
-            plan.append(("mass_assign_probe",
-                         {"target": scope.target, "urls": ",".join(_ma_urls[:60])},
-                         "webvuln-massassign-0"))
+            _ma_args = {"target": scope.target, "urls": ",".join(_ma_urls[:60])}
+            if _ma_login:
+                _ma_args["login_url"] = _ma_login
+            plan.append(("mass_assign_probe", _ma_args, "webvuln-massassign-0"))
+
+        # (C4b) BFLA cross-user write — only when recon found BOTH a register and a
+        # login endpoint, since the probe self-provisions two accounts it owns and
+        # then tries writing one's objects as the other. Fed the discovered surface
+        # so it can template a victim identifier into per-user object paths. Fully
+        # generic: no app-specific route, and it only ever touches its own accounts.
+        if _ma_reg and _ma_login:
+            _bfla_urls: list[str] = []
+            for _u in _sf_urls:
+                if _u not in _bfla_urls:
+                    _bfla_urls.append(_u)
+            # Pass every harvested register URL as a candidate (comma-joined); the
+            # probe also derives /register-style siblings, so a harvested collection
+            # root (e.g. /users/v1) still resolves to the real register route.
+            _bfla_args = {"target": scope.target,
+                          "register_url": ",".join(_ma_regs[:5]) or _ma_reg,
+                          "login_url": _ma_login}
+            if _bfla_urls:
+                _bfla_args["urls"] = ",".join(_bfla_urls[:60])
+            plan.append(("bfla_write_probe", _bfla_args, "webvuln-bfla-0"))
+
+        # (C4c) Authenticated zero-asset IDOR — self-registers a fresh account that
+        # owns no data, then reads sibling object ids on the discovered surface; any
+        # pre-existing record it can read is broken object-level authorization. Fed
+        # the harvested register/login so it can bootstrap a session; falls back to
+        # an unauthenticated id sweep when none is available. Generic (object
+        # endpoints are detected from id-bearing URLs, no app-specific routes).
+        # recon-detected / gray-box creds let these probes authenticate against
+        # apps without open registration (e.g. a seeded demo account).
+        _wc_user, _wc_pass = "", ""
+        try:
+            _wc = web_credentials.get_web_credentials(scope.run_id)
+            if _wc:
+                _wc_user, _wc_pass = _wc
+        except Exception:
+            pass
+
+        _az_id_re = re.compile(r"/\d{1,9}(?:/|$|\?)|[?&](?:id|[a-z_]*_id|draft|order|invoice|user|uid|account)=")
+        _az_urls = [_u for _u in _sf_urls if _az_id_re.search(_u)]
+        if not _az_urls:
+            _az_urls = _sf_urls
+        if _az_urls:
+            _az_args = {"target": scope.target, "urls": ",".join(_az_urls[:60])}
+            if _ma_reg and _ma_login:
+                _az_args["register_url"] = ",".join(_ma_regs[:5]) or _ma_reg
+                _az_args["login_url"] = _ma_login
+            if _wc_user:
+                _az_args["login_user"], _az_args["login_pass"] = _wc_user, _wc_pass
+            plan.append(("authz_idor_probe", _az_args, "webvuln-authzidor-0"))
+
+        # (C4d) Mass-assignment on an authenticated UPDATE/edit endpoint. Needs a
+        # login endpoint; uses the harvested register + detected creds to get a
+        # session, then submits privileged fields to update endpoints and confirms
+        # escalation (only ever against its own object). Generic.
+        if _ma_login and (_ma_reg or _wc_user):
+            _mu_urls = [_u for _u in _sf_urls if _u not in ()]
+            _mu_args = {"target": scope.target, "login_url": _ma_login,
+                        "urls": ",".join(_mu_urls[:60])}
+            if _ma_reg:
+                _mu_args["register_url"] = ",".join(_ma_regs[:5]) or _ma_reg
+            if _wc_user:
+                _mu_args["login_user"], _mu_args["login_pass"] = _wc_user, _wc_pass
+            plan.append(("mass_update_probe", _mu_args, "webvuln-massupdate-0"))
+
+        # (C4e) Error-based SQLi data extraction + credential reuse — when a param
+        # is error-based injectable, dump credentials through the DB error channel
+        # and reuse them to authenticate and read protected content (the flag/secret
+        # is often behind an admin login, not in the DB). Fed param-bearing URLs +
+        # login/admin candidates (harvested login + discovered surface). Generic.
+        _sqli_urls = [_u for _u in _sf_urls if "?" in _u][:60]
+        if _sqli_urls:
+            _sqli_args = {"target": scope.target, "urls": ",".join(_sqli_urls)}
+            _login_cands = ([_ma_login] if _ma_login else []) + \
+                [_u.split("?")[0] for _u in _sf_urls
+                 if re.search(r"(admin|login|signin|auth)", urlparse(_u).path, re.IGNORECASE)]
+            if _login_cands:
+                _sqli_args["login_urls"] = ",".join(dict.fromkeys(_login_cands))
+            plan.append(("sqli_extract_probe", _sqli_args, "webvuln-sqliextract-0"))
+
+        # (C4f) Stateful multi-step SSTI extraction — walks form/wizard flows and
+        # captures a secret rendered from a payload stored in an earlier step (the
+        # sink a single-request SSTI probe can't reach). Fed the discovered surface;
+        # the probe groups endpoints by path prefix and walks each flow. Generic.
+        if _sf_urls:
+            plan.append(("ssti_wizard_probe",
+                         {"target": scope.target, "urls": ",".join(_sf_urls[:60])},
+                         "webvuln-sstiwizard-0"))
 
         # (C5) Headless DOM/reflected XSS verifier — loads the SPA route + query params
         # in real Chrome and confirms on actual sink execution. Catches the Angular

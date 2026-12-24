@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Authenticated IDOR probe via a fresh zero-asset account (BOLA on object reads).
+
+The existing idor_probe needs two operator-supplied sessions and compares A-vs-B;
+an autonomous run often has only one (or zero) credential, so it misses the common
+case where a *single* low-privilege user can read objects that belong to someone
+else. This probe closes that: it self-registers a BRAND-NEW account that owns
+nothing, then enumerates object ids on discovered per-object endpoints. Because the
+account created no data, ANY substantive record it can read belongs to another
+principal — unambiguous broken object-level authorization (CWE-639). Low ids
+(1, 2, …) usually belong to seeded/admin users, so the sweep also doubles as proof
+of impact: every response is scanned for a flag/secret token.
+
+Discovery-driven and app-agnostic: object endpoints are taken from discovered URLs
+that carry a numeric path segment, an id-like query param, or a templated `{id}`
+placeholder — never a hardcoded app route. Read-only (GET only, never mutates),
+bounded, in-scope only, never raises. Emits the shared {findings,trace} shape.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import secrets
+import sys
+import time
+from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
+
+try:
+    import requests
+except Exception as e:  # pragma: no cover
+    print(json.dumps({"error": f"requests not available: {e}", "findings": []}))
+    sys.exit(0)
+
+_UA = "vapt-authz-idor-probe/1.0 (authorized assessment)"
+_TIMEOUT = 12
+_INSECURE = False
+_BEARER_KEYS = ("token", "access_token", "accessToken", "jwt", "auth_token",
+                "id_token", "session_token", "authToken")
+_SECRET_RE = re.compile(r"(?:flag|ctf|key|secret|token)\{[^}\r\n]{3,120}\}", re.IGNORECASE)
+_ID_PARAMS = ("id", "draft_id", "draftid", "user_id", "userid", "uid", "account_id",
+              "order_id", "invoice_id", "doc_id", "document_id", "item_id", "pid",
+              "object_id", "record_id", "num", "no", "draft", "order", "invoice",
+              "account", "user", "doc", "item", "profile_id", "post_id", "msg_id")
+_SWEEP_IDS = [str(i) for i in range(1, 16)]
+
+
+def _sess(auth: str = ""):
+    s = requests.Session()
+    s.headers.update({"User-Agent": _UA, "Accept": "*/*",
+                      "Content-Type": "application/json"})
+    if _INSECURE:
+        s.verify = False
+    if auth:
+        if auth.startswith("Authorization="):
+            s.headers["Authorization"] = auth.split("=", 1)[1]
+        else:
+            s.headers["Cookie"] = auth
+    return s
+
+
+def _json(r):
+    try:
+        return r.json()
+    except Exception:
+        return {}
+
+
+def _find_token(obj):
+    if isinstance(obj, dict):
+        for k in _BEARER_KEYS:
+            v = obj.get(k)
+            if isinstance(v, str) and len(v) >= 16:
+                return v
+        for v in obj.values():
+            t = _find_token(v)
+            if t:
+                return t
+    return ""
+
+
+def _register_candidates(raw: str):
+    out = []
+    for u in (raw or "").split(","):
+        u = u.strip().rstrip("/")
+        if not u.lower().startswith(("http://", "https://")):
+            continue
+        for c in (u, f"{u}/register", f"{u}/signup", f"{u}/sign-up", f"{u}/users", f"{u}/create"):
+            if c not in out:
+                out.append(c)
+    return out
+
+
+def _form_rerender(r):
+    """A validation failure re-renders the submitted form (password input back) or
+    flashes an error — NOT a success."""
+    t = (r.text or "").lower()
+    return ('type="password"' in t or "type='password'" in t
+            or "invalid" in t or "incorrect" in t or "already exists" in t
+            or "error" in t)
+
+
+def _register(url, uname, email, pw, budget):
+    if budget[0] <= 0:
+        return False
+    budget[0] -= 1
+    # superset body covers username/email + common confirm-password field names;
+    # extra fields are ignored by strict validators (WTForms/DRF/etc).
+    body = {"username": uname, "email": email, "password": pw,
+            "confirm": pw, "confirm_password": pw, "password2": pw,
+            "confirmPassword": pw, "submit": "Register"}
+    for kw in ("json", "data"):   # JSON apps and form-encoded apps
+        try:
+            r = _sess().post(url, timeout=_TIMEOUT, allow_redirects=False, **{kw: body})
+        except Exception:
+            continue
+        # success = created (201), or redirect to login/home, or a 200 that is NOT
+        # a re-rendered form with validation errors.
+        if r.status_code == 201:
+            return True
+        if r.status_code in (302, 303):
+            loc = r.headers.get("location", "").lower()
+            if any(w in loc for w in ("login", "signin", "sign-in", "home", "dashboard", "/")):
+                return True
+        if r.status_code == 200 and not _form_rerender(r):
+            return True
+    return False
+
+
+def _creds_from_cookiejar(jar):
+    parts = [f"{c.name}={c.value}" for c in jar if c.name]
+    return "; ".join(parts)
+
+
+def _login(url, ident, pw, budget):
+    """Return an auth header/cookie string. Tries JSON and form-encoded bodies;
+    captures a bearer token or the session cookie set on the login response."""
+    if not url or budget[0] <= 0:
+        return ""
+    budget[0] -= 1
+    bodies = ({"username": ident, "password": pw, "submit": "Login"},
+              {"email": ident, "password": pw},
+              {"login": ident, "password": pw})
+    for kw in ("json", "data"):
+        for body in bodies:
+            try:
+                s = requests.Session()
+                r = s.post(url, timeout=_TIMEOUT, verify=not _INSECURE,
+                           allow_redirects=False, **{kw: body})
+            except Exception:
+                continue
+            if r.status_code not in (200, 201, 302, 303):
+                continue
+            tok = _find_token(_json(r))
+            if tok:
+                return f"Authorization=Bearer {tok}"
+            # session cookie on a SUCCESSFUL login: a redirect, or a 200 that is not
+            # a re-rendered login form (avoids accepting a flash-only cookie).
+            cj = _creds_from_cookiejar(s.cookies)
+            if cj and (r.status_code in (302, 303) or not _form_rerender(r)):
+                return cj
+    return ""
+
+
+def _bootstrap(reg_raw, login_url, known_user, known_pass, budget):
+    """Obtain a low-privilege session. Prefer self-registering a fresh zero-asset
+    account (makes a cross-user read unambiguous); fall back to supplied
+    credentials (detected by recon) for apps without open registration."""
+    if not login_url:
+        return "", ""
+    u = "az" + secrets.token_hex(5)
+    email, pw = f"{u}@test.local", f"Pass!{secrets.token_hex(4)}"
+    for cand in _register_candidates(reg_raw):
+        if budget[0] <= 0:
+            break
+        if _register(cand, u, email, pw, budget):
+            auth = _login(login_url, u, pw, budget) or _login(login_url, email, pw, budget)
+            if auth:
+                return auth, u
+    if known_user and known_pass:
+        auth = _login(login_url, known_user, known_pass, budget)
+        if auth:
+            return auth, known_user
+    return "", ""
+
+
+def _norm(t):
+    t = re.sub(r"[0-9a-f]{16,}", "", t or "", flags=re.IGNORECASE)
+    t = re.sub(r"\s+", " ", t)
+    return t.strip()
+
+
+def _templates(target, raw_urls):
+    """Build per-object endpoint templates from discovered URLs. Each template is
+    (base_url_without_id, kind, param) where swapping in a sweep id yields a URL."""
+    host = target.lower()
+    out = []
+    seen = set()
+    for u in (raw_urls or "").split(","):
+        u = u.strip().split("#")[0]
+        if not u.lower().startswith(("http://", "https://")):
+            continue
+        p = urlparse(u)
+        if (p.hostname or "").lower() != host:
+            continue
+        # numeric path segment -> template that segment
+        segs = p.path.split("/")
+        for i, s in enumerate(segs):
+            if (s.isdigit() and len(s) <= 9) or ("{" in s or "}" in s or s in (":id", "<id>")):
+                key = (p.scheme, p.netloc, "/".join(segs[:i]), "/".join(segs[i + 1:]), "path")
+                if key not in seen:
+                    seen.add(key)
+                    out.append(("path", p.scheme, p.netloc, segs, i, dict(parse_qsl(p.query))))
+        # id-like query param
+        q = dict(parse_qsl(p.query, keep_blank_values=True))
+        for qp in q:
+            if qp.lower() in _ID_PARAMS:
+                key = (p.scheme, p.netloc, p.path, qp, "query")
+                if key not in seen:
+                    seen.add(key)
+                    out.append(("query", p.scheme, p.netloc, p.path, qp, q))
+    return out[:12]
+
+
+def _build_url(tpl, idval):
+    kind = tpl[0]
+    if kind == "path":
+        _k, scheme, netloc, segs, i, q = tpl
+        ns = list(segs)
+        ns[i] = idval
+        path = "/".join(ns)
+        return urlunparse((scheme, netloc, path, "", urlencode(q), ""))
+    else:
+        _k, scheme, netloc, path, qp, q = tpl
+        nq = dict(q)
+        nq[qp] = idval
+        return urlunparse((scheme, netloc, path, "", urlencode(nq), ""))
+
+
+def _get(sess, url, budget):
+    if budget[0] <= 0:
+        return None
+    budget[0] -= 1
+    for _ in range(2):
+        try:
+            r = sess.get(url, timeout=_TIMEOUT, allow_redirects=False)
+            time.sleep(0.04)
+            return r
+        except Exception:
+            time.sleep(0.25)
+    return None
+
+
+def _substantive(r):
+    return bool(r is not None and r.status_code == 200 and len((r.text or "").strip()) > 60)
+
+
+def main() -> int:
+    global _INSECURE
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--target", required=True)
+    ap.add_argument("--urls", default="")
+    ap.add_argument("--register-url", default="")
+    ap.add_argument("--login-url", default="")
+    ap.add_argument("--login-user", default="")
+    ap.add_argument("--login-pass", default="")
+    ap.add_argument("--insecure", action="store_true")
+    args = ap.parse_args()
+    _INSECURE = bool(args.insecure)
+    host = (urlparse(args.target if "://" in args.target else "//" + args.target).hostname
+            or args.target).lower()
+
+    tpls = _templates(host, args.urls)
+    if not tpls:
+        print(json.dumps({"findings": [], "trace": [{"note": "no per-object endpoints"}]}))
+        return 0
+
+    budget = [200]
+    auth, ident = _bootstrap(args.register_url, args.login_url,
+                             args.login_user, args.login_pass, budget)
+    # A fresh account is what makes a cross-user read unambiguous; without one we
+    # still sweep (unauthenticated object exposure is also a finding).
+    sess = _sess(auth)
+    findings, seen = [], set()
+
+    for tpl in tpls:
+        if budget[0] <= 0:
+            break
+        bodies = {}          # id -> (sig, resp)
+        secret_hit = None
+        for idv in _SWEEP_IDS:
+            if budget[0] <= 0:
+                break
+            url = _build_url(tpl, idv)
+            r = _get(sess, url, budget)
+            if not _substantive(r):
+                continue
+            m = _SECRET_RE.search(r.text or "")
+            if m and secret_hit is None:
+                secret_hit = (url, idv, m.group(0))
+            bodies[idv] = (hashlib.sha1(_norm(r.text).encode("utf-8", "replace")).hexdigest(), r)
+        if not bodies:
+            continue
+        sample_url = _build_url(tpl, next(iter(bodies)))
+        key = (tpl[1], tpl[2], sample_url.split("?")[0] if tpl[0] == "path" else sample_url)
+        if key in seen:
+            continue
+        distinct = {sig for sig, _r in bodies.values()}
+        # A zero-asset account reading a substantive object it never created is
+        # BOLA; several distinct records across ids strengthens it.
+        if secret_hit:
+            url, idv, sec = secret_hit
+            seen.add(key)
+            findings.append({
+                "type": "bola_object", "severity": "critical", "url": url, "param": "id",
+                "confirmed": True, "method": "GET",
+                "request_body": f"GET {url} as a freshly-registered account",
+                "response": f"object id {idv} readable by a non-owner; secret: {sec}",
+                "evidence": (f"a freshly-registered account (owns no data) read object "
+                             f"id {idv} at {url} and the response contained a secret "
+                             f"— broken object-level authorization; extracted: {sec}"),
+                "secret": sec,
+            })
+        elif auth and len(distinct) >= 2:
+            seen.add(key)
+            u1 = _build_url(tpl, next(iter(bodies)))
+            findings.append({
+                "type": "bola_object", "severity": "high", "url": u1, "param": "id",
+                "confirmed": True, "method": "GET",
+                "request_body": f"GET {u1} (and sibling ids) as a freshly-registered account",
+                "response": f"{len(distinct)} distinct per-id records readable by a non-owner",
+                "evidence": (f"a freshly-registered account (owns no data) read {len(distinct)} "
+                             f"distinct per-object records by enumerating ids on this endpoint "
+                             f"— broken object-level authorization (missing ownership check)"),
+            })
+
+    print(json.dumps({"findings": findings,
+                      "trace": [{"templates": len(tpls), "authenticated": bool(auth)}],
+                      "budget_used": 200 - budget[0]}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

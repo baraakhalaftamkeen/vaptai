@@ -120,11 +120,22 @@ def _parse_extras(s: str) -> dict:
     return out
 
 
+_SECRET_RE = re.compile(r"(?:flag|ctf|key|secret|token)\{[^}\r\n]{3,120}\}",
+                        re.IGNORECASE)
+
+
 def _classify(resp, baseline_len: int, baseline_markers: set) -> tuple[bool, str]:
-    """Classify a login response as success or failure."""
+    """Classify a login response as success or failure. On success, if the page
+    revealed a secret/flag (many bypass challenges echo it straight into the
+    authenticated response), capture it as proof of impact in the note."""
     body = (resp.text or "").lower()
     body_len = len(body)
     raw = resp.text or ""
+
+    def _ok(note):
+        m = _SECRET_RE.search(raw)
+        return True, (f"{note}; captured secret in response: {m.group(0)}"
+                      if m else note)
 
     # JSON / REST auth success: a session token or JWT in the response. A failed
     # login never returns one, so this is the strongest positive and is checked
@@ -137,11 +148,11 @@ def _classify(resp, baseline_len: int, baseline_markers: set) -> tuple[bool, str
             or ('"authentication"' in body and '"token"' in body)
             or (resp.status_code in (200, 201)
                 and '"token"' in body and '"error"' not in body)):
-        return True, "session token / JWT returned (auth success)"
+        return _ok("session token / JWT returned (auth success)")
 
     for m in _SUCCESS_MARKERS:
         if m in body and m not in baseline_markers:
-            return True, f"success marker '{m}' appeared"
+            return _ok(f"success marker '{m}' appeared")
 
     for m in _FAILURE_MARKERS:
         if m in body:
@@ -152,12 +163,12 @@ def _classify(resp, baseline_len: int, baseline_markers: set) -> tuple[bool, str
         if any(w in loc for w in ("login", "signin", "sign-in", "auth")):
             return False, "redirected back to login"
         if any(w in loc for w in ("dashboard", "admin", "home", "welcome", "index")):
-            return True, f"redirected to {loc}"
+            return _ok(f"redirected to {loc}")
 
     if resp.status_code == 200 and baseline_len > 0:
         ratio = body_len / baseline_len if baseline_len else 0
         if ratio > 1.3:
-            return True, f"body size increased significantly ({baseline_len}→{body_len})"
+            return _ok(f"body size increased significantly ({baseline_len}→{body_len})")
 
     return False, "no bypass indicator"
 

@@ -1119,6 +1119,41 @@ _SHIPPED_MASS_ASSIGN_PROBE_BIN = os.path.join(
     "workers", "bin", "vapt-mass-assign-probe",
 )
 
+_SHIPPED_BFLA_WRITE_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-bfla-write-probe",
+)
+
+_SHIPPED_HEADER_AUTH_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-header-auth-probe",
+)
+
+_SHIPPED_IMPACT_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-impact-probe",
+)
+
+_SHIPPED_AUTHZ_IDOR_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-authz-idor-probe",
+)
+
+_SHIPPED_MASS_UPDATE_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-mass-update-probe",
+)
+
+_SHIPPED_SQLI_EXTRACT_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-sqli-extract-probe",
+)
+
+_SHIPPED_SSTI_WIZARD_PROBE_BIN = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "workers", "bin", "vapt-ssti-wizard-probe",
+)
+
 _SHIPPED_NOSQL_BODY_PROBE_BIN = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
     "workers", "bin", "vapt-nosql-body-probe",
@@ -1297,6 +1332,242 @@ def _build_mass_assign_probe(args: dict) -> list[str]:
     if not kept:
         raise ValueError("mass_assign_probe: no in-scope urls to probe")
     cmd = [binary, "--target", target, "--urls", ",".join(kept)]
+    login_url = str(args.get("login_url", "")).strip()
+    if login_url and login_url.lower().startswith(("http://", "https://")):
+        _reject_option_like(login_url)
+        if urlparse(login_url).hostname == target:
+            cmd += ["--login-url", login_url]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_ssti_wizard_probe(args: dict) -> list[str]:
+    """Argv for the stateful multi-step SSTI extraction probe. `urls` supplies form/
+    wizard endpoints (it groups them by path prefix and walks each flow). In-scope
+    URLs only."""
+    binary = os.environ.get("VAPT_SSTI_WIZARD_PROBE_BIN", _SHIPPED_SSTI_WIZARD_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    urls_raw = str(args.get("urls", "")).strip()
+    if not urls_raw:
+        raise ValueError("ssti_wizard_probe needs comma-separated urls")
+    _reject_option_like(urls_raw)
+    kept = []
+    for u in urls_raw.split(","):
+        u = u.strip()
+        if u.lower().startswith(("http://", "https://")) and urlparse(u).hostname == target:
+            if u not in kept:
+                kept.append(u)
+        if len(kept) >= 60:
+            break
+    if not kept:
+        raise ValueError("ssti_wizard_probe: no in-scope urls to probe")
+    cmd = [binary, "--target", target, "--urls", ",".join(kept)]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_sqli_extract_probe(args: dict) -> list[str]:
+    """Argv for the error-based SQLi data-extraction + credential-reuse probe.
+    `urls` supplies param-bearing endpoints; `login_urls` optional candidates for
+    credential reuse (it also derives login/admin ones from `urls`). SELECT-only
+    error payloads; in-scope URLs only."""
+    binary = os.environ.get("VAPT_SQLI_EXTRACT_PROBE_BIN", _SHIPPED_SQLI_EXTRACT_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    urls_raw = str(args.get("urls", "")).strip()
+    if not urls_raw:
+        raise ValueError("sqli_extract_probe needs comma-separated urls")
+    _reject_option_like(urls_raw)
+    kept = []
+    for u in urls_raw.split(","):
+        u = u.strip()
+        if u.lower().startswith(("http://", "https://")) and urlparse(u).hostname == target:
+            if u not in kept:
+                kept.append(u)
+        if len(kept) >= 60:
+            break
+    if not kept:
+        raise ValueError("sqli_extract_probe: no in-scope urls to probe")
+    cmd = [binary, "--target", target, "--urls", ",".join(kept)]
+    lu_raw = str(args.get("login_urls", "")).strip()
+    if lu_raw:
+        _reject_option_like(lu_raw)
+        lus = [u.strip() for u in lu_raw.split(",")
+               if u.strip().lower().startswith(("http://", "https://"))
+               and urlparse(u.strip()).hostname == target]
+        if lus:
+            cmd += ["--login-urls", ",".join(lus[:8])]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_mass_update_probe(args: dict) -> list[str]:
+    """Argv for the mass-assignment-on-update probe. Authenticates (self-register
+    or supplied creds), then submits privileged fields to update/edit endpoints
+    and confirms an escalation effect. Needs login_url; in-scope URLs only."""
+    binary = os.environ.get("VAPT_MASS_UPDATE_PROBE_BIN", _SHIPPED_MASS_UPDATE_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    login_url = str(args.get("login_url", "")).strip()
+    if not login_url or not login_url.lower().startswith(("http://", "https://")) \
+            or urlparse(login_url).hostname != target:
+        raise ValueError("mass_update_probe needs an in-scope login_url")
+    _reject_option_like(login_url)
+    urls_raw = str(args.get("urls", "")).strip()
+    if not urls_raw:
+        raise ValueError("mass_update_probe needs comma-separated urls")
+    _reject_option_like(urls_raw)
+    kept = []
+    for u in urls_raw.split(","):
+        u = u.strip()
+        if u.lower().startswith(("http://", "https://")) and urlparse(u).hostname == target:
+            if u not in kept:
+                kept.append(u)
+        if len(kept) >= 60:
+            break
+    if not kept:
+        raise ValueError("mass_update_probe: no in-scope urls to probe")
+    cmd = [binary, "--target", target, "--login-url", login_url, "--urls", ",".join(kept)]
+    reg = str(args.get("register_url", "")).strip()
+    if reg and reg.lower().startswith(("http://", "https://")) and urlparse(reg).hostname == target:
+        _reject_option_like(reg)
+        cmd += ["--register-url", reg]
+    for opt, key in (("--login-user", "login_user"), ("--login-pass", "login_pass")):
+        v = str(args.get(key, "")).strip()
+        if v:
+            _reject_option_like(v)
+            cmd += [opt, v]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_authz_idor_probe(args: dict) -> list[str]:
+    """Argv for the authenticated zero-asset IDOR probe. Self-registers a fresh
+    account (via register_url/login_url) and enumerates object ids on `urls`;
+    optional login_user/login_pass let it use recon-detected creds when open
+    registration is absent. GET-only, read-only, in-scope URLs only."""
+    binary = os.environ.get("VAPT_AUTHZ_IDOR_PROBE_BIN", _SHIPPED_AUTHZ_IDOR_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    urls_raw = str(args.get("urls", "")).strip()
+    if not urls_raw:
+        raise ValueError("authz_idor_probe needs comma-separated urls")
+    _reject_option_like(urls_raw)
+    kept: list[str] = []
+    for u in urls_raw.split(","):
+        u = u.strip()
+        if u.lower().startswith(("http://", "https://")) and urlparse(u).hostname == target:
+            if u not in kept:
+                kept.append(u)
+        if len(kept) >= 60:
+            break
+    if not kept:
+        raise ValueError("authz_idor_probe: no in-scope urls to probe")
+    cmd = [binary, "--target", target, "--urls", ",".join(kept)]
+    for opt, key in (("--register-url", "register_url"), ("--login-url", "login_url")):
+        v = str(args.get(key, "")).strip()
+        if v and v.lower().startswith(("http://", "https://")) and urlparse(v).hostname == target:
+            _reject_option_like(v)
+            cmd += [opt, v]
+    for opt, key in (("--login-user", "login_user"), ("--login-pass", "login_pass")):
+        v = str(args.get(key, "")).strip()
+        if v:
+            _reject_option_like(v)
+            cmd += [opt, v]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_impact_probe(args: dict) -> list[str]:
+    """Argv for the proof-of-impact extraction probe. `urls` is the discovered
+    surface (param'd endpoints preferred). Sends exploit payloads whose success
+    oracle is a secret/flag in the response. In-scope URLs only."""
+    binary = os.environ.get("VAPT_IMPACT_PROBE_BIN", _SHIPPED_IMPACT_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    urls_raw = str(args.get("urls", "")).strip()
+    if not urls_raw:
+        raise ValueError("impact_probe needs comma-separated urls")
+    _reject_option_like(urls_raw)
+    kept: list[str] = []
+    for u in urls_raw.split(","):
+        u = u.strip()
+        if u.lower().startswith(("http://", "https://")) and urlparse(u).hostname == target:
+            if u not in kept:
+                kept.append(u)
+        if len(kept) >= 60:
+            break
+    if not kept:
+        raise ValueError("impact_probe: no in-scope urls to probe")
+    cmd = [binary, "--target", target, "--urls", ",".join(kept)]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_header_auth_probe(args: dict) -> list[str]:
+    """Argv for the trusted identity/role header probe. `urls` is the discovered
+    surface (it also adds conventional authenticated paths itself). GET-only,
+    read-only, in-scope URLs only."""
+    binary = os.environ.get("VAPT_HEADER_AUTH_PROBE_BIN", _SHIPPED_HEADER_AUTH_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    urls_raw = str(args.get("urls", "")).strip()
+    if not urls_raw:
+        raise ValueError("header_auth_probe needs comma-separated urls")
+    _reject_option_like(urls_raw)
+    kept: list[str] = []
+    for u in urls_raw.split(","):
+        u = u.strip()
+        if u.lower().startswith(("http://", "https://")) and urlparse(u).hostname == target:
+            if u not in kept:
+                kept.append(u)
+        if len(kept) >= 60:
+            break
+    if not kept:
+        raise ValueError("header_auth_probe: no in-scope urls to probe")
+    cmd = [binary, "--target", target, "--urls", ",".join(kept)]
+    if bool(args.get("insecure")):
+        cmd.append("--insecure")
+    return cmd
+
+
+def _build_bfla_write_probe(args: dict) -> list[str]:
+    """Argv for the BFLA cross-user write probe. It self-provisions two throwaway
+    accounts it owns (via `register_url`), logs both in (via `login_url`) and tries
+    writing one account's objects as the other. `urls` supplies templated per-user
+    object paths from recon. All URLs in-scope only; needs register+login URLs."""
+    binary = os.environ.get("VAPT_BFLA_WRITE_PROBE_BIN", _SHIPPED_BFLA_WRITE_PROBE_BIN)
+    target = _valid_host(str(args["target"]))
+    reg_url = str(args.get("register_url", "")).strip()
+    login_url = str(args.get("login_url", "")).strip()
+    if not reg_url or not login_url:
+        raise ValueError("bfla_write_probe needs register_url and login_url")
+    _reject_option_like(reg_url)
+    _reject_option_like(login_url)
+    # register_url may be a comma-separated candidate list; keep in-scope entries.
+    reg_kept = [u.strip() for u in reg_url.split(",")
+                if u.strip().lower().startswith(("http://", "https://"))
+                and urlparse(u.strip()).hostname == target]
+    if not reg_kept:
+        raise ValueError("bfla_write_probe: no in-scope register url")
+    if not login_url.lower().startswith(("http://", "https://")) or urlparse(login_url).hostname != target:
+        raise ValueError("bfla_write_probe: login url out of scope")
+    cmd = [binary, "--target", target, "--register-url", ",".join(reg_kept[:5]),
+           "--login-url", login_url]
+    urls_raw = str(args.get("urls", "")).strip()
+    if urls_raw:
+        _reject_option_like(urls_raw)
+        kept: list[str] = []
+        for u in urls_raw.split(","):
+            u = u.strip()
+            if u.lower().startswith(("http://", "https://")) and urlparse(u).hostname == target:
+                if u not in kept:
+                    kept.append(u)
+            if len(kept) >= 60:
+                break
+        if kept:
+            cmd += ["--urls", ",".join(kept)]
     if bool(args.get("insecure")):
         cmd.append("--insecure")
     return cmd
@@ -3243,6 +3514,131 @@ REGISTRY.register(
         description="Mass-assignment / privilege-escalation probe — baseline vs "
                     "escalated create on register endpoints, confirms attacker-set "
                     "privileged fields (role/isAdmin/…). Requires approval.",
+    )
+)
+# ssti_wizard_probe: stateful multi-step SSTI extraction. Walks form flows in a
+# session, submitting a valid single-engine payload per walk, and captures the
+# rendered secret from a later step. Normalizer: shared {findings,trace}.
+REGISTRY.register(
+    ToolSpec(
+        id="ssti_wizard_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_ssti_wizard_probe,
+        timeout_s=150,
+        description="Stateful multi-step SSTI extraction probe — walks form/wizard "
+                    "flows and captures a secret rendered from a template payload "
+                    "stored in an earlier step (sink reached only via the flow). "
+                    "Requires approval.",
+    )
+)
+# sqli_extract_probe: error-based SQLi data extraction + credential reuse. Dumps
+# credentials through the DB error channel, then reuses them to log in and read
+# protected content. SELECT-only. Normalizer: shared {findings,trace}.
+REGISTRY.register(
+    ToolSpec(
+        id="sqli_extract_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_sqli_extract_probe,
+        timeout_s=180,
+        description="Error-based SQLi data-extraction + credential-reuse probe — "
+                    "dumps credentials via the DB error channel (extractvalue/"
+                    "updatexml) and reuses them to authenticate and read protected "
+                    "content. SELECT-only, read-only. Requires approval.",
+    )
+)
+# mass_update_probe: mass-assignment on an authenticated UPDATE/edit endpoint
+# (privileged field the UI never exposes). Only escalates the probe's own object.
+# Normalizer: shared {findings,trace}.
+REGISTRY.register(
+    ToolSpec(
+        id="mass_update_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_mass_update_probe,
+        timeout_s=150,
+        description="Mass-assignment-on-update probe — authenticates, submits "
+                    "attacker-set privileged fields (level/role/is_admin/premium) "
+                    "to update endpoints, and confirms escalation (own object "
+                    "only). Requires approval.",
+    )
+)
+# authz_idor_probe: authenticated zero-asset IDOR. Self-registers a fresh account
+# that owns nothing, then reads sibling object ids — any record it can read belongs
+# to another principal. GET-only, read-only. Normalizer: shared {findings,trace}.
+REGISTRY.register(
+    ToolSpec(
+        id="authz_idor_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_authz_idor_probe,
+        timeout_s=150,
+        description="Authenticated zero-asset IDOR probe — self-registers a fresh "
+                    "account and enumerates object ids; any pre-existing record it "
+                    "can read is broken object-level authorization. GET-only, "
+                    "read-only. Requires approval.",
+    )
+)
+# impact_probe: proof-of-impact extraction — drives SSTI/SSRF/LFI/cmd-injection/
+# direct-exposure with a secret/flag oracle to turn a confirmed-shaped weakness
+# into extracted evidence. Normalizer: shared {findings,trace}.
+REGISTRY.register(
+    ToolSpec(
+        id="impact_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_impact_probe,
+        timeout_s=180,
+        description="Proof-of-impact extraction probe — exploits SSTI/SSRF/LFI/"
+                    "command-injection/direct-exposure with a flag/secret success "
+                    "oracle and captures the extracted secret. Requires approval.",
+    )
+)
+# header_auth_probe: trusted identity/role request-header auth bypass & header IDOR
+# (X-UserId/X-Remote-User/X-Role/…). GET-only, read-only. Normalizer: shared shape.
+REGISTRY.register(
+    ToolSpec(
+        id="header_auth_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_header_auth_probe,
+        timeout_s=150,
+        description="Trusted identity/role header probe — detects auth bypass and "
+                    "horizontal IDOR when the app derives identity/role from a "
+                    "client-controlled header (X-UserId, X-Remote-User, X-Role, …). "
+                    "GET-only, read-only. Requires approval.",
+    )
+)
+# bfla_write_probe: broken object-level authorization on writes. Self-provisions
+# two throwaway accounts it owns, then as A writes B's password/profile and
+# confirms a real cross-user effect (victim login / object readback). Only touches
+# the probe's own accounts. Normalizer: shared {findings,trace}.
+REGISTRY.register(
+    ToolSpec(
+        id="bfla_write_probe",
+        version="1.0",
+        policy_class=PolicyClass.P2_INTRUSIVE,
+        allowed_agents=[AgentRole.SCAN, AgentRole.VALIDATE],
+        supported_modes=["black_box", "gray_box", "white_box"],
+        build_argv=_build_bfla_write_probe,
+        timeout_s=150,
+        description="BFLA cross-user write probe — creates two accounts it owns and "
+                    "confirms one can change the other's password/profile (broken "
+                    "object-level authorization). Only touches its own accounts. "
+                    "Requires approval.",
     )
 )
 # nosql_body_probe: NoSQL operator injection on REST path ids + JSON write bodies

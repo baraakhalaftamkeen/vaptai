@@ -35,7 +35,8 @@ _TOOL_PREFIXES = (
     "rest_bola_probe", "mass_assign_probe", "jwt_forge_probe", "api_exposure_probe",
     "sensitive_file_probe", "auth_takeover_probe", "domxss_verify_probe",
     "nosql_body_probe", "url_fetch_probe", "yaml_deser_probe", "xxe_probe",
-    "stored_xss_verify_probe", "dep_audit_probe",
+    "stored_xss_verify_probe", "dep_audit_probe", "bfla_write_probe",
+    "header_auth_probe", "impact_probe", "authz_idor_probe", "mass_update_probe", "sqli_extract_probe", "ssti_wizard_probe",
 )
 
 # severity: calibrated default. Use the LOWEST honest rating — enrichment/validate can
@@ -429,6 +430,29 @@ CATALOG: dict[str, dict] = {
                           "client-supplied privileged attributes (role, isAdmin, owner, price).",
         "cwe": ["CWE-915"], "owasp": ["OWASP API3:2023", "OWASP A08:2021"],
     },
+    "trusted_auth_header": {
+        "severity": "high",
+        "title": "Trusted identity/role request header — authorization bypass",
+        "description": "The application derives the authenticated identity or role from a "
+                       "client-controlled request header (e.g. X-UserId, X-Remote-User, X-Role) "
+                       "instead of from the session/token, so an attacker can set or change that "
+                       "header to impersonate another user or elevate privilege.",
+        "recommendation": "Never derive identity or authorization from client-supplied headers. "
+                          "Establish the principal from the authenticated session/token server-side, "
+                          "and strip inbound X-User*/X-Role/X-Remote-User headers at the edge proxy.",
+        "cwe": ["CWE-290", "CWE-639"], "owasp": ["OWASP API1:2023", "OWASP A01:2021"],
+    },
+    "bfla_cross_user_write": {
+        "severity": "critical",
+        "title": "Broken object-level authorization — cross-user write (account takeover)",
+        "description": "A write endpoint authenticates the caller but does not check that the target "
+                       "object belongs to them, so one authenticated user can modify another user's "
+                       "object — for example change another account's password and take it over.",
+        "recommendation": "Enforce an ownership check on every object write: the authenticated "
+                          "principal must own (or be explicitly authorized for) the object identified "
+                          "in the path/body. Do not derive the target identity from client input.",
+        "cwe": ["CWE-639"], "owasp": ["OWASP API1:2023", "OWASP A01:2021"],
+    },
 
     # --- Authentication (auth_bypass_probe / auth_takeover_probe) -------------------
     "auth_bypass": {
@@ -448,6 +472,17 @@ CATALOG: dict[str, dict] = {
         "recommendation": "Use parameterized queries for authentication; never build the login query by "
                           "string concatenation. Add WAF/rate-limiting as defense in depth.",
         "cwe": ["CWE-89", "CWE-287"], "owasp": ["OWASP A03:2021", "OWASP A07:2021"],
+    },
+    "sql_injection": {
+        "severity": "critical",
+        "title": "SQL injection (data exfiltration)",
+        "description": "User input is concatenated into a SQL query, letting an attacker read arbitrary "
+                       "database contents — here the database error channel (error-based injection) was "
+                       "used to exfiltrate stored credentials, which were then reused to authenticate.",
+        "recommendation": "Use parameterized queries / prepared statements everywhere; never concatenate "
+                          "user input into SQL. Disable detailed DB error output in production, and store "
+                          "credentials only as salted hashes.",
+        "cwe": ["CWE-89"], "owasp": ["OWASP A03:2021"],
     },
     "password_change_without_current": {
         "severity": "high",
@@ -576,6 +611,27 @@ CATALOG: dict[str, dict] = {
         "cwe": ["CWE-98", "CWE-73"], "owasp": ["OWASP A10:2021", "OWASP A03:2021"],
     },
     "lfi_file_scheme": {"alias": "lfi"},
+    "ssti": {
+        "severity": "critical",
+        "title": "Server-side template injection (SSTI)",
+        "description": "User input is embedded into a server-side template that is then rendered, "
+                       "so template expressions supplied by the client are evaluated — leaking "
+                       "application secrets/context and, in most engines, escalating to arbitrary "
+                       "code execution on the server.",
+        "recommendation": "Never build templates from user input. Render fixed templates and pass "
+                          "user data only as bound context variables; sandbox the template engine "
+                          "and disable dangerous globals.",
+        "cwe": ["CWE-1336", "CWE-94"], "owasp": ["OWASP A03:2021"],
+    },
+    "command_injection": {
+        "severity": "critical",
+        "title": "OS command injection",
+        "description": "User input reaches an OS shell command without neutralization, letting an "
+                       "attacker run arbitrary commands on the host.",
+        "recommendation": "Avoid invoking a shell with user input; use parameterized process APIs "
+                          "with an argument vector, and validate against a strict allow-list.",
+        "cwe": ["CWE-78"], "owasp": ["OWASP A03:2021"],
+    },
     "ssrf_lfi_surface": {
         "severity": "medium",
         "title": "Server-side URL fetch without scheme/host validation (SSRF/LFI surface)",
@@ -737,6 +793,62 @@ _TYPE_CVSS_REPRO: dict[str, dict] = {
             "Log in as that account and confirm it has administrative access.",
         ],
     },
+    "sql_injection": {
+        "cvss": 9.8, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+        "reproduce": [
+            "Inject an error-based payload into {param}, e.g. "
+            "`' AND extractvalue(1,concat(0x7e,(SELECT password FROM admins LIMIT 1)))-- -`.",
+            "Read the leaked value from the database error in the response "
+            "(\"XPATH syntax error: '~<data>'\").",
+            "Repeat to recover the username, then reuse the recovered credentials to "
+            "log in to the privileged area and read the protected content.",
+        ],
+    },
+    "ssti": {
+        "cvss": 9.8, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+        "reproduce": [
+            "Submit a template expression in {param}, e.g. `{{7*7}}` and confirm the "
+            "response contains `49` (the expression was evaluated server-side).",
+            "Escalate to read application context/secrets, e.g. `{{config}}` / `{{flag}}`, "
+            "or to code execution: "
+            "`{{ cycler.__init__.__globals__.os.popen('id').read() }}` (Jinja2).",
+            "Capture the returned secret/command output as proof.",
+        ],
+    },
+    "command_injection": {
+        "cvss": 9.8, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+        "reproduce": [
+            "Append a shell metacharacter + command to {param}, e.g. `127.0.0.1;id` or "
+            "`$(cat /flag)`.",
+            "Confirm the command output (e.g. uid=, or the flag contents) appears in the "
+            "response — the input reached an OS shell.",
+        ],
+    },
+    "trusted_auth_header": {
+        "cvss": 8.1, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
+        "reproduce": [
+            "Send a baseline request to {url} with no special headers and note the "
+            "response (often a redirect to login, 401/403, or your own data).",
+            "Replay the request adding an identity header, e.g. `X-UserId: 1` (also try "
+            "X-Remote-User, X-User, X-Role: admin).",
+            "Observe the app treats the header as the authenticated identity/role — it "
+            "returns another user's data, grants access without a session, or echoes an "
+            "identity error that tracks the supplied value.",
+            "Change the header value to enumerate other principals / reach privileged data.",
+        ],
+    },
+    "bfla_cross_user_write": {
+        "cvss": 9.8, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H",
+        "reproduce": [
+            "Register two accounts you control, A and B, and log in as A to obtain A's "
+            "token/session.",
+            "As A, send the write to B's object — e.g. PUT {url} with B's identifier in "
+            "the path and body {\"password\": \"AttackerPick1!\"} — using A's token.",
+            "Observe the write is accepted (HTTP 2xx) even though the object belongs to B.",
+            "Confirm takeover: log in as B with the attacker-chosen password and succeed "
+            "— A changed B's credentials with no ownership check.",
+        ],
+    },
     "bola_write": {
         "cvss": 9.1, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N",
         "reproduce": [
@@ -877,6 +989,16 @@ _TYPE_POC: dict[str, dict] = {
                          "body": '{"email": "\' OR 1=1--", "password": "x"}'},
     "mass_assignment": {"method": "POST", "content_type": "application/json",
                         "body": '{"email": "attacker@test.local", "password": "Passw0rd!", "role": "admin"}'},
+    "trusted_auth_header": {"method": "GET",
+                            "headers": ["X-UserId: 1", "X-Remote-User: admin", "X-Role: admin"]},
+    "sql_injection": {"method": "GET",
+                      "body": "param=' AND extractvalue(1,concat(0x7e,(SELECT password FROM admins LIMIT 1)))-- -"},
+    "ssti": {"method": "GET", "body": "param={{7*7}} then {{config}} / "
+             "{{cycler.__init__.__globals__.os.popen('id').read()}}"},
+    "command_injection": {"method": "GET", "body": "param=127.0.0.1;id"},
+    "bfla_cross_user_write": {"method": "PUT", "content_type": "application/json",
+                              "body": '{"password": "AttackerPick1!"}',
+                              "headers": ["Authorization: Bearer <attacker-user-A-token>"]},
     "bola_write": {"method": "PUT", "content_type": "application/json",
                    "body": '{"quantity": 99}',
                    "headers": ["Authorization: Bearer <low-privilege-user-token>"]},

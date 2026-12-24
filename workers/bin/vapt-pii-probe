@@ -211,9 +211,14 @@ def main() -> int:
                                  "note": "code/i18n asset — value/hash heuristics skipped"})
 
         for pattern_id, pattern_name, pattern_re, severity in _PII_PATTERNS:
-            # The password-hash heuristic is too noisy against minified code;
-            # restrict it to document/data responses.
-            if is_code and pattern_id == "password_hash":
+            # The password-hash AND generic api-key/secret heuristics are too noisy
+            # against minified code/i18n assets: bundles are full of `token=`/
+            # `key=`/`accessToken:` variable names that match but are not leaked
+            # secrets (observed flagging crAPI's main.*.js). Restrict both to
+            # document/data responses. High-signal patterns (private key material,
+            # AWS AKIA keys, SSN/credit-card) still run everywhere — a real key
+            # leaked into a bundle is worth flagging.
+            if is_code and pattern_id in ("password_hash", "generic_secret"):
                 continue
             matches = list(pattern_re.finditer(body))
             if not matches:
