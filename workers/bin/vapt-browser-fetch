@@ -21,11 +21,41 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import signal
 import sys
 import time
 
-_NAV_TIMEOUT_MS = 20_000
+_NAV_TIMEOUT_MS = 15_000
 _MAX_HTML = 1 * 1024 * 1024  # 1 MB
+
+# Hard wall-clock budget for the whole fetch (including any crawl). Kept safely
+# under the broker's subprocess timeout for this tool so the script exits CLEANLY
+# — running its `finally: browser.close()` — instead of being killed mid-crawl and
+# leaking the headless Chromium. Tunable via env.
+_TOTAL_BUDGET_S = float(os.environ.get("VAPT_BROWSER_FETCH_BUDGET_S", "80"))
+
+# Live Playwright handles so a SIGTERM (the broker's grace signal before SIGKILL)
+# can still tear down the browser rather than orphaning Chromium.
+_LIVE: "dict[str, object]" = {"browser": None, "pw": None}
+
+
+def _term_handler(signum, frame):  # noqa: ANN001
+    """On SIGTERM: best-effort close the browser, then exit. Prevents a leaked
+    Chromium subtree when the broker signals a timeout."""
+    browser = _LIVE.get("browser")
+    if browser is not None:
+        try:
+            browser.close()
+        except Exception:
+            pass
+    pw = _LIVE.get("pw")
+    if pw is not None:
+        try:
+            pw.stop()
+        except Exception:
+            pass
+    os._exit(0)
 
 
 def _same_host(u: str, host: str) -> bool:
@@ -66,12 +96,15 @@ def _fetch(url: str, wait_ms: int, *, auth_token: str = "", auth_storage_key: st
             return
         endpoints["%s %s" % (method.upper(), u)] = u
 
+    deadline = t0 + _TOTAL_BUDGET_S
     with sync_playwright() as p:
+        _LIVE["pw"] = p
         browser = p.chromium.launch(
             headless=True,
             args=["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
                   "--disable-extensions", "--disable-background-networking"],
         )
+        _LIVE["browser"] = browser
         try:
             context = browser.new_context(
                 user_agent="vapt-browser-fetch/1.0 (authorized assessment)",
@@ -136,6 +169,11 @@ def _fetch(url: str, wait_ms: int, *, auth_token: str = "", auth_storage_key: st
                 for href in hrefs:
                     if len([x for x in seen_nav if x]) > crawl_links:
                         break
+                    # Stop crawling once the wall-clock budget is nearly spent, so the
+                    # script returns and tears the browser down cleanly instead of being
+                    # killed mid-navigation (which would orphan Chromium).
+                    if time.monotonic() > deadline - 3:
+                        break
                     if not _same_host(href, host) or href in seen_nav:
                         continue
                     seen_nav.add(href)
@@ -157,10 +195,17 @@ def _fetch(url: str, wait_ms: int, *, auth_token: str = "", auth_storage_key: st
                     "endpoints": sorted(endpoints.values()),
                     "elapsed_s": round(time.monotonic() - t0, 3)}
         finally:
+            _LIVE["browser"] = None
+            _LIVE["pw"] = None
             browser.close()
 
 
 def main():
+    # Reap the browser on the broker's SIGTERM (its grace signal before SIGKILL).
+    try:
+        signal.signal(signal.SIGTERM, _term_handler)
+    except (ValueError, OSError):
+        pass  # not main thread / unsupported — broker's process-group SIGKILL still reaps
     parser = argparse.ArgumentParser(description="Headless browser fetch")
     parser.add_argument("--url", required=True, help="URL to fetch")
     parser.add_argument("--wait-ms", type=int, default=2000,

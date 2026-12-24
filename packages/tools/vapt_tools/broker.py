@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
+import signal
 import subprocess
 from datetime import UTC, datetime
 
@@ -17,6 +19,47 @@ from vapt_domain.schemas import ToolResult
 
 from . import throttle
 from .registry import ToolRegistry, ToolSpec
+
+# Grace window between SIGTERM and SIGKILL when reaping a timed-out tool. We've
+# already waited the full tool timeout, so this is short — just enough for a
+# well-behaved tool (Playwright, a chromedp-based Go tool like dalfox) to catch
+# the term signal and close its headless browser cleanly via CDP. Tunable.
+_GROUP_TERM_GRACE_S = int(os.environ.get("VAPT_TOOL_TERM_GRACE_SECONDS", "5"))
+
+
+def _reap_process_group(proc: "subprocess.Popen") -> None:
+    """Tear down a tool's ENTIRE process group — SIGTERM, short grace, then SIGKILL.
+
+    Tools such as ``dalfox``, ``katana -headless`` and ``vapt_browser_fetch``
+    (Playwright) spawn a headless-Chrome subtree. ``subprocess.run``'s timeout
+    path kills only the direct child, so Chrome is reparented to init and leaks
+    ~200 MB forever (observed: ~90 orphaned trees, 8.7 GB, OOM-killing the
+    worker). Signalling the whole process group reaps the subtree.
+
+    SIGTERM-first gives the tool a chance to close its browser via the DevTools
+    protocol (the only way to reap an AppArmor-confined snap Chromium, which the
+    unconfined worker cannot signal directly); SIGKILL is the backstop."""
+    try:
+        pgid = os.getpgid(proc.pid)
+    except (ProcessLookupError, OSError):
+        pgid = None
+
+    def _sig(signum: int) -> None:
+        try:
+            if pgid is not None:
+                os.killpg(pgid, signum)
+            else:  # group lookup failed — fall back to the direct child
+                proc.send_signal(signum)
+        except (ProcessLookupError, OSError):
+            pass
+
+    _sig(signal.SIGTERM)
+    try:
+        proc.wait(timeout=_GROUP_TERM_GRACE_S)
+        return  # exited on SIGTERM — nothing left to kill
+    except subprocess.TimeoutExpired:
+        pass
+    _sig(signal.SIGKILL)
 
 # How much of a tool's stdout to keep for the result normalizer to parse. Tools that emit a
 # machine-readable report (e.g. wapiti `-f json`, nuclei/semgrep JSON) write the WHOLE document
@@ -111,18 +154,34 @@ class ToolBroker:
         # Clock the wall-time of just the subprocess so the throttle's "heavy tool" heuristic
         # is based on the tool's own duration, not the pre-run housekeeping.
         proc_started = datetime.now(UTC)
+        # Run the tool as the leader of its OWN process group (start_new_session=True)
+        # so a timeout can reap the WHOLE subtree, not just the direct child. Without
+        # this, a tool that spawns a headless browser (Playwright / chromedp) leaks
+        # that browser on timeout — it is reparented to init and never cleaned up.
+        proc = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            # No controlling stdin: a tool that tries to prompt (e.g. a sudo password)
+            # gets EOF and fails fast instead of hanging the worker on the terminal.
+            stdin=subprocess.DEVNULL,
+            text=True,
+            shell=False,  # never a shell
+            start_new_session=True,
+        )
         try:
-            proc = subprocess.run(
-                argv,
-                capture_output=True,
-                text=True,
-                timeout=spec.timeout_s,
-                shell=False,  # never a shell
-                check=False,
-                # No controlling stdin: a tool that tries to prompt (e.g. a sudo password)
-                # gets EOF and fails fast instead of hanging the worker on the terminal.
-                stdin=subprocess.DEVNULL,
-            )
+            try:
+                stdout, stderr = proc.communicate(timeout=spec.timeout_s)
+            except subprocess.TimeoutExpired:
+                # Reap the entire group (browser subtree included), then surface the
+                # timeout to the existing handler below.
+                _reap_process_group(proc)
+                try:
+                    proc.communicate(timeout=_GROUP_TERM_GRACE_S)
+                except Exception:
+                    pass
+                raise
+            proc = subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
             finished = datetime.now(UTC)
             clipped, truncated, full_len = _clip_output(proc.stdout, _STDOUT_PARSE_CAP)
             obs = {"stdout": clipped, "stderr": (proc.stderr or "")[:_STDERR_CAP]}
