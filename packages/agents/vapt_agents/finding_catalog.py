@@ -484,6 +484,26 @@ CATALOG: dict[str, dict] = {
                           "credentials only as salted hashes.",
         "cwe": ["CWE-89"], "owasp": ["OWASP A03:2021"],
     },
+    # vapt-web-probe emits technique-specific SQLi classes; alias them to the
+    # generic SQL-injection entry so they get a clean title/CVSS/remediation.
+    "sqli_boolean": {"alias": "sql_injection"},
+    "sqli_error":   {"alias": "sql_injection"},
+    "sqli_time":    {"alias": "sql_injection"},
+    # The probe's OS-command-injection class is `cmd_injection`; the catalog key
+    # is `command_injection`. Alias so the finding resolves instead of falling back
+    # to a de-slugged title with no CVSS/remediation.
+    "cmd_injection": {"alias": "command_injection"},
+    "reflected_xss": {
+        "severity": "high",
+        "title": "Reflected cross-site scripting (XSS)",
+        "description": "User input is reflected into the HTML response without contextual "
+                       "output-encoding, so an attacker-crafted link executes script in the "
+                       "victim's session (cookie theft, action-on-behalf, UI redress).",
+        "recommendation": "Context-encode all user input on output (HTML/attr/JS/URL), set a "
+                          "restrictive Content-Security-Policy, and prefer framework auto-escaping.",
+        "cwe": ["CWE-79"], "owasp": ["OWASP A03:2021"],
+    },
+    "xss_reflected": {"alias": "reflected_xss"},
     "password_change_without_current": {
         "severity": "high",
         "title": "Password change without current password (account takeover)",
@@ -804,6 +824,16 @@ _TYPE_CVSS_REPRO: dict[str, dict] = {
             "log in to the privileged area and read the protected content.",
         ],
     },
+    "reflected_xss": {
+        "cvss": 6.1, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N",
+        "reproduce": [
+            "Request the URL with a script payload in {param}, e.g. "
+            "`?{param}=<script>alert(document.domain)</script>` (or an `<img src=x onerror=...>` "
+            "variant for attribute/HTML contexts).",
+            "Observe the payload reflected UNENCODED in the HTML response and executed by the browser.",
+            "Deliver the crafted link to a victim to run script in their authenticated session.",
+        ],
+    },
     "ssti": {
         "cvss": 9.8, "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
         "reproduce": [
@@ -974,8 +1004,16 @@ _TYPE_CVSS_REPRO: dict[str, dict] = {
 
 
 def cvss_repro(ftype: str) -> dict:
-    """CVSS (score + vector) and concrete reproduce steps for a finding type, or {}."""
-    return _TYPE_CVSS_REPRO.get(ftype or "", {})
+    """CVSS (score + vector) and concrete reproduce steps for a finding type, or {}.
+    Follows a one-level catalog alias (e.g. sqli_boolean -> sql_injection) so the
+    technique-specific probe classes inherit the generic type's CVSS/repro."""
+    direct = _TYPE_CVSS_REPRO.get(ftype or "", {})
+    if direct:
+        return direct
+    entry = CATALOG.get(ftype or "")
+    if isinstance(entry, dict) and "alias" in entry:
+        return _TYPE_CVSS_REPRO.get(entry["alias"], {})
+    return {}
 
 
 # Per-type proof-of-concept HTTP request: the exact method/body/headers to send

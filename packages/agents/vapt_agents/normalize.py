@@ -1227,11 +1227,24 @@ _WEB_PROBE_TITLE = {
     "xxe":               "XXE confirmed",
     "cmd_injection":     "OS command injection confirmed",
     "crlf":              "CRLF/header injection confirmed",
+    # Injection + XSS classes the probe has always detected but which used to be
+    # SILENTLY DROPPED here: any type not in this map is skipped at normalization
+    # (line ~1628), so every web_param_probe SQLi/XSS/SSTI hit was discarded before
+    # it could become a finding (OWASP Juice Shop run f5209a9d: the search + login
+    # SQLi were probed, matched, and thrown away here). Registered now.
+    "sqli_auth_bypass":  "SQL injection authentication bypass confirmed",
+    "sqli_error":        "SQL injection (error-based) confirmed",
+    "sqli_boolean":      "SQL injection (boolean-blind) confirmed",
+    "sqli_time":         "SQL injection (time-based blind) confirmed",
+    "ssti":              "Server-side template injection confirmed",
+    "xss_reflected":     "Reflected XSS confirmed",
 }
 _WEB_PROBE_SEV_FALLBACK = {
     "open_redirect": "medium", "path_traversal": "high", "ssrf_localhost": "high",
     "sensitive_content": "high", "xxe": "high",
     "cmd_injection": "critical", "crlf": "medium",
+    "sqli_auth_bypass": "critical", "sqli_error": "high", "sqli_boolean": "high",
+    "sqli_time": "critical", "ssti": "critical", "xss_reflected": "high",
 }
 
 

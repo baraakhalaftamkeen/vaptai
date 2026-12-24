@@ -98,6 +98,32 @@ def test_normalizer_rejects_unknown_class_and_bad_sev():
     assert obs[0].severity == "high"
 
 
+def test_normalizer_keeps_injection_and_xss_classes():
+    """Regression: the probe's SQLi / XSS / SSTI classes must NOT be dropped by the
+    normalizer. They were absent from `_WEB_PROBE_TITLE`, so every web_param_probe
+    SQLi/XSS/SSTI hit was silently discarded before becoming a finding (OWASP Juice
+    Shop run f5209a9d: the login + search SQLi were probed, matched, then thrown away
+    here). Each class must now survive with its expected severity."""
+    expected = {
+        "sqli_auth_bypass": "critical",
+        "sqli_error": "high",
+        "sqli_boolean": "high",
+        "sqli_time": "critical",
+        "ssti": "critical",
+        "xss_reflected": "high",
+    }
+    out = json.dumps({"findings": [
+        {"type": cls, "severity": sev, "url": "http://h/x", "param": "q",
+         "evidence": f"{cls} proof", "confirmed": True}
+        for cls, sev in expected.items()
+    ]})
+    obs = normalize("web_param_probe", [{"stdout": out}])
+    got = {o.detail.get("class"): o.severity for o in obs}
+    assert got == expected, got
+    # all carry the proof flag that auto-promotes to CONFIRMED
+    assert all(o.detail.get("confirmed") is True for o in obs)
+
+
 def test_normalizer_empty_output():
     assert normalize("web_param_probe", [{"stdout": '{"findings": []}'}]) == []
     assert normalize("web_param_probe", [{"stdout": "not json"}]) == []

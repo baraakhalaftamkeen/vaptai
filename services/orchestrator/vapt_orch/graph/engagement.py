@@ -3161,10 +3161,18 @@ def build_engagement_graph(
     # Shape:
     #   _dead_bases[run_id] = {base_url: consecutive_timeout_count}
     #   _dead_bases_announced[run_id] = {base_urls already in ledger}
-    # A base is "dead" when its counter >= _DEAD_BASE_THRESHOLD.
+    #   _dead_base_recheck[run_id] = {base_url: last_liveness_recheck_monotonic}
+    # A base is "dead" when its counter >= _DEAD_BASE_THRESHOLD *and* a liveness
+    # probe confirms it. The threshold is >2 because a tool's own 90s timeout can
+    # be host-side (a memory-pressured worker), not a dead base — two such timeouts
+    # once blacklisted a live Juice Shop base and skipped its whole SQLi/XSS tier
+    # (run 4f31731e). A liveness recheck before blacklisting, and a throttled
+    # re-probe that revives a base that recovers mid-run, make this self-correcting.
     _dead_bases: dict[str, dict[str, int]] = {}
     _dead_bases_announced: dict[str, set[str]] = {}
-    _DEAD_BASE_THRESHOLD = 2
+    _dead_base_recheck: dict[str, dict[str, float]] = {}
+    _DEAD_BASE_THRESHOLD = 3
+    _DEAD_BASE_RECHECK_S = 90.0
 
     def _base_of_args(a: dict) -> str:
         """Extract the base URL (scheme://host[:port]) from an action's
@@ -3201,12 +3209,36 @@ def build_engagement_graph(
         counts = _dead_bases.get(scope.run_id) or {}
         return counts.get(base_url, 0) >= _DEAD_BASE_THRESHOLD, base_url
 
+    def _base_is_live(base_url: str, timeout: float = 6.0) -> bool:
+        """Cheap liveness probe: does the base answer an HTTP request quickly?
+
+        A fast response (ANY status — 200/401/404/500) means the listener is
+        serving and a tool's 90s timeout was tool/host-side, not a dead base. A
+        connection error or a block past `timeout` means genuinely dead/wedged.
+        This is what distinguishes 'the box was slow' from 'the port is dead' —
+        the former must NOT blacklist the base."""
+        if not base_url:
+            return False
+        import requests as _rq
+        for _method in ("head", "get"):
+            try:
+                r = getattr(_rq, _method)(
+                    base_url.rstrip("/") + "/", timeout=timeout,
+                    verify=False, allow_redirects=False)
+                if getattr(r, "status_code", 0) and r.status_code < 600:
+                    return True
+            except Exception:
+                continue
+        return False
+
     def _record_base_timeout(base_url: str, task_id: str, tool_id: str) -> None:
-        """Increment the per-base timeout counter. On transition to
-        'dead' (threshold crossed for the first time this run), emit a
-        single ledger event so the operator can see WHY further probes
-        skip. Idempotent for subsequent timeouts on an already-dead
-        base — the ledger event fires exactly once per (run, base)."""
+        """Increment the per-base timeout counter. On crossing the threshold,
+        VERIFY the base is actually down with a cheap liveness probe before
+        blacklisting it — a tool's own timeout can be host-side load while the
+        base still serves fast (run 4f31731e: two such timeouts skipped a live
+        Juice Shop's entire SQLi/XSS tier). If the base answers, reset the
+        counter and keep probing; only a base that also fails the liveness
+        probe is marked dead (one ledger event per run+base)."""
         if not base_url:
             return
         counts = _dead_bases.setdefault(scope.run_id, {})
@@ -3214,6 +3246,21 @@ def build_engagement_graph(
         counts[base_url] = new
         announced = _dead_bases_announced.setdefault(scope.run_id, set())
         if new >= _DEAD_BASE_THRESHOLD and base_url not in announced:
+            if _base_is_live(base_url):
+                # Not dead — the timeouts were tool/host-side. Reset and continue.
+                counts[base_url] = 0
+                try:
+                    ledger.record_event(
+                        db, scope.run_id, "webvuln.dead_base_averted",
+                        {"base_url": base_url, "consecutive_timeouts": new,
+                         "trigger_task": task_id, "trigger_tool": tool_id,
+                         "note": ("Base still answers a liveness probe, so the "
+                                  "timeouts were tool/host-side (e.g. a loaded "
+                                  "worker), not a dead port. Counter reset; probes "
+                                  "continue instead of skipping the rest of the wave.")})
+                except Exception:
+                    pass
+                return
             announced.add(base_url)
             try:
                 ledger.record_event(
@@ -3221,12 +3268,40 @@ def build_engagement_graph(
                     {"base_url": base_url, "consecutive_timeouts": new,
                      "trigger_task": task_id, "trigger_tool": tool_id,
                      "note": (f"Base marked dead after {new} consecutive "
-                              "90s timeouts. Subsequent probes to this "
-                              "base will be skipped — likely a slow/wedged "
-                              "listener (e.g. HTTPAPI :5985 returning 404 "
-                              "but blocking) OR a dead port.")})
+                              "90s timeouts AND a failed liveness probe. "
+                              "Subsequent probes to this base will be skipped "
+                              "(revived automatically if it recovers) — likely a "
+                              "slow/wedged listener (e.g. HTTPAPI :5985 returning "
+                              "404 but blocking) OR a dead port.")})
             except Exception:
                 pass
+
+    def _maybe_revive_base(base_url: str) -> bool:
+        """A base marked dead can recover mid-run (transient load lifts). Re-probe
+        liveness at most once per `_DEAD_BASE_RECHECK_S`; on a live response, clear
+        the dead state so the remaining probes run. Returns True if revived."""
+        if not base_url:
+            return False
+        import time as _time
+        reck = _dead_base_recheck.setdefault(scope.run_id, {})
+        now = _time.monotonic()
+        if now - reck.get(base_url, 0.0) < _DEAD_BASE_RECHECK_S:
+            return False
+        reck[base_url] = now
+        if not _base_is_live(base_url):
+            return False
+        counts = _dead_bases.get(scope.run_id) or {}
+        counts[base_url] = 0
+        (_dead_bases_announced.get(scope.run_id) or set()).discard(base_url)
+        try:
+            ledger.record_event(
+                db, scope.run_id, "webvuln.dead_base_recovered",
+                {"base_url": base_url,
+                 "note": "Base answered a liveness re-probe; dead state cleared, "
+                         "remaining probes resume."})
+        except Exception:
+            pass
+        return True
 
     def _record_base_ok(base_url: str) -> None:
         """Reset the per-base timeout counter on a successful dispatch.
@@ -5366,6 +5441,28 @@ def build_engagement_graph(
     # intrusive; otherwise an immediate pass-through. One action per visit -> at most one
     # interrupt() per visit, so resume values never drift (same shape as the scan node).
     def _webvuln_plan() -> list[tuple[str, dict, str]]:
+        # UNCAPPED offensive dispatch (operator directive 2026-12-24). The
+        # deterministic sqli/xss/ssti/dalfox tiers below used to be bounded by
+        # small per-block budgets + idx ceilings + list slices. Those caps were
+        # never a correctness win: on real targets they let guessed/low-value
+        # endpoints consume the budget first and silently CROWD OUT the real
+        # high-value surface (Juice Shop run f5209a9d — every discovered
+        # endpoint was legitimate, so capping only dropped coverage). We now
+        # test EVERY discovered endpoint/param with no skip. `_cap`/`_lim` make
+        # the ceilings effectively unbounded; set VAPT_WEBVULN_UNCAPPED=0 to
+        # restore the old bounded behaviour (e.g. a huge hostile surface).
+        _WV_UNCAP = os.environ.get("VAPT_WEBVULN_UNCAPPED", "1") != "0"
+        _WV_BIG = 1_000_000
+
+        def _cap(n: int) -> int:
+            """Numeric ceiling: unbounded when uncapped, else the original `n`."""
+            return _WV_BIG if _WV_UNCAP else n
+
+        def _lim(seq, n: int):
+            """List slice: the whole list when uncapped, else `seq[:n]`."""
+            _s = list(seq)
+            return _s if _WV_UNCAP else _s[:n]
+
         open_ports = set(phases.open_ports_from_findings(db, scope.run_id))
         _waf_on = phases._waf_detected(db, scope.run_id)
         endpoints: list[dict] = []
@@ -5392,7 +5489,7 @@ def build_engagement_graph(
             if key in seen:
                 continue
             seen.add(key)
-            if n >= 4:                     # bound how many endpoints are actively tested
+            if n >= _cap(4):               # bound how many endpoints are actively tested
                 break
             tag = ep.get("port") or ep.get("scheme")
             # Seed wapiti with endpoints the bare-root crawl would miss (crawl-discovered +
@@ -5449,7 +5546,7 @@ def build_engagement_graph(
         ssti_engine = phases.infer_template_engine(db, scope.run_id)
         ssti_idx = 0
         for route, param, method in phases.wapiti_xss_targets(db, scope.run_id):
-            if ssti_idx >= 6:
+            if ssti_idx >= _cap(6):
                 break
             # sstimap uses `-u URL` for GET parameters and `-d k=v` POST body for form params.
             # The admin forms on DineHub (/admin/announcement, /admin/offer) are POST — using
@@ -5473,7 +5570,7 @@ def build_engagement_graph(
             # POST path, also probe the GET path — some sstimap plugins only fire on the
             # method they can parse (GET vectors are the fast path in jinja2.py). Budget
             # stays within the same 6-item webvuln ssti cap.
-            if method == "POST" and ssti_idx < 6:
+            if method == "POST" and ssti_idx < _cap(6):
                 sep = "&" if "?" in route else "?"
                 ssti_args2: dict = {"target": scope.target,
                                     "url": f"{route}{sep}{param}=1"}
@@ -5509,11 +5606,11 @@ def build_engagement_graph(
         for _r, _p2, _m in phases.wapiti_xss_targets(db, scope.run_id):
             _ssti_seen_routes.add(_r)
         for _base in _bases_for_ssti[:3]:
-            if ssti_idx >= 10:
+            if ssti_idx >= _cap(10):
                 break
             for _ep in phases.discovered_endpoint_urls(
                     db, scope, base_url=_base, cap=20):
-                if ssti_idx >= 10:
+                if ssti_idx >= _cap(10):
                     break
                 if _ep in _ssti_seen_routes:
                     continue
@@ -5575,7 +5672,7 @@ def build_engagement_graph(
         # and pass a cookie arg so Django/Rails CSRF validation accepts it.
         _form_map = _form_map_by_run.get(scope.run_id, []) or []
         _retry_seen: set[tuple] = set()
-        _retry_budget = 8
+        _retry_budget = _cap(8)
         for _em in _form_map:
             if _retry_budget <= 0:
                 break
@@ -5633,9 +5730,9 @@ def build_engagement_graph(
         # self-registration discovers them, probe each for SSTI since
         # template engines commonly render user-supplied name/bio fields.
         _reg_urls = _reg_urls_by_run.get(scope.run_id, []) or []
-        _reg_budget = 6
+        _reg_budget = _cap(6)
         for _rurl in _reg_urls:
-            if _reg_budget <= 0 or ssti_idx >= 20:
+            if _reg_budget <= 0 or ssti_idx >= _cap(20):
                 break
             if _rurl in _ssti_seen_routes:
                 continue
@@ -5669,9 +5766,9 @@ def build_engagement_graph(
         # the parameter is accepted. Budget-capped and de-duped against
         # already-scheduled routes.
         from urllib.parse import urlparse as _up_ssti_p, parse_qs as _pqs_ssti
-        _param_budget = 6
+        _param_budget = _cap(6)
         for _seed in seeds:
-            if _param_budget <= 0 or ssti_idx >= 24:
+            if _param_budget <= 0 or ssti_idx >= _cap(24):
                 break
             _sp = _up_ssti_p(_seed)
             if not _sp.query:
@@ -5714,7 +5811,7 @@ def build_engagement_graph(
         # of 6 to match the ssti dispatch; each item has a distinct task_id.
         sqli_idx = 0
         for route, param, method in phases.wapiti_sqli_targets(db, scope.run_id):
-            if sqli_idx >= 6:
+            if sqli_idx >= _cap(6):
                 break
             if method == "POST":
                 sqli_args: dict = {"target": scope.target, "url": route,
@@ -5804,7 +5901,7 @@ def build_engagement_graph(
             # payload returns a token/200, false payload 401). The pinned param is tried
             # first, then the probe's built-in SQLi param list (which already includes
             # email/username/password), so a single task per URL suffices.
-            if url not in _seen_auth_json and sqli_idx < 10:
+            if url not in _seen_auth_json:
                 _seen_auth_json.add(url)
                 _id_params = [p for p in params if p.lower() in (
                     "email", "login", "username", "user", "identifier", "mail")]
@@ -5819,7 +5916,7 @@ def build_engagement_graph(
                 ))
                 sqli_idx += 1
             for _p in params:
-                if sqli_idx >= 10:
+                if sqli_idx >= _cap(10):
                     return
                 _k = (url, _p)
                 if _k in _seen_auth:
@@ -5846,12 +5943,12 @@ def build_engagement_graph(
                     continue
                 _ps = [f.name for f in _form.fields
                        if f.type in ("text", "email", "search", "url", "tel")]
-                _probe_params = list(dict.fromkeys(_ps + _pw))[:4]
+                _probe_params = _lim(list(dict.fromkeys(_ps + _pw)), 4)
                 _action = _form.action or _em.url
                 _fm_login_params[_action] = _probe_params
 
-        for _base in _auth_bases[:3]:
-            if sqli_idx >= 10:
+        for _base in _lim(_auth_bases, 3):
+            if sqli_idx >= _cap(10):
                 break
             # Pull login URL explicitly if detect_login_url found one (strongest signal).
             _login_url = phases.detect_login_url(db, scope, base_url=_base)
@@ -5859,8 +5956,8 @@ def build_engagement_graph(
                 _ps = _fm_login_params.get(_login_url) or ["username", "password"]
                 _dispatch_sqli_auth(_login_url, _ps)
             # Pattern-match discovered endpoints for the common auth path shapes.
-            for _ep in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=30):
-                if sqli_idx >= 10:
+            for _ep in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=_cap(30)):
+                if sqli_idx >= _cap(10):
                     break
                 if not _AUTH_PATHS_RE.search(_ep):
                     continue
@@ -5885,13 +5982,28 @@ def build_engagement_graph(
             r"[?&](?:q|query|s|search|filter|term|keyword|k|name)=",
             re.IGNORECASE,
         )
+        # Common search/listing routes to probe EVEN IF the crawler/XHR capture
+        # never surfaced them. SPA search is often a REST/XHR call (e.g. Juice
+        # Shop's GET /rest/products/search?q=) that katana's HTML crawl misses, so
+        # discovered_endpoint_urls returns no search route and this whole tier used
+        # to no-op — the canonical search SQLi/XSS went untested (run 4f31731e).
+        # Discovered routes are tried first (real surface); these seeds fill the gap
+        # within the same bounded budget. 404s return fast, so a miss is cheap.
+        _SEARCH_PATH_SEEDS = (
+            "/rest/products/search?q=",      # OWASP Juice Shop
+            "/search?q=", "/api/search?q=", "/rest/search?q=",
+            "/products/search?q=", "/api/products/search?q=",
+            "/catalog/search?q=", "/find?q=",
+        )
         _seen_time_urls: set[str] = set()
-        time_budget = 6
-        for _base in _auth_bases[:3]:
+        time_budget = _cap(6)
+        for _base in _lim(_auth_bases, 3):
             if time_budget <= 0:
                 break
-            for _ep in phases.discovered_endpoint_urls(
-                    db, scope, base_url=_base, cap=40):
+            _search_candidates = list(phases.discovered_endpoint_urls(
+                db, scope, base_url=_base, cap=_cap(40)))
+            _search_candidates += [_base.rstrip("/") + _s for _s in _SEARCH_PATH_SEEDS]
+            for _ep in _search_candidates:
                 if time_budget <= 0:
                     break
                 if _ep in _seen_time_urls:
@@ -5927,7 +6039,7 @@ def build_engagement_graph(
                 plan.append((
                     "web_param_probe",
                     {"target": scope.target, "url": _url_t,
-                     "param": _t_param, "method": "get", "classes": "sqli"},
+                     "param": _t_param, "method": "get", "classes": "sqli,xss"},
                     f"webvuln-sqli-search-{sqli_idx}",
                 ))
                 sqli_idx += 1
@@ -5942,17 +6054,17 @@ def build_engagement_graph(
         # by (A). Budget-capped to avoid blowup on large apps.
         _fm_sqli = _form_map_by_run.get(scope.run_id, []) or []
         _sqli_fm_seen: set[tuple] = set()
-        _sqli_fm_budget = 8
+        _sqli_fm_budget = _cap(8)
         for _em in _fm_sqli:
-            if _sqli_fm_budget <= 0 or sqli_idx >= 16:
+            if _sqli_fm_budget <= 0 or sqli_idx >= _cap(16):
                 break
             for _form in _em.forms:
-                if _sqli_fm_budget <= 0 or sqli_idx >= 16:
+                if _sqli_fm_budget <= 0 or sqli_idx >= _cap(16):
                     break
                 # GET forms with query params (select, text, hidden)
                 if _form.method.lower() == "get":
                     for _f in _form.fields:
-                        if _sqli_fm_budget <= 0 or sqli_idx >= 16:
+                        if _sqli_fm_budget <= 0 or sqli_idx >= _cap(16):
                             break
                         if _f.type in ("submit", "button", "image", "file"):
                             continue
@@ -5978,7 +6090,7 @@ def build_engagement_graph(
                     if _pw:
                         continue  # auth form, already covered by (A)
                     for _f in _form.fields:
-                        if _sqli_fm_budget <= 0 or sqli_idx >= 16:
+                        if _sqli_fm_budget <= 0 or sqli_idx >= _cap(16):
                             break
                         if _f.type in ("submit", "button", "image", "file", "hidden"):
                             continue
@@ -6004,18 +6116,18 @@ def build_engagement_graph(
 
         # Also dispatch sqli_detect for arjun-discovered params on non-auth
         # endpoints. Arjun discovers hidden params that forms don't expose.
-        for _base in _auth_bases[:3]:
-            if _sqli_fm_budget <= 0 or sqli_idx >= 16:
+        for _base in _lim(_auth_bases, 3):
+            if _sqli_fm_budget <= 0 or sqli_idx >= _cap(16):
                 break
             for _ep in phases.discovered_endpoint_urls(
-                    db, scope, base_url=_base, cap=30):
-                if _sqli_fm_budget <= 0 or sqli_idx >= 16:
+                    db, scope, base_url=_base, cap=_cap(30)):
+                if _sqli_fm_budget <= 0 or sqli_idx >= _cap(16):
                     break
                 if _AUTH_PATHS_RE.search(_ep):
                     continue
                 _ap = phases.arjun_params_for_url(db, scope.run_id, _ep)
-                for _p in _ap[:2]:
-                    if _sqli_fm_budget <= 0 or sqli_idx >= 16:
+                for _p in _lim(_ap, 2):
+                    if _sqli_fm_budget <= 0 or sqli_idx >= _cap(16):
                         break
                     _k = (_ep, _p)
                     if _k in _sqli_fm_seen or _k in _seen_auth:
@@ -6040,9 +6152,9 @@ def build_engagement_graph(
         # (e.g. Django ?field__lookup=val, Drupal ?param[key]=val, Rails
         # ?model[attr]=val). Budget-capped to 6 to avoid blowing up.
         from urllib.parse import urlparse as _up_sqli_p, parse_qs as _pqs_sqli
-        _sqli_crawl_budget = 6
+        _sqli_crawl_budget = _cap(6)
         for _seed in seeds:
-            if _sqli_crawl_budget <= 0 or sqli_idx >= 20:
+            if _sqli_crawl_budget <= 0 or sqli_idx >= _cap(20):
                 break
             _sp = _up_sqli_p(_seed)
             if not _sp.query:
@@ -6057,8 +6169,8 @@ def build_engagement_graph(
             _qparams = list(_pqs_sqli(_sp.query, keep_blank_values=True).keys())
             if not _qparams:
                 continue
-            for _qp in _qparams[:3]:
-                if _sqli_crawl_budget <= 0 or sqli_idx >= 20:
+            for _qp in _lim(_qparams, 3):
+                if _sqli_crawl_budget <= 0 or sqli_idx >= _cap(20):
                     break
                 _k = (_seed_path, _qp)
                 if _k in _sqli_fm_seen or _k in _seen_auth:
@@ -6107,14 +6219,14 @@ def build_engagement_graph(
         def _dispatch_dalfox_form(url: str, hint_params: list[str] | None = None) -> bool:
             """Append one dalfox form dispatch; return True if dispatched."""
             nonlocal dalfox_idx
-            if dalfox_idx >= 12:  # bumped 8 → 12 to accommodate form_map
+            if dalfox_idx >= _cap(12):  # bumped 8 → 12 to accommodate form_map
                 return False
             if url in _dalfox_seen:
                 return False
             _dalfox_seen.add(url)
             _arjun_params = phases.arjun_params_for_url(db, scope.run_id, url)
             _h = hint_params or []
-            _params = list(dict.fromkeys(_arjun_params + _h + list(_XSS_SINK_PARAMS)))[:6]
+            _params = _lim(list(dict.fromkeys(_arjun_params + _h + list(_XSS_SINK_PARAMS))), 6)
             _body = "&".join(f"{p}=1" for p in _params)
             plan.append((
                 "dalfox",
@@ -6128,10 +6240,10 @@ def build_engagement_graph(
         # Pass 1 — form_map, prioritize POST forms with text/textarea fields.
         _fm_dalfox = _form_map_by_run.get(scope.run_id, []) or []
         for _em in _fm_dalfox:
-            if dalfox_idx >= 12:
+            if dalfox_idx >= _cap(12):
                 break
             for _form in _em.forms:
-                if dalfox_idx >= 12:
+                if dalfox_idx >= _cap(12):
                     break
                 if _form.method.lower() != "post":
                     continue
@@ -6144,11 +6256,11 @@ def build_engagement_graph(
         # Pass 2 — discovered_endpoint_urls with is_post_sink_route (same as
         # the old behaviour; captures public forms the admin cookie-driven
         # form_map didn't surface).
-        for _base in _auth_bases[:3]:
-            if dalfox_idx >= 12:
+        for _base in _lim(_auth_bases, 3):
+            if dalfox_idx >= _cap(12):
                 break
             for _ep in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=40):
-                if dalfox_idx >= 12:
+                if dalfox_idx >= _cap(12):
                     break
                 if not phases.is_post_sink_route(_ep):
                     continue
@@ -6169,11 +6281,11 @@ def build_engagement_graph(
             "preview", "render", "template", "view", "display",
             "feedback", "comment", "echo", "reflect", "show",
         )
-        for _base in _auth_bases[:3]:
-            if dalfox_get_idx >= 10:
+        for _base in _lim(_auth_bases, 3):
+            if dalfox_get_idx >= _cap(10):
                 break
             for _ep in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=40):
-                if dalfox_get_idx >= 10:
+                if dalfox_get_idx >= _cap(10):
                     break
                 if _ep in _dalfox_get_seen:
                     continue
@@ -6206,13 +6318,13 @@ def build_engagement_graph(
         # one. No wordlist of /preview-style path shapes: the LLM planner
         # proposes extra URLs for unlinked pages, and the probe itself does
         # the analysis.
-        for _base in _auth_bases[:2]:
+        for _base in _lim(_auth_bases, 2):
             _dom_urls = list(dict.fromkeys(
                 phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=30)
             ))
             if _dom_urls:
                 plan.append(("dom_xss_probe",
-                             {"target": scope.target, "urls": ",".join(_dom_urls[:30])},
+                             {"target": scope.target, "urls": ",".join(_lim(_dom_urls, 30))},
                              f"webvuln-domxss-{_base[-6:]}"))
 
         # (C-pre) CSP posture — one call per web base. P1 cost (no payloads), high
@@ -6227,7 +6339,7 @@ def build_engagement_graph(
         for _p, _s in phases.web_ports_from_findings(db, scope.run_id):
             _sch = "https" if (_p.isdigit() and int(_p) in phases._TLS_PORTS) else "http"
             _csp_bases.append(f"{_sch}://{scope.target}:{_p}")
-        for _i, _base in enumerate(_csp_bases[:3]):
+        for _i, _base in enumerate(_lim(_csp_bases, 3)):
             plan.append(("csp_check",
                          {"target": scope.target, "url": _base + "/"},
                          f"webvuln-csp-{_i}"))
@@ -6243,8 +6355,8 @@ def build_engagement_graph(
             "job", "deploy", "manifest", "spec",
         )
         _yaml_seen: set[str] = set()
-        yaml_budget = 4
-        for _base in _auth_bases[:3]:
+        yaml_budget = _cap(4)
+        for _base in _lim(_auth_bases, 3):
             if yaml_budget <= 0:
                 break
             for _ep in phases.discovered_endpoint_urls(
@@ -6541,7 +6653,7 @@ def build_engagement_graph(
                 except Exception:
                     pass
         if _admin_hit:
-            for _base in _auth_bases[:3]:
+            for _base in _lim(_auth_bases, 3):
                 if _admin_probes_fired >= _ADMIN_PROBE_BUDGET:
                     break
                 for _path in _ADMIN_WORDLIST:
@@ -7219,7 +7331,7 @@ def build_engagement_graph(
 
         # Pass 2 — discovered endpoints with is_post_sink_route (captures forms
         # the form_map didn't surface, e.g. public or unauthenticated forms).
-        for _base in _auth_bases[:3]:
+        for _base in _lim(_auth_bases, 3):
             if _stored_xss_idx >= 8:
                 break
             for _ep in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=40):
@@ -7514,7 +7626,7 @@ def build_engagement_graph(
         # fed the discovered surface (the probe keeps only config/version/captcha-
         # shaped paths) + the base for the CORS header check.
         _apix_urls: list[str] = []
-        for _base in _auth_bases[:3]:
+        for _base in _lim(_auth_bases, 3):
             for _u in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=80):
                 if _u not in _apix_urls:
                     _apix_urls.append(_u)
@@ -7532,7 +7644,7 @@ def build_engagement_graph(
         # and fetches confidential/backup/secret files, incl. the %2500 extension-
         # filter bypass. Fed the discovered surface + robots.txt-disclosed dirs.
         _sf_urls: list[str] = []
-        for _base in _auth_bases[:3]:
+        for _base in _lim(_auth_bases, 3):
             for _u in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=80):
                 if _u not in _sf_urls:
                     _sf_urls.append(_u)
@@ -7550,7 +7662,7 @@ def build_engagement_graph(
         # discovered surface + each base root (the probe also appends conventional
         # authenticated paths itself). GET-only, read-only, fully generic.
         _ha_urls: list[str] = []
-        for _base in _auth_bases[:3]:
+        for _base in _lim(_auth_bases, 3):
             if _base not in _ha_urls:
                 _ha_urls.append(_base)
         for _u in _sf_urls:
@@ -7725,7 +7837,7 @@ def build_engagement_graph(
         # hash-route DOM-XSS that dalfox/static tools miss. Unauthenticated; fed the
         # discovered surface (the probe swaps payloads into params + derives #/search).
         _xss_urls: list[str] = []
-        for _base in _auth_bases[:3]:
+        for _base in _lim(_auth_bases, 3):
             if _base not in _xss_urls:
                 _xss_urls.append(_base)          # base → SPA #/search route
             for _u in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=40):
@@ -7739,7 +7851,7 @@ def build_engagement_graph(
         # (D) NoSQL injection probe — tests login endpoints for MongoDB $gt/$ne
         # operator injection. Highest-impact on MEAN-stack apps (NodeGoat, etc).
         _nosqli_dispatched = False
-        for _base in _auth_bases[:3]:
+        for _base in _lim(_auth_bases, 3):
             if _nosqli_dispatched:
                 break
             _lu = phases.detect_login_url(db, scope, base_url=_base)
@@ -7769,7 +7881,7 @@ def build_engagement_graph(
         # authenticated session exists. Confirms via result/affected-count delta.
         if web_credentials.get_web_cookie(scope.run_id):
             _nq_urls: list[str] = []
-            for _base in _auth_bases[:3]:
+            for _base in _lim(_auth_bases, 3):
                 for _u in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=120):
                     if _u not in _nq_urls:
                         _nq_urls.append(_u)
@@ -7800,7 +7912,7 @@ def build_engagement_graph(
         # Passes the run's OAST callback URL when available for blind-SSRF confirmation.
         if web_credentials.get_web_cookie(scope.run_id):
             _uf_urls: list[str] = []
-            for _base in _auth_bases[:3]:
+            for _base in _lim(_auth_bases, 3):
                 for _u in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=60):
                     if _u not in _uf_urls:
                         _uf_urls.append(_u)
@@ -7818,7 +7930,7 @@ def build_engagement_graph(
 
         # (E) Session fixation probe — checks cookie regeneration after login.
         _session_dispatched = False
-        for _base in _auth_bases[:3]:
+        for _base in _lim(_auth_bases, 3):
             if _session_dispatched:
                 break
             _lu = phases.detect_login_url(db, scope, base_url=_base)
@@ -7840,7 +7952,7 @@ def build_engagement_graph(
         # password change/reset, JWT analysis, weak signup password policy. Dispatched
         # alongside session_probe (which only checks cookie flags + fixation).
         _auth_life_dispatched = False
-        for _base in _auth_bases[:3]:
+        for _base in _lim(_auth_bases, 3):
             if _auth_life_dispatched:
                 break
             _lu_al = phases.detect_login_url(db, scope, base_url=_base)
@@ -7897,20 +8009,20 @@ def build_engagement_graph(
         # genuine /rest/user/login → /rest/user/change-password was never tested.
         # phases.detect_login_url returns the real login (same source the
         # auth_bypass priority dispatch uses).
-        for _base in _auth_bases[:3]:
+        for _base in _lim(_auth_bases, 3):
             try:
                 _lu_real = phases.detect_login_url(db, scope, base_url=_base)
             except Exception:
                 _lu_real = None
             if _lu_real and _lu_real not in _at_urls:
                 _at_urls.append(_lu_real)
-        for _base in _auth_bases[:3]:
+        for _base in _lim(_auth_bases, 3):
             for _u in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=60):
                 if _u not in _at_urls:
                     _at_urls.append(_u)
         try:
             from vapt_agents import web_login as _wl_at
-            for _base in _auth_bases[:3]:
+            for _base in _lim(_auth_bases, 3):
                 _reg, _login = _wl_at.get_harvested_auth_urls(_base)
                 for _u in (_reg + _login):
                     if _u not in _at_urls:
@@ -7955,7 +8067,7 @@ def build_engagement_graph(
         # can scan for key/token/secret patterns beyond its hardcoded paths.
         _api_ep_paths: list[str] = []
         from urllib.parse import urlparse as _up_api
-        for _base in _auth_bases[:3]:
+        for _base in _lim(_auth_bases, 3):
             for _ep in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=30):
                 _path = _up_api(_ep).path
                 if _path and _path not in _api_ep_paths:
@@ -8043,7 +8155,7 @@ def build_engagement_graph(
             if len(_csrf_urls) >= 8:
                 break
         if not _csrf_urls:
-            for _base in _auth_bases[:3]:
+            for _base in _lim(_auth_bases, 3):
                 for _ep in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=20):
                     if phases.is_post_sink_route(_ep) and _ep not in _csrf_urls:
                         _csrf_urls.append(_ep)
@@ -8067,13 +8179,13 @@ def build_engagement_graph(
         # (G) Sensitive data exposure (PII) probe — scans authenticated pages for
         # SSN, credit cards, password hashes, API keys, etc.
         _pii_urls: list[str] = []
-        for _base in _auth_bases[:3]:
+        for _base in _lim(_auth_bases, 3):
             for _ep in phases.discovered_endpoint_urls(db, scope, base_url=_base, cap=30):
                 if _ep not in _pii_urls:
                     _pii_urls.append(_ep)
                 if len(_pii_urls) >= 15:
                     break
-        for _base in _auth_bases[:3]:
+        for _base in _lim(_auth_bases, 3):
             for _path in ("/profile", "/account", "/dashboard", "/admin",
                           "/settings", "/user"):
                 _u = _base.rstrip("/") + _path
@@ -9114,6 +9226,8 @@ def build_engagement_graph(
         # emit coverage_gap so the operator still sees that an item
         # was intentionally dropped (not silently lost).
         _dead, _db_base = _is_base_dead(args)
+        if _dead and _maybe_revive_base(_db_base):
+            _dead = False  # base recovered mid-run — let this probe proceed
         if _dead:
             try:
                 ledger.record_event(
