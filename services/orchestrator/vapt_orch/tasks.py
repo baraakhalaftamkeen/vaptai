@@ -77,15 +77,63 @@ def _latest_scope(db, engagement_id: str) -> dict:
     return sv.scope if sv else {}
 
 
-def _build_gateway():
+def _flag_on(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _build_gateway(vault=None):
     """Build the LLM gateway from env, or return None so the planner uses its
-    deterministic fallback. A missing/unknown model must never crash a run."""
+    deterministic fallback. A missing/unknown model must never crash a run. When a
+    PrivacyVault is supplied, the gateway tokenizes every outbound prompt."""
     try:
         from vapt_llm import LLMGateway, profiles_from_env
 
-        return LLMGateway(profiles_from_env())
+        return LLMGateway(profiles_from_env(), vault=vault)
     except Exception:
         return None
+
+
+def _build_vault(scope):
+    """Per-run PrivacyVault seeded with the engagement's hosts/IPs — opt-in via VAPT_PRIVACY.
+    Returns None when disabled (default), so the live run path is unchanged unless enabled."""
+    if not _flag_on("VAPT_PRIVACY"):
+        return None
+    try:
+        import ipaddress
+
+        from vapt_llm import PrivacyVault
+
+        def _is_ip(s: str) -> bool:
+            try:
+                ipaddress.ip_network(s, strict=False)
+                return True
+            except ValueError:
+                return False
+
+        v = PrivacyVault()
+        for d in (getattr(scope, "domains", None) or []):
+            v.register(d, "IP" if _is_ip(d) else "HOST")
+        for c in (getattr(scope, "ip_cidrs", None) or []):
+            v.register(c, "IP")
+        if getattr(scope, "target", ""):
+            v.register(scope.target, "IP" if _is_ip(scope.target) else "HOST")
+        return v
+    except Exception:
+        return None
+
+
+def _maybe_write_egress(scope) -> None:
+    """When VAPT_EGRESS is on, write the per-run default-deny squid allowlist derived from
+    scope (consumed by infra/egress/docker-compose.egress.yml). Best-effort, opt-in."""
+    if not _flag_on("VAPT_EGRESS"):
+        return
+    try:
+        from vapt_agents.egress import write_run_egress_conf
+
+        base = os.environ.get("VAPT_EGRESS_DIR", "infra/egress/run-egress")
+        write_run_egress_conf(scope, f"{base}/{scope.run_id}/squid.conf")
+    except Exception:
+        pass
 
 
 def _resolve_scope(domains, ip_cidrs) -> tuple[list[str], list[str], str, bool, str]:
@@ -208,13 +256,25 @@ def _source_scope(db, run: Run, eng: Engagement, bundle_path: str | None) -> Run
 def _graph_for_run(db, run: Run, eng: Engagement):
     """Build the right graph for a run. Returns (graph, scope_target) for a real
     engagement/source graph, or (None, None) to use the minimal fallback graph."""
+    from vapt_tools import ToolBroker
     checkpointer = SqlAlchemyCheckpointer(lambda: dbmod.SessionLocal())
-    # progress_commit=db.commit makes each tool's start/finish visible on the run page the
-    # moment it happens (live per-tool ledger), so a long scan never looks frozen.
-    harness = GovernedHarness(REGISTRY, progress_commit=db.commit)
-    gateway = _build_gateway()
+
+    def _wire(scope):
+        """Per-run harness + gateway, optionally privacy-vaulted and egress-sandboxed.
+        The vault is shared so the gateway tokenizes prompts and the broker rehydrates args
+        from the SAME mapping; both default to the unchanged behavior when the flag is off."""
+        vault = _build_vault(scope)
+        broker = ToolBroker(REGISTRY, vault=vault) if vault is not None else None
+        # progress_commit=db.commit makes each tool's start/finish visible on the run page the
+        # moment it happens (live per-tool ledger), so a long scan never looks frozen.
+        harness = GovernedHarness(REGISTRY, broker=broker, progress_commit=db.commit)
+        gateway = _build_gateway(vault=vault)
+        _maybe_write_egress(scope)
+        return harness, gateway
+
     if eng and eng.target_type in ("web", "network"):
         scope = _run_scope(db, run, eng)
+        harness, gateway = _wire(scope)
         g = build_engagement_graph(db=db, scope=scope, harness=harness,
                                    gateway=gateway, checkpointer=checkpointer)
         return g, scope.target
@@ -222,6 +282,7 @@ def _graph_for_run(db, run: Run, eng: Engagement):
         bundle = _latest_bundle(db, eng.id)
         bundle_path = bundle.extracted_path if bundle else None
         scope = _source_scope(db, run, eng, bundle_path)
+        harness, gateway = _wire(scope)
         g = build_source_graph(db=db, scope=scope, harness=harness, bundle_path=bundle_path,
                                gateway=gateway, checkpointer=checkpointer)
         return g, scope.target

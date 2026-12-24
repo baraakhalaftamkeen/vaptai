@@ -426,6 +426,52 @@ def format_skill_hints(
     return "\n".join(lines)
 
 
+def skill_index(phase: str | None = None, *, registry: SkillRegistry | None = None,
+                cap: int = 80) -> str:
+    """A names-only INDEX of the available skills, optionally filtered to one phase/role.
+
+    ARTEX found that a model ignores skills listed only inside a tool description (it called
+    the skill tool zero times across 485 traces); a short index kept in the prompt every turn
+    is what makes the model actually reach for them. This is that index — distinct from
+    `format_skill_hints`, which retrieves the top few full entries."""
+    reg = registry or SKILL_REGISTRY
+    specs = [s for s in reg.all() if phase is None or s.phase == phase]
+    specs.sort(key=lambda s: (s.phase, s.id))
+    if not specs:
+        return ""
+    scope = f" for the {phase} phase" if phase else ""
+    lines = [
+        f"## Skills available{scope} — before hunting a class of weakness, invoke the "
+        "matching skill and follow it (tool_ids still come from Available tools):",
+    ]
+    for s in specs[:cap]:
+        lines.append(f"- [{s.id}] {s.title}")
+    if len(specs) > cap:
+        lines.append(f"- (+{len(specs) - cap} more)")
+    return "\n".join(lines)
+
+
+_PLACEHOLDER_WHEN = frozenset({"", "tbd", "todo", "n/a", "none", "xxx"})
+
+
+def lint_skills(registry: SkillRegistry | None = None) -> list[dict]:
+    """Structural lint beyond load-time frontmatter validation (PENSIEVE's runbook-lint
+    idea): catch skills that load but read as stubs — a missing/placeholder `when_to_use`,
+    no `tools_available`, or an empty body. Returns [{skill, issue}]; empty == clean. Use it
+    as a CI gate so a half-written SKILL can't ship and silently fail to trigger."""
+    reg = registry or SKILL_REGISTRY
+    issues: list[dict] = []
+    for s in reg.all():
+        w = (s.when_to_use or "").strip()
+        if w.lower() in _PLACEHOLDER_WHEN or len(w) < 10:
+            issues.append({"skill": s.id, "issue": "when_to_use missing, placeholder or too short"})
+        if not s.tools_available:
+            issues.append({"skill": s.id, "issue": "no tools_available listed"})
+        if len((s.body or "").strip()) < 40:
+            issues.append({"skill": s.id, "issue": "body is empty or too short to be a runbook"})
+    return issues
+
+
 # --------------------------------------------------------------------------- #
 # Module singleton: parse the shipped library once at import. A load error here
 # means the planner cannot start, which is the correct behavior — we don't want a

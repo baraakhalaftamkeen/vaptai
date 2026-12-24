@@ -35,8 +35,10 @@ from .runscope import RunScope
 # None here is "not installed", not "silently discarded".
 try:
     from vapt_skills import format_skill_hints as _format_skill_hints
+    from vapt_skills import skill_index as _skill_index
 except Exception:                                                   # pragma: no cover
     _format_skill_hints = None  # type: ignore[assignment]
+    _skill_index = None  # type: ignore[assignment]
 
 # Risk ordering shared with manifests (kept local to avoid importing a private name).
 _CLASS_RANK = {
@@ -146,12 +148,16 @@ def _skill_hints_for(scope: RunScope, scan: AgentManifest) -> str:
         # skills (sqli_detect's own skill was at position #17 with limit=5), and the
         # extra 7 entries are ~700 tokens of prompt — bounded cost, big recall win
         # on a 47-skill library.
-        return _format_skill_hints(
+        hints = _format_skill_hints(
             phase="scan",
             target_kinds=kinds,
             auth_detected=None,
             limit=12,
         )
+        # Prepend the full names-only index so the model knows the whole scan-phase menu
+        # exists, not just the retrieved few (ARTEX: an unseen menu is never used).
+        index = _skill_index("scan") if _skill_index is not None else ""
+        return "\n\n".join(b for b in (index, hints) if b)
     except Exception:                                            # pragma: no cover
         # A retrieval error must not break planning. The deterministic fallback and
         # the strict post-validation path downstream are the authoritative gates.

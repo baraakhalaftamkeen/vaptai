@@ -4074,7 +4074,12 @@ REGISTRY.register(
         allowed_agents=[AgentRole.RECON, AgentRole.SCAN, AgentRole.VALIDATE],
         supported_modes=["black_box", "gray_box", "white_box"],
         build_argv=_build_browser_fetch,
-        timeout_s=30,
+        # The script runs to a ~80s internal wall-clock budget (nav 15s + settle +
+        # a bounded same-origin crawl in capture_xhr mode). The broker timeout sits a
+        # margin above that so the script returns and tears its browser down cleanly;
+        # if it ever overruns, the broker reaps the whole process group. The old 30s
+        # ceiling guaranteed a mid-crawl kill (and a leaked Chromium) on every crawl.
+        timeout_s=95,
         description="Headless browser fetch — Playwright Chromium renders JS-heavy pages "
                     "and returns the full DOM. For SPAs and targets where curl misses content.",
     )

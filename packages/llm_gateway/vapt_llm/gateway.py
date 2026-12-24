@@ -77,9 +77,12 @@ class LLMGateway:
     silently be routed to a hosted provider.
     """
 
-    def __init__(self, profiles: dict[str, ModelProfileConfig]):
+    def __init__(self, profiles: dict[str, ModelProfileConfig], vault: Any = None):
         self._profiles = profiles
         self._clients: dict[str, Any] = {}
+        # Optional PrivacyVault: when set, every outbound message is tokenized so the model
+        # sees placeholders instead of real hosts/IPs/URLs/creds. Default None = no change.
+        self._vault = vault
 
     def _build_client(self, cfg: ModelProfileConfig):
         if cfg.provider == "ollama":
@@ -216,6 +219,15 @@ class LLMGateway:
             raise PermissionError(
                 f"profile {profile_id} not permitted for data class {data_class!r}"
             )
+
+        # Privacy vault: tokenize sensitive values out of the prompt before it leaves the
+        # perimeter. The caller rehydrates placeholders from the same vault at the local
+        # tool-execution boundary (see vapt_llm.privacy.PrivacyVault).
+        if self._vault is not None:
+            try:
+                messages = self._vault.tokenize_messages(messages)
+            except Exception:
+                pass
 
         resp = self._invoke_once(cfg, messages, output_schema)
 

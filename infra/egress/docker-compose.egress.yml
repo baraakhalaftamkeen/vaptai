@@ -1,0 +1,60 @@
+# Per-run egress sandbox (defense-in-depth) — OPT-IN overlay.
+#
+# Runs the tool toolbox on an ISOLATED internal network whose only route out is a squid
+# proxy. The proxy's allowlist is generated per run from RunScope by
+# vapt_agents.egress.render_squid_conf() and mounted at ./run-egress/squid.conf, so even a
+# misbuilt argv or a prompt-injected tool arg cannot reach a host the engagement did not
+# authorize — the application-layer scope check is backed by a network-layer default-deny.
+#
+# Usage (illustrative; the default run path does NOT use this):
+#   1. write the per-run conf:  python -c "from vapt_agents.egress import write_run_egress_conf; ..."
+#   2. docker compose -f infra/egress/docker-compose.egress.yml up
+version: "3.8"
+
+networks:
+  # No `internal: true` gateway for the toolbox — it reaches the internet ONLY via squid.
+  egress_internal:
+    internal: true
+  egress_external:
+    driver: bridge
+
+services:
+  egress-proxy:
+    image: ubuntu/squid:latest
+    networks: [egress_internal, egress_external]
+    volumes:
+      # Generated per run from RunScope; default-deny when absent.
+      - ./run-egress/squid.conf:/etc/squid/squid.conf:ro
+    read_only: true
+    tmpfs:
+      - /var/spool/squid
+      - /var/log/squid
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  toolbox:
+    image: vapt-toolbox:local        # the hardened scanner image (nmap/nuclei/ffuf/…)
+    depends_on: [egress-proxy]
+    # Only the internal network — the toolbox has NO direct route to the internet.
+    networks: [egress_internal]
+    environment:
+      # All HTTP(S) egress is forced through the scope-bound proxy.
+      HTTP_PROXY: "http://egress-proxy:3128"
+      HTTPS_PROXY: "http://egress-proxy:3128"
+      http_proxy: "http://egress-proxy:3128"
+      https_proxy: "http://egress-proxy:3128"
+      NO_PROXY: "localhost,127.0.0.1"
+    # Hardening: non-root, no new privileges, drop all caps, read-only root fs with a
+    # scratch tmpfs. NET_RAW is intentionally NOT granted (raw-socket scans fail closed).
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /work
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    mem_limit: 2g

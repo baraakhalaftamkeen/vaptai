@@ -143,6 +143,14 @@ def _parse_nvd(data: dict, cve_id: str) -> dict:
             score = m.get("baseScore")
             vector = m.get("vectorString", "")
             break
+    # Re-derive the base score from the vector deterministically (v3.x only). The feed's
+    # own baseScore is kept as a fallback; where our computation and the feed disagree we
+    # trust the vector — the score is then re-derivable from evidence, not taken on faith.
+    if vector:
+        from .cvss import base_score as _cvss_base
+        _computed = _cvss_base(vector)
+        if _computed is not None:
+            score = _computed
     desc = ""
     for d in cve.get("descriptions", []) or []:
         if d.get("lang") == "en":

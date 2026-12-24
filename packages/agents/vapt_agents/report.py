@@ -516,6 +516,174 @@ def gather(db: Session, run_id: str, *, include_ids: set[str] | None = None,
     )
 
 
+# Severities that carry client-report weight. A finding shown at one of these must be
+# validated before the report is signed off.
+_REPORT_GATE_SEVS = ("critical", "high", "medium")
+
+
+def report_readiness(db: Session, run_id: str, *, include_ids: set[str] | None = None,
+                     severities: set[str] | None = None) -> dict:
+    """Deterministic report-readiness gate (ported from PENSIEVE's findings gate).
+
+    Returns {ok, errors, warnings, shown_findings}. A medium-or-higher finding that is
+    still an unvalidated ``candidate`` without exploited/confirmed proof is an ERROR — it
+    would be presented to the client as a real risk without having been validated. Each
+    error NAMES the fix. ``ok`` is True only when there are no errors. No model call: this
+    is ordinary code so sign-off readiness is re-derivable and testable."""
+    from . import enrichment as _en
+    data = gather(db, run_id, include_ids=include_ids, severities=severities)
+    errors: list[dict] = []
+    warnings: list[dict] = []
+    shown = 0
+    for sev in _REPORT_GATE_SEVS:
+        for f in data.findings_by_sev.get(sev, []):
+            shown += 1
+            enr = f.get("enrichment") if isinstance(f.get("enrichment"), dict) else {}
+            status = str(f.get("status") or "")
+            proof = enr.get("proof_class")
+            if not proof:                       # finding enriched before proof_class existed
+                pairs = [(o.get("source_tool") or "scanner", o.get("detail") or {})
+                         for o in f.get("observations", [])]
+                proof, _reason = _en.classify_proof(pairs, status)
+            title = f.get("title") or f.get("raw_title") or "(untitled)"
+            validated = status == "confirmed" or proof in ("exploited", "confirmed")
+            if not validated:
+                errors.append({
+                    "severity": sev, "title": title, "status": status, "proof_class": proof,
+                    "fix": (f"'{title}' is reported {sev} but is an unvalidated {proof} "
+                            "candidate — validate it (reproduce and mark confirmed with "
+                            "evidence) or down-rate it before sign-off."),
+                })
+            elif proof == "unconfirmed":
+                warnings.append({
+                    "severity": sev, "title": title,
+                    "detail": (f"'{title}' is confirmed by status but its recorded evidence "
+                               "reads as unconfirmed — double-check the proof is attached."),
+                })
+    return {"ok": not errors, "errors": errors, "warnings": warnings, "shown_findings": shown}
+
+
+# --------------------------------------------------------------------------- #
+# Cyber posture score (deterministic, no model call) — adapted from DarkMoon's
+# Cyber Score v1: penalty = severity-weight × proof-factor, summed per weakness
+# class with bounded duplicate increments, then capped by the worst evidence and
+# by a coverage-floor status so a shallow run can never earn a confident rating.
+# --------------------------------------------------------------------------- #
+_SEVERITY_WEIGHT = {"critical": 30, "high": 15, "medium": 5, "low": 2, "info": 0}
+_PROOF_FACTOR = {"exploited": 1.0, "confirmed": 0.8, "unconfirmed": 0.5}
+
+# Coverage floors below which a full rating is not credible.
+_MIN_DURATION_S = 1800     # 30 min
+_MIN_TOOLS = 2
+_MIN_ASSETS = 1
+_MIN_COMMANDS = 10
+_LIMITED_CAP = 69          # a "limited" run cannot score above this (grade C at best)
+
+
+def _coverage(db: Session, run_id: str, data: "ReportData") -> dict:
+    from vapt_persistence.models import Run, ToolActionRecord
+    executed = db.execute(
+        select(ToolActionRecord.tool_id)
+        .where(ToolActionRecord.run_id == run_id, ToolActionRecord.state == "executed")
+    ).scalars().all()
+    duration_s = 0
+    run = db.get(Run, run_id)
+    if run is not None and run.created_at and run.updated_at:
+        duration_s = max(0, int((run.updated_at - run.created_at).total_seconds()))
+    assets = max(len(data.discovered_endpoints), len(data.domains),
+                 sum(len(v) for v in data.findings_by_sev.values()))
+    return {"duration_s": duration_s, "commands": len(executed),
+            "tools": len(set(executed)), "assets": assets}
+
+
+def _coverage_status(cov: dict) -> str:
+    """not_rated (no execution → can't judge), limited (ran but below floors), or rated."""
+    if cov["commands"] < 1:
+        return "not_rated"
+    if (cov["duration_s"] >= _MIN_DURATION_S and cov["tools"] >= _MIN_TOOLS
+            and cov["assets"] >= _MIN_ASSETS and cov["commands"] >= _MIN_COMMANDS):
+        return "rated"
+    return "limited"
+
+
+def _grade(score: int) -> str:
+    if score >= 90:
+        return "A"
+    if score >= 80:
+        return "B"
+    if score >= 70:
+        return "C"
+    if score >= 60:
+        return "D"
+    return "E"
+
+
+def cyber_score(db: Session, run_id: str, *, include_ids: set[str] | None = None,
+                severities: set[str] | None = None, data: "ReportData | None" = None) -> dict:
+    """Deterministic 0–100 security-posture score. 100 = clean; each validated weakness
+    subtracts severity-weight × proof-factor. Returns {score, grade, status, coverage,
+    caps_applied, total_penalty, components}. `score` is None when status is 'not_rated'.
+    No model call — fully re-derivable from findings + the execution ledger."""
+    from . import enrichment as _en
+    if data is None:
+        data = gather(db, run_id, include_ids=include_ids, severities=severities)
+    cov = _coverage(db, run_id, data)
+    status = _coverage_status(cov)
+
+    # Penalty per finding, grouped by weakness class so N near-duplicates can't dominate.
+    by_class: dict[str, list[float]] = {}
+    worst = {"exploited_critical": False, "confirmed_critical": False, "exploited_high": False}
+    for sev, items in data.findings_by_sev.items():
+        weight = _SEVERITY_WEIGHT.get(sev, 0)
+        if weight == 0:
+            continue
+        for f in items:
+            enr = f.get("enrichment") if isinstance(f.get("enrichment"), dict) else {}
+            proof = enr.get("proof_class")
+            if not proof:
+                pairs = [(o.get("source_tool") or "scanner", o.get("detail") or {})
+                         for o in f.get("observations", [])]
+                proof, _r = _en.classify_proof(pairs, str(f.get("status") or ""))
+            penalty = weight * _PROOF_FACTOR.get(proof, 0.5)
+            cls = f.get("ftype") or f.get("group_key") or f.get("title") or "misc"
+            by_class.setdefault(cls, []).append(penalty)
+            if proof == "exploited" and sev == "critical":
+                worst["exploited_critical"] = True
+            elif proof == "confirmed" and sev == "critical":
+                worst["confirmed_critical"] = True
+            if proof == "exploited" and sev == "high":
+                worst["exploited_high"] = True
+
+    total = 0.0
+    for penalties in by_class.values():
+        penalties.sort(reverse=True)
+        top = penalties[0]
+        extra = sum(penalties[1:])
+        total += top + min(extra * 0.25, top * 0.5)   # bounded duplicate contribution
+
+    if status == "not_rated":
+        return {"score": None, "grade": None, "status": status, "coverage": cov,
+                "caps_applied": [], "total_penalty": round(total, 1), "components": by_class and
+                {k: round(max(v), 1) for k, v in by_class.items()} or {}}
+
+    score = max(0, round(100 - total))
+    caps_applied: list[str] = []
+    for label, cap in (("exploited_critical", 39), ("confirmed_critical", 49),
+                       ("exploited_high", 59)):
+        if worst[label] and score > cap:
+            score = cap
+            caps_applied.append(f"{label}<= {cap}")
+    if status == "limited" and score > _LIMITED_CAP:
+        score = _LIMITED_CAP
+        caps_applied.append(f"limited_coverage<= {_LIMITED_CAP}")
+
+    return {
+        "score": score, "grade": _grade(score), "status": status, "coverage": cov,
+        "caps_applied": caps_applied, "total_penalty": round(total, 1),
+        "components": {k: round(max(v), 1) for k, v in by_class.items()},
+    }
+
+
 def findings_brief(db: Session, run_id: str, *, limit: int = 60) -> str:
     """A compact, grounded list of this run's real findings for the reporting/remediation
     prompts — so the model writes ONLY about what was actually found, never invented
@@ -961,7 +1129,7 @@ def _build_references(refs: dict) -> str:
 
 def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
                 remediation: str = "", title: str = "Assessment report",
-                report_status: str = "draft") -> str:
+                report_status: str = "draft", score: dict | None = None) -> str:
     c = data.counts
     mode_label = _MODE_LABEL.get(data.testing_mode, data.testing_mode)
     type_label = _TYPE_LABEL.get(data.target_type, data.target_type)
@@ -979,6 +1147,24 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
 
     # -- Bar chart --
     bar_chart_svg = _build_bar_chart_svg(c)
+
+    # -- Security posture score (deterministic; omitted if not supplied) --
+    score_block = ""
+    if score:
+        _st = score.get("status")
+        if _st == "not_rated":
+            score_block = (
+                '<p class="muted" style="margin:12px 0;">Security posture score: '
+                '<strong>Not rated</strong> — insufficient test coverage to assign a score.</p>'
+            )
+        elif score.get("score") is not None:
+            _limited = (' <span class="muted">(limited coverage — capped)</span>'
+                        if _st == "limited" else "")
+            score_block = (
+                f'<p style="margin:12px 0;font-weight:700;">Security posture score: '
+                f'{_e(str(score["score"]))}/100 (grade {_e(str(score.get("grade") or "—"))})'
+                f'{_limited}</p>'
+            )
 
     # -- Methodology flowchart --
     methodology_svg = _build_methodology_svg()
@@ -1353,6 +1539,7 @@ def render_html(data: ReportData, *, summary: str = "", attack_paths: str = "",
 
   <h2 class="section-title">1. Executive summary</h2>
   {exec_summary}
+  {score_block}
 
   <p style="font-weight:700;color:#e61102;margin:16px 0 4px;">
     {crit_high} of {total} findings are Critical or High
@@ -1612,12 +1799,17 @@ def build_and_store(db: Session, run_id: str, *, summary: str = "",
     from vapt_persistence.models import Report
 
     data = gather(db, run_id, include_ids=include_ids, severities=severities)
+    try:
+        score = cyber_score(db, run_id, data=data)
+    except Exception:
+        score = None
     content = render_html(data, summary=summary, attack_paths=attack_paths,
-                          remediation=remediation, title=title)
+                          remediation=remediation, title=title, score=score)
     report = Report(
         run_id=run_id, fmt="html", status="draft", title=title,
         summary=summary or "", remediation=remediation or "", content=content,
         stats={"counts": data.counts, "coverage_gaps": data.coverage_gaps,
+               "cyber_score": score,
                "selected": (sorted(include_ids) if include_ids is not None else None)},
         generated_by=generated_by,
     )

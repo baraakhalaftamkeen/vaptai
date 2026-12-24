@@ -2205,6 +2205,28 @@ def build_engagement_graph(
                         "coverage_gaps": [f"{tool_id}: no urls (nothing discovered)"],
                         "log": [f"scan: {tool_id} skipped — no URLs to probe"]}
 
+        # Base-app / login probes (auth_bypass/session/csrf/auth_lifecycle/weak_cred) need a
+        # url/login_url; the planner often proposes them with empty args, which crashed the
+        # broker and dropped auth/session coverage. Seed the base (or detected login) URL so
+        # they run; skip gracefully only if no base is discoverable at all.
+        if tool_id in phases.BASE_URL_PROBE_TOOLS:
+            _seed = phases.seed_base_url_args(db, scope, tool_id, args)
+            if _seed["action"] == "skip":
+                try:
+                    ledger.record_event(db, scope.run_id, "scan.skip_no_urls",
+                                        {"tool": tool_id, "note": _seed["detail"]})
+                except Exception:
+                    pass
+                return {**base,
+                        "coverage_gaps": [f"{tool_id}: {_seed['detail']}"],
+                        "log": [f"scan: {tool_id} skipped — {_seed['detail']}"]}
+            if _seed["action"] == "seeded":
+                try:
+                    ledger.record_event(db, scope.run_id, "scan.seeded_base_url",
+                                        {"tool": tool_id, "seed": _seed["detail"]})
+                except Exception:
+                    pass
+
         # A tls_check (testssl.sh) only makes sense against a TLS-fronted service. If nmap
         # already found services and none is TLS, skip it with a note rather than running
         # testssl against a plain-HTTP/closed host and logging a noisy "did not complete"
@@ -9395,6 +9417,23 @@ def build_engagement_graph(
             if open_ports:
                 port_block = f"Open ports on target: {', '.join(sorted(open_ports, key=int))}\n"
 
+            # Capability-chain leads: deterministically derive which attacker capabilities the
+            # CONFIRMED findings have unlocked, and feed the next reachable hops to the planner
+            # as data so it proposes tools that advance a real escalation path.
+            chain_block = ""
+            try:
+                from vapt_agents import capability_chain as _capchain
+                _leads = _capchain.unlocked_chains(db, scope.run_id)
+                _blk = _capchain.leads_prompt_block(_leads)
+                if _blk:
+                    chain_block = _blk + "\n\n"
+                    ledger.record_event(db, scope.run_id, "analysis.capability_leads",
+                                        {"count": len(_leads),
+                                         "chains": [c["chain_id"] for c in _leads]})
+            except Exception as _exc:
+                ledger.record_event(db, scope.run_id, "analysis.capability_leads",
+                                    {"error": type(_exc).__name__})
+
             propose_text, used, diag = _draft(ANALYSIS, [
                 {"role": "system", "content": (
                     "You are an expert penetration tester analyzing findings from an automated "
@@ -9436,6 +9475,7 @@ def build_engagement_graph(
                     f"Credentials available: {'YES (' + cred_identity + ')' if cred_identity else 'NO'}\n"
                     f"Iteration: {iters + 1}/{_MAX_ANALYSIS_ITERS}\n\n"
                     f"=== Current findings ===\n{detail_brief}\n\n"
+                    f"{chain_block}"
                     f"=== Already ran ===\n{', '.join(sorted(already_ran)) or '(none)'}\n\n"
                     f"=== Available tools (not already ran) ===\n{tool_catalog}\n\n"
                     "Based on the findings and available tools, what should we run next? "

@@ -181,6 +181,11 @@ class RunEvent(Base):
     seq: Mapped[int] = mapped_column(Integer, nullable=False)
     kind: Mapped[str] = mapped_column(String(50), nullable=False)
     payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    # Tamper-evident hash chain: entry_hash = sha256(prev_hash|run_id|seq|kind|payload).
+    # prev_hash links to the previous event's entry_hash (NULL/"GENESIS" for the first).
+    # Nullable so events written before this column existed stay readable (chain-exempt).
+    prev_hash: Mapped[str | None] = mapped_column(String(64))
+    entry_hash: Mapped[str | None] = mapped_column(String(64), index=True)
     created_at: Mapped[datetime] = created_column()
 
     run: Mapped[Run] = relationship(back_populates="events")

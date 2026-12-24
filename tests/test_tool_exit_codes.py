@@ -9,15 +9,19 @@ from vapt_tools.broker import ToolBroker
 
 
 class _Proc:
+    """Popen-like stub: the broker now drives tools via Popen(...).communicate()."""
     def __init__(self, rc: int):
         self.returncode = rc
-        self.stdout = "WARN-NEW: X-Content-Type-Options header missing"
-        self.stderr = ""
+        self.pid = 1234
+        self._out = "WARN-NEW: X-Content-Type-Options header missing"
+
+    def communicate(self, timeout=None):
+        return (self._out, "")
 
 
 def _run_with_rc(monkeypatch, rc):
     monkeypatch.setattr(bmod.shutil, "which", lambda b: f"/usr/local/bin/{b}")
-    monkeypatch.setattr(bmod.subprocess, "run", lambda *a, **k: _Proc(rc))
+    monkeypatch.setattr(bmod.subprocess, "Popen", lambda *a, **k: _Proc(rc))
     return ToolBroker(REGISTRY)
 
 

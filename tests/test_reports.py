@@ -112,3 +112,136 @@ def test_report_api_flow(client):
     assert so.json()["signed_off_by"]
     # A second sign-off is a conflict.
     assert client.post(f"/api/v2/runs/{run_id}/report/signoff").status_code == 409
+
+
+# ----------------------------- readiness gate ----------------------------- #
+def test_report_readiness_flags_unvalidated_mediumplus(db):
+    from vapt_agents.report import report_readiness
+    s, run_id = db
+    f = Finding(run_id=run_id, title="SQL injection in search", status="candidate", severity="high")
+    s.add(f); s.flush()
+    s.add(FindingObservation(finding_id=f.id, source_tool="sqli_detect",
+                             detail={"url": "https://x", "status_code": 200}))
+    s.commit()
+    r = report_readiness(s, run_id)
+    assert r["ok"] is False
+    assert any("SQL injection in search" in e["title"] for e in r["errors"])
+    assert r["errors"][0]["proof_class"] == "unconfirmed"
+    assert "down-rate" in r["errors"][0]["fix"]
+
+
+def test_report_readiness_ok_for_confirmed_and_exploited(db):
+    from vapt_agents.report import report_readiness
+    s, run_id = db
+    f1 = Finding(run_id=run_id, title="Validated IDOR", status="confirmed", severity="high")
+    s.add(f1); s.flush()
+    s.add(FindingObservation(finding_id=f1.id, source_tool="idor_probe", detail={"url": "https://x"}))
+    f2 = Finding(run_id=run_id, title="RCE with shell", status="candidate", severity="critical")
+    s.add(f2); s.flush()
+    s.add(FindingObservation(finding_id=f2.id, source_tool="impact_probe",
+                             detail={"extracted": "uid=0(root)"}))   # execution proof
+    s.commit()
+    r = report_readiness(s, run_id)
+    assert r["ok"] is True and r["errors"] == []
+
+
+def test_signoff_refused_until_acknowledged(client):
+    client.post("/api/v2/auth/session", json={"username": "admin", "password": "pw12345"})
+    eng = client.post("/api/v2/engagements", json={
+        "name": "Lab", "testing_mode": "black_box", "target_type": "web",
+        "scope": {"domains": ["example.com"], "allowed_ports": [80]},
+    })
+    run = client.post("/api/v2/runs", json={"engagement_id": eng.json()["id"]})
+    run_id = run.json()["id"]
+
+    # Insert a high-severity, still-candidate finding with weak evidence.
+    s = dbmod.SessionLocal()
+    f = Finding(run_id=run_id, title="Reflected XSS in q", status="candidate", severity="high")
+    s.add(f); s.flush()
+    s.add(FindingObservation(finding_id=f.id, source_tool="dalfox",
+                             detail={"url": "https://x", "status_code": 200}))
+    s.commit(); s.close()
+
+    assert client.post(f"/api/v2/runs/{run_id}/report/regenerate").status_code == 200
+
+    rd = client.get(f"/api/v2/runs/{run_id}/report/readiness")
+    assert rd.status_code == 200 and rd.json()["ok"] is False
+
+    # Plain sign-off is refused with the readiness detail.
+    so = client.post(f"/api/v2/runs/{run_id}/report/signoff")
+    assert so.status_code == 409
+    assert so.json()["detail"]["readiness"]["ok"] is False
+
+    # Explicit acknowledgement lets a reviewer finalize anyway; the override is recorded.
+    so2 = client.post(f"/api/v2/runs/{run_id}/report/signoff",
+                      json={"acknowledge_unready": True})
+    assert so2.status_code == 200 and so2.json()["status"] == "final"
+    assert so2.json()["stats"]["signoff_override"]["unvalidated"]
+
+
+# ----------------------------- cyber score -------------------------------- #
+def _cover(s, run_id, *, n_tools: int, n_cmds: int, duration_s: int):
+    """Give a run enough execution coverage to reach a given status."""
+    from datetime import timedelta
+    from vapt_persistence.models import Run, ToolActionRecord
+    run = s.get(Run, run_id)
+    run.updated_at = run.created_at + timedelta(seconds=duration_s)
+    for i in range(n_cmds):
+        s.add(ToolActionRecord(
+            run_id=run_id, tool_id=f"tool{i % max(n_tools, 1)}", profile_id="p",
+            args={}, target_ref="t", action_digest=f"d{i}", idempotency_key=f"{run_id}-k{i}",
+            policy_class="p0_passive", state="executed"))
+    s.commit()
+
+
+def test_cyber_score_not_rated_without_execution(db):
+    from vapt_agents.report import cyber_score
+    s, run_id = db
+    f = Finding(run_id=run_id, title="Custom weakness A", status="confirmed", severity="high")
+    s.add(f); s.flush()
+    s.add(FindingObservation(finding_id=f.id, source_tool="probe", detail={"url": "x"}))
+    s.commit()
+    out = cyber_score(s, run_id)
+    assert out["status"] == "not_rated" and out["score"] is None
+
+
+def test_cyber_score_rated_penalizes_by_severity_and_proof(db):
+    from vapt_agents.report import cyber_score
+    s, run_id = db
+    f = Finding(run_id=run_id, title="Custom weakness A", status="confirmed", severity="high")
+    s.add(f); s.flush()
+    s.add(FindingObservation(finding_id=f.id, source_tool="probe", detail={"url": "x"}))
+    s.commit()
+    _cover(s, run_id, n_tools=2, n_cmds=10, duration_s=2000)
+    out = cyber_score(s, run_id)
+    assert out["status"] == "rated"
+    assert out["score"] == 88          # 100 - (15 high * 0.8 confirmed)
+    assert out["grade"] == "B"
+
+
+def test_cyber_score_capped_by_exploited_critical(db):
+    from vapt_agents.report import cyber_score
+    s, run_id = db
+    f = Finding(run_id=run_id, title="Custom RCE", status="candidate", severity="critical")
+    s.add(f); s.flush()
+    s.add(FindingObservation(finding_id=f.id, source_tool="impact_probe",
+                             detail={"extracted": "uid=0(root)"}))
+    s.commit()
+    _cover(s, run_id, n_tools=2, n_cmds=10, duration_s=2000)
+    out = cyber_score(s, run_id)
+    assert out["score"] == 39          # raw 70, capped to 39 by exploited-critical
+    assert any("exploited_critical" in c for c in out["caps_applied"])
+
+
+def test_cyber_score_limited_coverage_is_capped(db):
+    from vapt_agents.report import cyber_score
+    s, run_id = db
+    f = Finding(run_id=run_id, title="Custom weakness A", status="confirmed", severity="high")
+    s.add(f); s.flush()
+    s.add(FindingObservation(finding_id=f.id, source_tool="probe", detail={"url": "x"}))
+    s.commit()
+    _cover(s, run_id, n_tools=1, n_cmds=3, duration_s=120)   # below floors
+    out = cyber_score(s, run_id)
+    assert out["status"] == "limited"
+    assert out["score"] == 69          # raw 88 capped to the limited ceiling
+    assert any("limited_coverage" in c for c in out["caps_applied"])

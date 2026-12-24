@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from vapt_agents.report import build_and_store, gather, render_html, try_pdf
+from vapt_agents.report import build_and_store, gather, render_html, report_readiness, try_pdf
 from vapt_domain.enums import Role
 from vapt_persistence.models import Engagement, Report, Run
 
@@ -29,6 +29,7 @@ class ReportOut(BaseModel):
     stats: dict
     signed_off_by: str | None
     created_at: str
+    readiness: dict | None = None
 
 
 def _run_project(db: Session, run_id: str) -> tuple[Run, str]:
@@ -64,7 +65,22 @@ def get_report(
     report = _latest(db, run_id)
     if report is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no report generated for this run yet")
-    return _out(report)
+    out = _out(report)
+    out.readiness = report_readiness(db, run_id)
+    return out
+
+
+@router.get("/{run_id}/report/readiness")
+def report_readiness_endpoint(
+    run_id: str,
+    db: Session = Depends(get_db),
+    user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    """Deterministic sign-off readiness: lists any medium+ findings still presented as real
+    without validation, each with the fix. `ok` false means sign-off will refuse."""
+    _, project_id = _run_project(db, run_id)
+    require_project_role(project_id, user, Role.VIEWER, Role.ANALYST, Role.LEAD, Role.REVIEWER)
+    return report_readiness(db, run_id)
 
 
 @router.get("/{run_id}/report/download")
@@ -161,6 +177,12 @@ def build_report_selection(
     return _out(report)
 
 
+class SignoffRequest(BaseModel):
+    # A reviewer may knowingly sign off a report that still presents unvalidated medium+
+    # findings — but only by explicitly acknowledging it, which is recorded on the report.
+    acknowledge_unready: bool = False
+
+
 class SignoffResult(ReportOut):
     pass
 
@@ -168,6 +190,7 @@ class SignoffResult(ReportOut):
 @router.post("/{run_id}/report/signoff", response_model=ReportOut)
 def signoff_report(
     run_id: str,
+    body: SignoffRequest | None = None,
     db: Session = Depends(get_db),
     user: CurrentUser = Depends(get_current_user),
 ) -> ReportOut:
@@ -178,13 +201,48 @@ def signoff_report(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "no report to sign off")
     if report.status == "final":
         raise HTTPException(status.HTTP_409_CONFLICT, "report already signed off")
+
+    # Deterministic readiness gate: refuse to finalize while medium+ findings are presented
+    # without validation, unless the reviewer explicitly acknowledges the risk.
+    readiness = report_readiness(db, run_id)
+    acknowledged = bool(body and body.acknowledge_unready)
+    if not readiness["ok"] and not acknowledged:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail={
+                "message": ("report not ready for sign-off: "
+                            f"{len(readiness['errors'])} unvalidated finding(s) presented as "
+                            "medium or higher. Validate or down-rate them, or re-submit with "
+                            "acknowledge_unready=true to sign off anyway."),
+                "readiness": readiness,
+            },
+        )
+
     report.status = "final"
     report.signed_off_by = user.id
+    if not readiness["ok"] and acknowledged:
+        # Record the override on the report and in the audit ledger.
+        stats = dict(report.stats or {})
+        stats["signoff_override"] = {
+            "by": user.id,
+            "unvalidated": [e["title"] for e in readiness["errors"]],
+        }
+        report.stats = stats
+        try:
+            from vapt_persistence import ledger
+            ledger.record_event(db, run_id, "report.signoff_override", {
+                "by": user.id, "errors": readiness["errors"],
+            })
+        except Exception:
+            pass
     data = gather(db, run_id)
     report.content = render_html(
         data, summary=report.summary or "", remediation=report.remediation or "",
         title=report.title or "Assessment report", report_status="final",
+        score=(report.stats or {}).get("cyber_score"),
     )
     db.commit()
     db.refresh(report)
-    return _out(report)
+    out = _out(report)
+    out.readiness = readiness
+    return out

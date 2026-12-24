@@ -60,6 +60,7 @@ def _cve_context(cve_id: str) -> dict:
     return {
         "cve_id": cve_id,
         "cvss": info.get("cvss"),
+        "cvss_vector": info.get("vector") or "",
         "cve_severity": info.get("severity"),
         "cve_description": info.get("description") or "",
         "references": refs[:8],
@@ -72,6 +73,104 @@ _IMPACT_BY_SEV = {
     "low": "A minor weakness that provides limited information or slightly weakens defenses.",
     "info": "Informational — documents the target's configuration or behavior; no direct risk.",
 }
+
+
+# --------------------------------------------------------------------------- #
+# Proof-strength classification (false-positive gate)
+#
+# Status by DEMONSTRATED impact, not by observation (ported from the DarkMoon
+# STATUS QUALIFICATION rubric + the ARTEX adversarial finding gate). The LLM may
+# describe a finding but it can NEVER rate a weakly-proven one above the ceiling
+# this deterministic layer sets — the model proposes, the code caps.
+#
+#   exploited    impact executed end-to-end (secret/flag/data extracted, command
+#                run, access gained). No severity ceiling.
+#   confirmed    impact demonstrated with a captured request + raw response, OR a
+#                deterministic validator already set status="confirmed". No ceiling.
+#   unconfirmed  a real lead whose impact was NOT demonstrated — a bare HTTP 200 /
+#                reachable route, a differential response alone, a payload merely
+#                reflected/stored in a response (not executed in a rendered sink),
+#                a file served but not executed, or the mere presence of a key.
+#                Reported, but severity is capped at "low".
+# --------------------------------------------------------------------------- #
+
+# Public-by-design secrets (publishable client-side tokens) — never a finding
+# above info on their own.
+_PUBLIC_SECRET_RE = re.compile(
+    r"(pk_(?:live|test)_[A-Za-z0-9]+"            # Stripe publishable key
+    r"|[0-9a-f]{8}@o\d+\.ingest(?:\.[a-z]+)?\.sentry\.io"  # Sentry DSN public part
+    r"|\bNEXT_PUBLIC_[A-Z0-9_]+"                  # Next.js public env
+    r"|\bAIza[0-9A-Za-z_\-]{20,}"                 # Google Maps / API web key
+    r"|\bVITE_[A-Z0-9_]+)",                        # Vite public env
+    re.IGNORECASE,
+)
+
+# Observation keys whose non-empty value means impact was actually executed.
+_EXECUTION_KEYS = (
+    "extracted", "extracted_data", "exfiltrated", "secret", "flag", "loot",
+    "dumped", "dump", "rce_output", "command_output", "cmd_output", "proof_of_impact",
+)
+# Source tools that only fire when they demonstrated real impact.
+_EXECUTION_TOOLS = ("impact_probe", "auth_bypass_probe", "auth_takeover_probe")
+# Observation keys that carry a captured request/response pair (verbatim proof).
+_REQ_KEYS = ("request", "raw_request", "req", "http_request")
+_RESP_KEYS = ("response", "raw_response", "resp", "http_response")
+
+
+def _nonempty(d: dict, keys) -> bool:
+    for k in keys:
+        v = d.get(k)
+        if v not in (None, "", [], {}, 0):
+            return True
+    return False
+
+
+def _has_public_secret(pairs: list[tuple[str, dict]]) -> bool:
+    for _tool, d in pairs:
+        blob = _json.dumps(d, default=str)
+        if _PUBLIC_SECRET_RE.search(blob):
+            # A public token is only a non-issue when it is the finding itself; if
+            # execution proof also exists we keep the stronger class (handled by order).
+            return True
+    return False
+
+
+def classify_proof(pairs: list[tuple[str, dict]], status: str) -> tuple[str, str]:
+    """Return (proof_class, reason) from the observations + current status.
+
+    Deterministic and offline. `target_response` content that is merely reflected
+    back is treated as NON-authoritative — the target can echo anything, so a
+    reflected payload is a lead, not a demonstration."""
+    status = (status or "").strip().lower()
+    # Strongest first.
+    for tool, d in pairs:
+        if tool in _EXECUTION_TOOLS and (d.get("evidence") or _nonempty(d, _EXECUTION_KEYS)):
+            return "exploited", f"impact executed end-to-end ({tool})"
+        if _nonempty(d, _EXECUTION_KEYS):
+            return "exploited", "concrete data/secret extracted in evidence"
+    if status == "confirmed":
+        return "confirmed", "independently validated (status=confirmed)"
+    for _tool, d in pairs:
+        if _nonempty(d, _REQ_KEYS) and _nonempty(d, _RESP_KEYS):
+            return "confirmed", "captured request + raw response on file"
+        src = str(_tool or "")
+        if ("verify" in src or "validate" in src) and (d.get("evidence") or d.get("confirmed")):
+            return "confirmed", f"verification probe produced evidence ({src})"
+    return "unconfirmed", "lead observed but impact not demonstrated"
+
+
+def proof_ceiling(proof_class: str, pairs: list[tuple[str, dict]]) -> str:
+    """The highest severity a finding of this proof class may hold."""
+    if proof_class in ("exploited", "confirmed"):
+        # A publicly-publishable client token, even when "confirmed" present, caps at low;
+        # real execution (exploited) is never capped.
+        if proof_class == "confirmed" and _has_public_secret(pairs):
+            return "low"
+        return "critical"
+    # unconfirmed: a public-by-design secret is info, everything else capped at low.
+    if _has_public_secret(pairs):
+        return "info"
+    return "low"
 
 
 def _obs_pairs(observations) -> list[tuple[str, dict]]:
@@ -172,7 +271,9 @@ def deterministic_enrichment(title: str, severity: str, description: str,
 
 def _llm_refine(base: dict, title: str, severity: str, status: str, description: str,
                 target_url: str, pairs: list[tuple[str, dict]], cal_sev: str,
-                *, gateway=None, profile_id=None, cve: dict | None = None) -> tuple[dict, str, str] | None:
+                *, gateway=None, profile_id=None, cve: dict | None = None,
+                proof_class: str = "unconfirmed", proof_reason: str = "",
+                ceiling: str = "critical") -> tuple[dict, str, str] | None:
     """Ask the reporting model to clarify wording and re-rate severity. Returns
     (enrichment, severity, rationale) or None on any failure (caller keeps deterministic)."""
     try:
@@ -197,6 +298,27 @@ def _llm_refine(base: dict, title: str, severity: str, status: str, description:
             "You are a senior penetration tester writing a client-facing finding for a report. "
             "Rewrite it clearly and RE-RATE its severity honestly (do not inflate). "
             "Severity scale: info < low < medium < high < critical.\n\n"
+            "STATUS QUALIFICATION — rate by DEMONSTRATED impact, not by observation:\n"
+            "- EXPLOITED: impact executed end-to-end (data extracted / action performed / access gained).\n"
+            "- CONFIRMED: impact demonstrated with an exact request + raw response + extracted data.\n"
+            "- UNCONFIRMED: a real lead whose impact is NOT yet demonstrated. Still report it, but "
+            "severity MUST be 'low' or 'info'.\n"
+            "Keep a finding UNCONFIRMED (at its real, low severity) when the evidence is only: a bare "
+            "HTTP 200 / reachable route (an SPA returns 200 on any path); a differential response "
+            "alone; a payload merely reflected or stored in a response (XSS needs execution in a "
+            "rendered sink, not an echo); a file served but not executed (no RCE); the mere presence "
+            "of a key or client-side code; or a public-by-design secret (Stripe pk_, Sentry DSN, "
+            "NEXT_PUBLIC_/Vite/Maps web keys) -> info.\n\n"
+            "ADVERSARIAL CHECK — before writing a medium+ severity, argue the OPPOSITE on five axes "
+            "and only keep the rating if it survives all five: (1) reachability — is the sink actually "
+            "reachable by an attacker? (2) preconditions — what must already be true? (3) downstream "
+            "controls — does auth/WAF/encoding stop it? (4) scope — is the affected data/role real? "
+            "(5) simpler explanation — is this just expected behaviour? State measured impact with a "
+            "denominator (e.g. 'read 1,000 of 1,000 user records') rather than a vague claim.\n\n"
+            f"Deterministic proof assessment for THIS finding: {proof_class.upper()}"
+            + (f" ({proof_reason})" if proof_reason else "")
+            + f". The severity will be capped at '{ceiling}' regardless of what you return, so do not "
+            "argue above it.\n\n"
             "TITLE RULES: human_title must be plain professional English that a non-expert reader "
             "understands. NO tool names, NO snake_case/underscores, NO raw scanner identifiers "
             "(e.g. not 'rest_bola_probe: bola_collection' and not just 'Mass assignment' — say what "
@@ -209,7 +331,7 @@ def _llm_refine(base: dict, title: str, severity: str, status: str, description:
             "Return JSON with: human_title, description (2-3 sentences, what it is and why it "
             "matters for THIS target), impact, steps_to_reproduce, recommendations, "
             "evidence_summary, severity (one of info/low/medium/high/critical), "
-            "severity_rationale (one sentence)."
+            "severity_rationale (one sentence that names the proof class)."
         )
         resp = gateway.invoke(
             profile_id=profile_id,
@@ -249,6 +371,17 @@ def generate_enrichment(title: str, severity: str, status: str, description: str
     Returns (enrichment_dict, calibrated_severity, rationale)."""
     base, cal_sev, rationale = deterministic_enrichment(title, severity, description, observations)
     pairs = _obs_pairs(observations)
+
+    # Proof-strength gate: classify how well impact was demonstrated and derive the
+    # severity CEILING. This runs on every finding (deterministic + LLM paths) so an
+    # unconfirmed lead cannot be reported as high/critical no matter what the model says.
+    _proof_class, _proof_reason = classify_proof(pairs, status)
+    _ceiling = proof_ceiling(_proof_class, pairs)
+    base["proof_class"] = _proof_class
+    base["proof_basis"] = _proof_reason
+    base["confidence"] = {"exploited": "high", "confirmed": "high",
+                          "unconfirmed": "low"}.get(_proof_class, "low")
+
     # Catalog severity is the calibrated FLOOR ("lowest honest rating"); the LLM may RAISE
     # a specific confirmed instance but must not drop a known finding below it. Without this
     # floor the reporting model drifted identical findings apart and under-rated clear
@@ -265,6 +398,19 @@ def generate_enrichment(title: str, severity: str, status: str, description: str
         if _cat_floor and _SEV.index(sev) < _SEV.index(_cat_floor):
             return _cat_floor
         return sev
+
+    def _apply_bounds(sev: str) -> tuple[str, str]:
+        """Raise to the catalog floor, then CAP at the proof ceiling (the cap wins —
+        an unconfirmed instance of a normally-high class is still unconfirmed).
+        Returns (severity, note)."""
+        if sev not in _SEV:
+            sev = "info"
+        raised = _clamp_floor(sev)
+        if _SEV.index(raised) > _SEV.index(_ceiling):
+            return _ceiling, (f"capped at '{_ceiling}' — {_proof_class} ({_proof_reason})")
+        if raised != sev:
+            return raised, f"raised to catalog floor '{_cat_floor}'"
+        return raised, ""
     # Attach richer NVD context (description + references) when this is a CVE finding and the
     # network is allowed (same gate as the LLM; lookup_cve is cached + offline-safe).
     cve_ctx: dict = {}
@@ -275,20 +421,37 @@ def generate_enrichment(title: str, severity: str, status: str, description: str
             base["references"] = cve_ctx.get("references") or base.get("references") or []
             if cve_ctx.get("cve_description") and len(base.get("description", "")) < 40:
                 base["description"] = cve_ctx["cve_description"]
+            # Deterministic CVSS: attach the vector + the score computed from it (not the
+            # feed's or the model's), so the report shows a re-derivable number.
+            if cve_ctx.get("cvss_vector"):
+                from . import cvss as _cvss
+                _sc = _cvss.base_score(cve_ctx["cvss_vector"])
+                if _sc is not None:
+                    base["cvss_vector"] = cve_ctx["cvss_vector"]
+                    base["cvss_score"] = _sc
     if allow_llm:
         refined = _llm_refine(base, title, severity, status, description, target_url,
                               pairs, cal_sev, gateway=gateway, profile_id=profile_id,
-                              cve=cve_ctx)
+                              cve=cve_ctx, proof_class=_proof_class, proof_reason=_proof_reason,
+                              ceiling=_ceiling)
         if refined is not None:
-            # preserve CVE refs/id the LLM step does not carry in its schema
+            # preserve CVE refs/id + proof fields the LLM step does not carry in its schema
             refined[0].setdefault("cve_id", base.get("cve_id", ""))
             refined[0].setdefault("references", base.get("references", []))
+            refined[0]["proof_class"] = _proof_class
+            refined[0]["proof_basis"] = _proof_reason
+            refined[0]["confidence"] = base["confidence"]
             r_enr, r_sev, r_rat = refined
-            floored = _clamp_floor(r_sev)
-            if floored != r_sev:
-                r_rat = f"{r_rat} (not lowered below catalog floor '{_cat_floor}')"
-            return r_enr, floored, r_rat
-    return base, _clamp_floor(cal_sev), rationale
+            bounded, note = _apply_bounds(r_sev)
+            if note:
+                r_rat = f"{r_rat} ({note})" if r_rat else note
+            r_enr["severity_rationale"] = r_rat
+            return r_enr, bounded, r_rat
+    bounded, note = _apply_bounds(cal_sev)
+    if note:
+        rationale = f"{rationale} ({note})" if rationale else note
+        base["severity_rationale"] = rationale
+    return base, bounded, rationale
 
 
 _SEV_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
